@@ -235,6 +235,11 @@ function readFiles(input: unknown): Record<string, string> {
   return Object.fromEntries(Object.entries(input).filter((entry): entry is [string, string] => typeof entry[1] === "string" && /^[0-9a-f-]{36}\//.test(entry[1])));
 }
 
+function storedFileError(names: string[], status: 400 | 502) {
+  const noun = names.length === 1 ? "file" : "files";
+  return Response.json({ error: `Could not read attached ${noun} ${names.join(", ")}. Try attaching it again.` }, { status });
+}
+
 export async function POST(request: Request) {
   const body = (await request.json()) as {
     messages?: UIMessage[];
@@ -324,7 +329,10 @@ export async function POST(request: Request) {
   // Same check as resolveImageModel and /api/providers: GOOGLE_GENERATIVE_AI_API_KEY is set.
   const standImage = buildMode && !("error" in resolveImageModel(body.imageModel ?? ""));
   const pastQuotes = (buildMode || priceMode) && pastQuotesAvailable();
-  const messages = await expandStoredFiles(body.messages ?? []);
+  // Links are read back here. The chat row keeps the slim sb:// messages in originalMessages.
+  const stored = await expandStoredFiles(body.messages ?? [], gate);
+  if (stored.failed.length > 0) return storedFileError(stored.failed, stored.status ?? 400);
+  const messages = stored.messages;
   const pictures = buildMode || priceMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
   const costing = readCosting(body.costing);

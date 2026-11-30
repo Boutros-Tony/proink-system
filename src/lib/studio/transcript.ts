@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import { isToolUIPart, type UIMessage } from "ai";
 
 /**
  * The chat to store after a turn. When the request carries every stored message, it is the new chat.
@@ -37,4 +37,40 @@ export async function slimTranscript(messages: UIMessage[], files: Record<string
       ),
     })),
   );
+}
+
+/**
+ * The copy of the chat posted on every turn. Uploaded files go out as storage links,
+ * and finished tool results leave out the drawing and the generated picture.
+ * The messages on screen are not changed.
+ */
+export function slimOutboundMessages(messages: UIMessage[], files: Record<string, string>): UIMessage[] {
+  return messages.map((message) => {
+    let changed = false;
+    const parts = message.parts.map((part) => {
+      const next = slimOutboundPart(part, files);
+      if (next !== part) changed = true;
+      return next;
+    });
+    return changed ? { ...message, parts } : message;
+  });
+}
+
+function slimOutboundPart(part: UIMessage["parts"][number], files: Record<string, string>): UIMessage["parts"][number] {
+  if (part.type === "file" && part.url?.startsWith("data:")) {
+    const path = part.filename ? files[part.filename] : undefined;
+    if (path) return { ...part, url: `sb://studio-attachments/${path}` };
+  }
+  if (!isToolUIPart(part) || part.state !== "output-available") return part;
+  const output = part.output;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return part;
+  const record = output as Record<string, unknown>;
+  const stripImage = part.type === "tool-generateStandImage" && typeof record.image === "string" && record.image.startsWith("data:");
+  if (!stripImage && !("document" in record)) return part;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "document") continue;
+    next[key] = key === "image" && stripImage ? "" : value;
+  }
+  return { ...part, output: next } as typeof part;
 }

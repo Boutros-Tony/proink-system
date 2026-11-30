@@ -1,6 +1,6 @@
 import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
-import { mergeTranscript, slimTranscript } from "./transcript";
+import { mergeTranscript, slimOutboundMessages, slimTranscript } from "./transcript";
 
 function text(id: string, role: UIMessage["role"], words: string): UIMessage {
   return { id, role, parts: [{ type: "text", text: words }] };
@@ -44,5 +44,73 @@ describe("chat transcript", () => {
     const files = slim[0].parts as { url: string }[];
     expect(files.map((part) => part.url)).toEqual(["sb://studio-attachments/p1/a-sheet.png", ""]);
     expect((slim[1].parts[0] as { output: { image: string } }).output.image).toBe("sb://studio-simulations/p1/sim.png");
+  });
+
+  it("sends storage links for inline files and leaves links already stored", () => {
+    const messages: UIMessage[] = [
+      {
+        id: "u1",
+        role: "user",
+        parts: [
+          { type: "file", mediaType: "image/png", filename: "sheet.png", url: "data:image/png;base64,AAAA" },
+          { type: "file", mediaType: "image/png", filename: "kept.png", url: "sb://studio-attachments/p1/kept.png" },
+          { type: "file", mediaType: "image/png", filename: "orphan.png", url: "data:image/png;base64,BBBB" },
+        ],
+      },
+    ];
+    const before = structuredClone(messages);
+    const slim = slimOutboundMessages(messages, { "sheet.png": "p1/sheet.png" });
+    const urls = (slim[0].parts as { url: string }[]).map((part) => part.url);
+    expect(urls).toEqual(["sb://studio-attachments/p1/sheet.png", "sb://studio-attachments/p1/kept.png", "data:image/png;base64,BBBB"]);
+    expect(messages).toEqual(before);
+    expect(slim).not.toBe(messages);
+  });
+
+  it("drops a generated picture and the drawing from tool results, and keeps the small fields", () => {
+    const messages: UIMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-generateStandImage",
+            toolCallId: "t1",
+            state: "output-available",
+            input: { description: "x" },
+            output: { image: "data:image/png;base64,CCCC", note: "shown" },
+          },
+          {
+            type: "tool-addParts",
+            toolCallId: "t2",
+            state: "output-available",
+            input: {},
+            output: { document: { parts: [1] }, issues: [{ severity: "error", message: "overlap" }], ids: ["a"] },
+          },
+          {
+            type: "dynamic-tool",
+            toolName: "updateParts",
+            toolCallId: "t3",
+            state: "output-available",
+            input: {},
+            output: { document: { parts: [2] }, issues: [], placed: 1 },
+          },
+          {
+            type: "tool-generateStandImage",
+            toolCallId: "t4",
+            state: "output-available",
+            input: { description: "y" },
+            output: { image: "sb://studio-simulations/p1/sim.png" },
+          },
+        ],
+      },
+    ];
+    const before = structuredClone(messages);
+    const slim = slimOutboundMessages(messages, {});
+    const parts = slim[0].parts as { output: Record<string, unknown> }[];
+    expect(parts[0].output).toEqual({ image: "", note: "shown" });
+    expect(parts[1].output).toEqual({ issues: [{ severity: "error", message: "overlap" }], ids: ["a"] });
+    expect(parts[2].output).toEqual({ issues: [], placed: 1 });
+    expect(parts[3].output).toEqual({ image: "sb://studio-simulations/p1/sim.png" });
+    expect(messages).toEqual(before);
   });
 });

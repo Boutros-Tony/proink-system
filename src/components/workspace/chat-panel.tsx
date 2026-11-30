@@ -57,6 +57,7 @@ import { findingIdsToAccept } from "@/lib/ai/kept-findings";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
 import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
+import { slimOutboundMessages } from "@/lib/studio/transcript";
 import { describeSelection, mentionOptions, readMentions, type Mention, type MentionOption } from "@/lib/studio/mentions";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
 import { addExtras, applyCostEdits, costEditSchema, designKey, emptyCosting, extraLineSchema, replaceCutExtras, type Costing } from "@/lib/systems/costing";
@@ -292,6 +293,19 @@ export function ChatProvider({
     () =>
       new DefaultChatTransport<UIMessage>({
         api: "/api/chat",
+        // Each turn would otherwise resend every picture and drawing. The screen keeps them; this post does not.
+        prepareSendMessagesRequest: ({ id, messages, body, headers, credentials, api, trigger, messageId }) => ({
+          api,
+          headers,
+          credentials,
+          body: {
+            ...body,
+            id,
+            messages: slimOutboundMessages(messages, storedPaths(body)),
+            trigger,
+            messageId,
+          },
+        }),
         body: () => {
           const current = getStudioSettings();
           return {
@@ -722,8 +736,9 @@ export function ChatProvider({
       try {
         files = await Promise.all(
           attachments.map(async ({ file }) => {
-            await uploadAttachment(file);
-            return { type: "file" as const, mediaType: file.type || "image/png", filename: file.name, url: await readFile(file) };
+            // The file is already in storage. The link keeps this request under the platform body limit.
+            const path = await uploadAttachment(file);
+            return { type: "file" as const, mediaType: file.type || "image/png", filename: file.name, url: `sb://studio-attachments/${path}` };
           }),
         );
       } catch (error) {
@@ -803,13 +818,8 @@ export function ChatProvider({
     ];
     for (const part of files) {
       const blob = await fetch(part.url).then((response) => response.blob());
-      await uploadAttachment(new File([blob], part.filename, { type: part.mediaType }));
-      part.url = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(blob);
-      });
+      const path = await uploadAttachment(new File([blob], part.filename, { type: part.mediaType }));
+      part.url = `sb://studio-attachments/${path}`;
     }
     await send(
       {
@@ -1766,11 +1776,10 @@ function createId() {
   return crypto.randomUUID();
 }
 
-function readFile(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
+/** Where this request's files were uploaded, by file name. Only string paths are kept. */
+function storedPaths(body: unknown): Record<string, string> {
+  if (!body || typeof body !== "object" || !("files" in body)) return {};
+  const files = body.files;
+  if (!files || typeof files !== "object") return {};
+  return Object.fromEntries(Object.entries(files).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 }

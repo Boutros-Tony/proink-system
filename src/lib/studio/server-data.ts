@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import { createClient } from "@/lib/supabase/server";
 import { readCosting } from "@/lib/systems/costing";
 import { defaultPriceBook, readPriceBook, type PriceBook } from "@/lib/systems/materials";
+import { readStoredFileLink, storedFileFailure } from "@/lib/studio/stored-files";
 import { mergeTranscript, slimTranscript } from "@/lib/studio/transcript";
 
 export async function requireStudio() {
@@ -78,7 +79,7 @@ export async function saveProjectWork(projectId: string, document: unknown, cost
   return !error && (data?.length ?? 0) > 0;
 }
 
-type Studio = NonNullable<Awaited<ReturnType<typeof requireStudio>>>;
+export type StudioGate = NonNullable<Awaited<ReturnType<typeof requireStudio>>>;
 
 /** Checked this often for the Stop button while a reply runs. */
 const STOP_CHECK_MS = 1500;
@@ -88,7 +89,7 @@ const STOP_CHECK_MS = 1500;
  * so a reload or a closed tab loses nothing, and the reply keeps going until it ends or the user presses Stop.
  * Saves run one after another.
  */
-export function chatRun(gate: Studio, input: { chatId: string; projectId: string; files: Record<string, string> }) {
+export function chatRun(gate: StudioGate, input: { chatId: string; projectId: string; files: Record<string, string> }) {
   const images = new Map<string, Promise<string | null>>();
   let queue: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -164,25 +165,55 @@ export async function requestStop(chatId: string) {
   return !error;
 }
 
-/** Turn stored file paths back into data the model can read. */
-export async function expandStoredFiles(messages: UIMessage[]) {
-  const gate = await requireStudio();
-  if (!gate) return messages;
-  return Promise.all(
+/**
+ * Turn stored file links back into data the model can read.
+ * `gate` is the client already checked for this request, so sign-in is not looked up again.
+ * A link that cannot be read is removed and named in `failed`, instead of being left as sb://.
+ */
+export async function expandStoredFiles(
+  messages: UIMessage[],
+  gate?: StudioGate,
+): Promise<{ messages: UIMessage[]; failed: string[]; status: 400 | 502 | null }> {
+  const resolved = gate ?? (await requireStudio());
+  if (!resolved) return { messages, failed: [], status: null };
+  const failed: string[] = [];
+  let status: 400 | 502 | null = null;
+  // 502 wins over 400: a storage outage is reported even when another file is simply missing.
+  function note(name: string, next: 400 | 502) {
+    if (!failed.includes(name)) failed.push(name);
+    if (status !== 502) status = next;
+  }
+  const expanded = await Promise.all(
     messages.map(async (message) => ({
       ...message,
-      parts: await Promise.all(
-        message.parts.map(async (part) => {
-          if (part.type !== "file" || !part.url?.startsWith("sb://")) return part;
-          const parsed = part.url.match(/^sb:\/\/([^/]+)\/(.+)$/);
-          if (!parsed) return part;
-          const { data, error } = await gate.supabase.storage.from(parsed[1]).download(parsed[2]);
-          if (error || !data || data.size > 12_000_000) return part;
-          const bytes = Buffer.from(await data.arrayBuffer());
-          const media = part.mediaType || "application/octet-stream";
-          return { ...part, url: `data:${media};base64,${bytes.toString("base64")}` };
-        }),
-      ),
+      parts: (
+        await Promise.all(
+          message.parts.map(async (part) => {
+            if (part.type !== "file" || !part.url?.startsWith("sb://")) return part;
+            const name = part.filename?.trim() || "attachment";
+            const link = readStoredFileLink(part.url);
+            if (!link) {
+              note(name, 400);
+              return null;
+            }
+            try {
+              const { data, error } = await resolved.supabase.storage.from(link.bucket).download(link.path);
+              const problem = storedFileFailure({ error, bytes: data?.size ?? null });
+              if (problem || !data) {
+                note(name, problem ?? 400);
+                return null;
+              }
+              const bytes = Buffer.from(await data.arrayBuffer());
+              const media = part.mediaType || "application/octet-stream";
+              return { ...part, url: `data:${media};base64,${bytes.toString("base64")}` };
+            } catch {
+              note(name, 502);
+              return null;
+            }
+          }),
+        )
+      ).filter((part) => part != null),
     })),
   );
+  return { messages: expanded, failed, status };
 }
