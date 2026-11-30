@@ -458,6 +458,9 @@ export async function POST(request: Request) {
               other: priced.other,
               totalCents: priced.totalCents,
               ...(priced.unpriced.length > 0 ? { unpriced: priced.unpriced } : {}),
+              ...(priced.suggested?.length ? { suggested: priced.suggested } : {}),
+              ...(priced.sparse?.length ? { sparse: priced.sparse } : {}),
+              ...(priced.hollowBoxes?.length ? { hollowBoxes: priced.hollowBoxes } : {}),
               ...(priced.note ? { note: priced.note } : {}),
             };
           }),

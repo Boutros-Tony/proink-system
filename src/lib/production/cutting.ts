@@ -508,11 +508,37 @@ function compareScore(a: Score, b: Score) {
   return a.boards - b.boards;
 }
 
+type SplitRule = "horizontal" | "vertical" | "shorter-leftover" | "longer-leftover";
+
+function maxSideOrder(a: Blank, b: Blank) {
+  return Math.max(b.w, b.h) - Math.max(a.w, a.h) || b.w * b.h - a.w * a.h;
+}
+
+const PACK_ORDERS: Array<(a: Blank, b: Blank) => number> = [
+  maxSideOrder,
+  (a, b) => b.w * b.h - a.w * a.h || maxSideOrder(a, b),
+  (a, b) => b.w - a.w || b.h - a.h,
+  (a, b) => b.h - a.h || b.w - a.w,
+];
+
+const PACK_SPLITS: SplitRule[] = ["horizontal", "vertical", "shorter-leftover"];
+
 function packBlanks(blanks: Blank[], stocks: StockChoice[], kerf: number): OpenBoard[] {
   if (!blanks.length || !stocks.length) return [];
-  // Fill the largest sheet first. A smaller sheet replaces a large one only when every piece on
-  // that sheet fits on the smaller one, so the leftover is not another full large board.
-  return downgradeSparseBoards(greedyPack(blanks, stocks, kerf), stocks, kerf);
+  // A handful of guillotine passes. The first is the old order, so a tie keeps today's sheets.
+  let best: OpenBoard[] | null = null;
+  let bestScore: Score | null = null;
+  for (const order of PACK_ORDERS) {
+    for (const split of PACK_SPLITS) {
+      const packed = downgradeSparseBoards(consolidateBoards(greedyPack(blanks, stocks, kerf, order, split), stocks, kerf), stocks, kerf);
+      const score = scoreBoards(packed, blanks, stocks);
+      if (!best || !bestScore || compareScore(score, bestScore) < 0) {
+        best = packed;
+        bestScore = score;
+      }
+    }
+  }
+  return best ?? [];
 }
 
 function downgradeSparseBoards(boards: OpenBoard[], stocks: StockChoice[], kerf: number): OpenBoard[] {
@@ -521,11 +547,51 @@ function downgradeSparseBoards(boards: OpenBoard[], stocks: StockChoice[], kerf:
     const pieces = board.placed.map((piece) => ({ ...piece }));
     for (const stock of smallerFirst) {
       if (stock.width * stock.height >= board.stock.width * board.stock.height - 0.5) continue;
-      const packed = greedyPack(pieces, [stock], kerf);
-      if (packed.length === 1 && packed[0].placed.length === pieces.length) return packed[0];
+      for (const split of PACK_SPLITS) {
+        const packed = greedyPack(pieces, [stock], kerf, maxSideOrder, split);
+        if (packed.length === 1 && packed[0].placed.length === pieces.length) return packed[0];
+      }
     }
     return board;
   });
+}
+
+function placedBlank(placed: OpenBoard["placed"][number]): Blank {
+  return {
+    w: placed.w,
+    h: placed.h,
+    partId: placed.partId,
+    partName: placed.partName,
+    detail: placed.detail,
+    ...(placed.joinIndex !== undefined ? { joinIndex: placed.joinIndex } : {}),
+    ...(placed.joinCount !== undefined ? { joinCount: placed.joinCount } : {}),
+    ...(placed.shape ? { shape: placed.shape } : {}),
+    ...(placed.pair ? { pair: placed.pair } : {}),
+  };
+}
+
+/** The last two sheets are sometimes one. Largest stock first; the downgrade pass shrinks it if it can. */
+function consolidateBoards(boards: OpenBoard[], stocks: StockChoice[], kerf: number): OpenBoard[] {
+  let current = boards;
+  while (current.length >= 2) {
+    const pieces = current.slice(-2).flatMap((board) => board.placed.map(placedBlank));
+    const largestFirst = [...stocks].sort((a, b) => b.width * b.height - a.width * a.height);
+    let merged: OpenBoard | null = null;
+    for (const stock of largestFirst) {
+      if (!pieces.every((piece) => fitsStock(piece.w, piece.h, stock))) continue;
+      for (const split of PACK_SPLITS) {
+        const packed = greedyPack(pieces, [stock], kerf, maxSideOrder, split);
+        if (packed.length === 1 && packed[0].placed.length === pieces.length) {
+          merged = packed[0];
+          break;
+        }
+      }
+      if (merged) break;
+    }
+    if (!merged) break;
+    current = [...current.slice(0, -2), merged];
+  }
+  return current;
 }
 
 function scoreBoards(boards: OpenBoard[], blanks: Blank[], stocks: StockChoice[]): Score {
@@ -540,8 +606,8 @@ function scoreBoards(boards: OpenBoard[], blanks: Blank[], stocks: StockChoice[]
   return { waste: bought - used, cost, boards: boards.length, unplaced: blanks.length - placed, largeArea };
 }
 
-function greedyPack(blanks: Blank[], stocks: StockChoice[], kerf: number): OpenBoard[] {
-  const ordered = [...blanks].sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || b.w * b.h - a.w * a.h);
+function greedyPack(blanks: Blank[], stocks: StockChoice[], kerf: number, order: (a: Blank, b: Blank) => number, split: SplitRule): OpenBoard[] {
+  const ordered = [...blanks].sort(order);
   const boards: OpenBoard[] = [];
   for (const blank of ordered) {
     let best: { board: OpenBoard; freeIndex: number; pw: number; ph: number; rotated: boolean } | null = null;
@@ -560,7 +626,7 @@ function greedyPack(blanks: Blank[], stocks: StockChoice[], kerf: number): OpenB
       boards.push(board);
       best = { board, ...spot };
     }
-    commit(best.board, best.freeIndex, best.pw, best.ph, best.rotated, blank, kerf);
+    commit(best.board, best.freeIndex, best.pw, best.ph, best.rotated, blank, kerf, split);
   }
   return boards;
 }
@@ -603,15 +669,28 @@ function bestSpot(board: OpenBoard, blank: Rect): Spot | null {
   return best;
 }
 
-function commit(board: OpenBoard, freeIndex: number, pw: number, ph: number, rotated: boolean, blank: Blank, kerf: number) {
+/** Horizontal keeps a full-width strip below the piece. Vertical keeps a full-height strip beside it. */
+function throughCut(rule: SplitRule, remainW: number, remainH: number): "horizontal" | "vertical" {
+  if (rule === "horizontal") return "horizontal";
+  if (rule === "vertical") return "vertical";
+  if (rule === "shorter-leftover") return remainW <= remainH ? "horizontal" : "vertical";
+  return remainW >= remainH ? "horizontal" : "vertical";
+}
+
+function commit(board: OpenBoard, freeIndex: number, pw: number, ph: number, rotated: boolean, blank: Blank, kerf: number, split: SplitRule) {
   const free = board.free[freeIndex];
   const x = free.x;
   const y = free.y;
   const remainW = free.w - pw;
   const remainH = free.h - ph;
   const next = board.free.filter((_, index) => index !== freeIndex);
-  if (remainW > kerf) next.push({ x: x + pw + kerf, y, w: remainW - kerf, h: ph });
-  if (remainH > kerf) next.push({ x: free.x, y: y + ph + kerf, w: free.w, h: remainH - kerf });
+  if (throughCut(split, remainW, remainH) === "vertical") {
+    if (remainW > kerf) next.push({ x: x + pw + kerf, y: free.y, w: remainW - kerf, h: free.h });
+    if (remainH > kerf) next.push({ x, y: y + ph + kerf, w: pw, h: remainH - kerf });
+  } else {
+    if (remainW > kerf) next.push({ x: x + pw + kerf, y, w: remainW - kerf, h: ph });
+    if (remainH > kerf) next.push({ x: free.x, y: y + ph + kerf, w: free.w, h: remainH - kerf });
+  }
   board.free = next;
   board.placed.push({ ...blank, x, y, pw, ph, rotated });
 }
@@ -747,6 +826,16 @@ function sameBlade(materialName: string, piece: PartMaterial, blade: BladeAdvice
   return bladeFor(piece, [materialName]).id === blade.id;
 }
 
+/** The blade the boards are cut with. A display name is ignored unless the piece is glass, the book has no board, or those boards use more than one blade. */
+function bladeForLoose(part: Pick<ScenePart, "name" | "material" | "sourceMaterial" | "label">, materials: CuttingMaterial[]): BladeAdvice {
+  const piece = part.material ?? "paint";
+  const pool = materialsForPiece(materials, piece);
+  const blades = new Set(pool.map((material) => bladeFor(material.piece ?? piece, [material.name]).id));
+  if (piece === "glass" || pool.length === 0 || blades.size > 1) return bladeFor(piece, [part.name, part.sourceMaterial ?? "", part.label ?? ""]);
+  const board = pool[0];
+  return bladeFor(board.piece ?? piece, [board.name]);
+}
+
 /** Painted pieces are cut from MDF when the price book has no painted board. A painted board, when there is one, still wins. */
 export function materialsForPiece<T extends { piece: PartMaterial | null }>(materials: T[], piece: PartMaterial): T[] {
   const direct = materials.filter((material) => material.piece === piece);
@@ -790,8 +879,8 @@ export type ThicknessMismatch = { panelMm: number; boardMm: number; label: strin
 export function thicknessMismatch(part: ScenePart, materials: CuttingMaterial[]): ThicknessMismatch | null {
   if (part.materialId || equipmentKind(part)) return null;
   const piece = part.material ?? "paint";
-  const blade = bladeFor(piece, [part.name, part.sourceMaterial ?? "", part.label ?? ""]);
-  const family = materialsForPiece(materials, piece).filter((material) => sameBlade(material.name, piece, blade));
+  const blade = bladeForLoose(part, materials);
+  const family = materialsForPiece(materials, piece).filter((material) => sameBlade(material.name, material.piece ?? piece, blade));
   if (family.length === 0 || family.some((material) => material.thicknessMm === undefined)) return null;
   const panelMm = panelThicknessMm(part);
   if (panelMm > THIN_PIECE_MM) return null;
@@ -819,18 +908,24 @@ export function buildCuttingPlan(parts: ScenePart[], materials: CuttingMaterial[
       buckets.set(key, bucket);
       continue;
     }
-    const blade = bladeFor(piece, [part.name, part.sourceMaterial ?? "", part.label ?? ""]);
-    const candidates = materialsForPiece(materials, piece).filter((material) => sameBlade(material.name, piece, blade));
+    // Painted panels and raw ribs that resolve to the same sheets share one pile, so the rib is not a board of its own.
+    const pool = materialsForPiece(materials, piece);
+    const blade = bladeForLoose(part, materials);
+    const candidates = pool.filter((material) => sameBlade(material.name, material.piece ?? piece, blade));
     const thickness = boardThicknessFor(part, candidates);
-    const key = thickness === null ? `${piece}:${blade.id}` : `${piece}:${blade.id}:${formatThicknessMm(thickness)}`;
-    const bucket = buckets.get(key) ?? { key, piece, blade, parts: [], row: null, thickness };
+    const matching = candidates.filter((material) => thickness === null || material.thicknessMm === undefined || material.thicknessMm === thickness);
+    const hasPaintBoard = materials.some((material) => material.piece === "paint");
+    const fallback: PartMaterial = piece === "paint" && !hasPaintBoard ? "mdf" : piece;
+    const key = matching.length > 0 ? `stock:${blade.id}:${matching.map((material) => material.id).sort().join(",")}` : `${fallback}:${blade.id}`;
+    const bucketPiece = matching.length > 0 ? (matching.find((material) => material.piece)?.piece ?? piece) : fallback;
+    const bucket = buckets.get(key) ?? { key, piece: bucketPiece, blade, parts: [], row: null, thickness };
     bucket.parts.push(part);
     buckets.set(key, bucket);
   }
 
   const groups: MaterialCut[] = [];
   for (const { key, piece, blade: sawBlade, parts: used, row, thickness } of buckets.values()) {
-    const family = row ? [row] : materialsForPiece(materials, piece).filter((material) => sameBlade(material.name, piece, sawBlade));
+    const family = row ? [row] : materialsForPiece(materials, piece).filter((material) => sameBlade(material.name, material.piece ?? piece, sawBlade));
     const matching = family.filter((material) => thickness === null || material.thicknessMm === undefined || material.thicknessMm === thickness);
     const source = matching.find((material) => material.unit === "board") ?? matching[0];
     const cutter = source ? (source.cutter ?? defaultCutter(source)) : sawBlade.id === "acrylic" ? "laser" : "saw";

@@ -227,13 +227,15 @@ function isMaterialLine(line: CostLine) {
 }
 
 /** Board area of the pieces cut from one sheet line. A piece that names its Materials entry counts only for that entry. */
-function boardArea(parts: ScenePart[], line?: Pick<CostLine, "sku" | "piece">) {
+function boardArea(parts: ScenePart[], line?: Pick<CostLine, "sku" | "piece">, paintOnMdf = false) {
   const materialId = line?.sku.startsWith("MAT-") ? line.sku.slice(4) : null;
   return parts.reduce((sum, part) => {
     if (part.kind === "equipment" || part.kind === "rental") return sum;
     if (line && (materialId || line.piece)) {
       const own = part.materialId === materialId;
-      const byType = !part.materialId && Boolean(line.piece) && (part.material ?? "paint") === line.piece;
+      const material = part.material ?? "paint";
+      // Painted pieces share the MDF line when the quote bought no painted sheet.
+      const byType = !part.materialId && Boolean(line.piece) && (material === line.piece || (paintOnMdf && line.piece === "mdf" && material === "paint"));
       if (!own && !byType) return sum;
     }
     return sum + partBoardAreaMm2(part);
@@ -267,6 +269,7 @@ type ItemBucket = { id: string; title: string; parts: ScenePart[]; allocations: 
  */
 export function buildSections(document: DesignDocument, lines: CostLine[], marginPercent: number, meta: QuoteMeta, previous: QuoteSection[] = []): QuoteSection[] {
   const billable = lines.filter((line) => !line.excluded);
+  const paintOnMdf = !billable.some((entry) => isMaterialLine(entry) && entry.piece === "paint");
   const buckets: ItemBucket[] = [];
   const byId = new Map<string, ItemBucket>();
   const take = (id: string, title: string) => {
@@ -322,7 +325,7 @@ export function buildSections(document: DesignDocument, lines: CostLine[], margi
       continue;
     }
     if (isMaterialLine(line)) {
-      const weights = buckets.map((bucket) => boardArea(bucket.parts, line));
+      const weights = buckets.map((bucket) => boardArea(bucket.parts, line, paintOnMdf));
       spread(line, weights.some((weight) => weight > 0) ? weights : weightNow());
       continue;
     }

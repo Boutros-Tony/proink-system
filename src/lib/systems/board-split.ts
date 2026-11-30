@@ -41,13 +41,16 @@ function quantityFor(cents: number, unitCents: number) {
 }
 
 /** Board area of the pieces that belong on this sheet line. Same match as the quotation rows. */
-function areaFor(parts: ScenePart[], line: Pick<BomLine, "sku" | "piece">) {
+function areaFor(parts: ScenePart[], line: Pick<BomLine, "sku" | "piece">, book: PriceBook) {
   const materialId = line.sku.startsWith("MAT-") ? line.sku.slice(4) : null;
+  // Painted pieces are cut from MDF when the book has no painted sheet, so they share that board.
+  const paintOnMdf = line.piece === "mdf" && !book.materials.some((material) => material.piece === "paint");
   return parts.reduce((sum, part) => {
     if (part.kind === "equipment" || part.kind === "rental") return sum;
     if (materialId || line.piece) {
       const own = part.materialId === materialId;
-      const byType = !part.materialId && Boolean(line.piece) && (part.material ?? "paint") === line.piece;
+      const material = part.material ?? "paint";
+      const byType = !part.materialId && Boolean(line.piece) && (material === line.piece || (paintOnMdf && material === "paint"));
       if (!own && !byType) return sum;
     }
     return sum + partBoardAreaMm2(part);
@@ -68,7 +71,7 @@ function finishWeight(parts: ScenePart[], line: BomLine, book: PriceBook) {
 
 function weightsFor(line: BomLine, groups: { parts: ScenePart[] }[], book: PriceBook) {
   const material = line.sku.startsWith("MAT-") || line.group === "materials";
-  const direct = groups.map((group) => (material ? areaFor(group.parts, line) : finishWeight(group.parts, line, book)));
+  const direct = groups.map((group) => (material ? areaFor(group.parts, line, book) : finishWeight(group.parts, line, book)));
   if (direct.some((weight) => weight > 0)) return direct;
   const area = groups.map((group) => group.parts.reduce((sum, part) => sum + partBoardAreaMm2(part), 0));
   if (area.some((weight) => weight > 0)) return area;

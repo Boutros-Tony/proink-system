@@ -2,11 +2,12 @@ import { seedCatalog } from "@/lib/systems/catalog";
 import type { ExtraLine } from "@/lib/systems/costing";
 import { splitPricedLines } from "@/lib/systems/board-split";
 import { bookForJob } from "@/lib/systems/modular/job-materials";
-import { estimateMaterials, type PriceBook } from "@/lib/systems/materials";
+import { estimateMaterials, THIN_PIECE_MM, type PriceBook } from "@/lib/systems/materials";
 import { placeElements, resolveItemId, type ElementDraft } from "@/lib/systems/modular/elements";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import type { DesignDocument, PartMaterial } from "@/lib/systems/modular/schema";
 import type { BomLine } from "@/lib/systems/types";
+import type { CuttingPlan } from "@/lib/production/cutting";
 
 export type BoardPieceInput = {
   name: string;
@@ -19,7 +20,16 @@ export type BoardPieceInput = {
   item?: string;
 };
 
-export type PricedBoard = { name: string; size: string | null; boards: number; unit: string; totalCents: number };
+export type PricedBoard = {
+  name: string;
+  size: string | null;
+  boards: number;
+  unit: string;
+  totalCents: number;
+  /** Pieces on these sheets, and how full each sheet is, fullest first. */
+  pieces?: number;
+  usedPercents?: number[];
+};
 
 export type PricedBoards = {
   /** The job document with item names added. Parts are the ones that were already there. */
@@ -30,6 +40,12 @@ export type PricedBoards = {
   other: { description: string; totalCents: number }[];
   totalCents: number;
   unpriced: { name: string; reason: string }[];
+  /** A bought sheet under 15% full. The model should check the piece's material and thickness. */
+  sparse?: { board: string; usedPercent: number; pieceCount?: number; pieces: string[] }[];
+  /** Sheets the plan packed but the shop has not priced. */
+  suggested?: { name: string; sheets: number; pieces: number; usedPercents: number[] }[];
+  /** Input pieces thicker than a flat panel, unfolded into six faces. */
+  hollowBoxes?: string[];
   note?: string;
 };
 
@@ -92,6 +108,8 @@ export function priceBoardPieces(document: DesignDocument, pieces: BoardPieceInp
     const reason = part.materialId ? `No shop price for material ${part.materialId}.` : `No shop price for ${part.material ?? "this material"}.`;
     return [{ name: part.name, reason }];
   });
+  const cutting = produced.cutting;
+  const hollowBoxes = [...new Set(pieces.flatMap((piece) => (Math.min(piece.width, piece.height, piece.thickness) > THIN_PIECE_MM ? [piece.name] : [])))];
 
   return {
     document: next,
@@ -105,12 +123,17 @@ export function priceBoardPieces(document: DesignDocument, pieces: BoardPieceInp
         boards: usage.quantity,
         unit: usage.unit,
         totalCents: usage.totalCents,
+        pieces: usage.pieces,
+        usedPercents: usedPercents(cutting, usage.materialId),
       })),
     other: counted
       .filter((line) => !line.sku.startsWith("MAT-"))
       .map((line) => ({ description: line.description, totalCents: line.totalCents })),
     totalCents: counted.reduce((sum, line) => sum + line.totalCents, 0),
     unpriced,
+    sparse: sparseBoards(cutting),
+    suggested: suggestedSheets(cutting),
+    ...(hollowBoxes.length > 0 ? { hollowBoxes } : {}),
     ...(unknown.length > 0 ? { note: `These ids are not in the shop's sheets, so those pieces were priced by material instead: ${unknown.join(", ")}.` } : {}),
   };
 }
@@ -132,17 +155,93 @@ export function briefPriceBoards(output: unknown) {
     other?: { description?: string; totalCents?: number }[];
     totalCents?: number;
     unpriced?: { name?: string; reason?: string }[];
+    sparse?: { board?: string; usedPercent?: number; pieceCount?: number; pieces?: string[] }[];
+    suggested?: { name?: string; sheets?: number; pieces?: number; usedPercents?: number[] }[];
+    hollowBoxes?: string[];
     note?: string;
   };
   if (typeof record.error === "string" && record.error) return record.error;
   const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
   const lines: string[] = [];
   for (const board of record.boards ?? []) {
-    lines.push(`${board.name}${board.size ? `, ${board.size}` : ""}: ${board.boards} ${board.unit} at ${dollars(board.totalCents)}.`);
+    const bits: string[] = [];
+    if (typeof board.pieces === "number") bits.push(countNoun(board.pieces, "piece", "pieces"));
+    if (board.usedPercents?.length) bits.push(`${board.usedPercents.map((value) => `${value}%`).join(", ")} used`);
+    const extra = bits.length ? ` (${bits.join("; ")})` : "";
+    lines.push(`${boardLabel(board.name, board.size)}: ${board.boards} ${board.unit} at ${dollars(board.totalCents)}${extra}.`);
   }
   for (const line of record.other ?? []) lines.push(`${line.description ?? "Line"}: ${dollars(line.totalCents ?? 0)}.`);
   lines.push(`Total: ${dollars(record.totalCents ?? 0)}.`);
   for (const piece of record.unpriced ?? []) lines.push(`Could not price ${piece.name}: ${piece.reason}`);
+  for (const sheet of record.suggested ?? []) {
+    const percents = sheet.usedPercents ?? [];
+    const used = percents.length ? ` (${percents.map((value) => `${value}%`).join(", ")} used)` : "";
+    lines.push(
+      `Unpriced (no shop board): ${sheet.name ?? "Sheet"} — ${countNoun(sheet.sheets ?? 0, "sheet", "sheets")} estimated for ${countNoun(sheet.pieces ?? 0, "piece", "pieces")}${used}. Call addJobMaterial with the sheet size and price to price them.`,
+    );
+  }
+  for (const row of record.sparse ?? []) {
+    const names = (row.pieces ?? []).slice(0, 4);
+    const total = typeof row.pieceCount === "number" ? row.pieceCount : names.length;
+    lines.push(`Sparse board: ${row.board} (${row.usedPercent}% used, ${countNoun(total, "piece", "pieces")}: ${names.join(", ")}) — check if its material or thickness should share another board.`);
+  }
+  if (record.hollowBoxes?.length) lines.push(`Note: thick pieces (> ${THIN_PIECE_MM} mm) were counted as 6-sided hollow boxes: ${record.hollowBoxes.join(", ")}.`);
   if (record.note) lines.push(record.note);
   return lines.join("\n");
+}
+
+function boardLabel(name: string, size: string | null) {
+  if (!size) return name;
+  const dims = size.match(/\d+/g) ?? [];
+  // The material name often already contains the sheet size.
+  if (dims.length >= 2 && dims.every((dim) => name.includes(dim))) return name;
+  return `${name}, ${size}`;
+}
+
+function countNoun(count: number, one: string, many: string) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function usedPercents(cutting: CuttingPlan, materialId: string) {
+  return cutting.groups.flatMap((group) => group.boards.filter((board) => board.stock.id === materialId).map((board) => board.usedPercent)).sort((a, b) => b - a);
+}
+
+function pieceNames(pieces: { partName: string }[]) {
+  const names: string[] = [];
+  for (const piece of pieces) {
+    if (names.includes(piece.partName)) continue;
+    names.push(piece.partName);
+    if (names.length === 4) break;
+  }
+  return names;
+}
+
+function sparseBoards(cutting: CuttingPlan) {
+  return cutting.groups
+    .filter((group) => !group.suggested)
+    .flatMap((group) =>
+      group.boards.flatMap((board) =>
+        board.usedPercent < 15
+          ? [{ board: board.stock.name, usedPercent: board.usedPercent, pieceCount: new Set(board.pieces.map((piece) => piece.partId)).size, pieces: pieceNames(board.pieces) }]
+          : [],
+      ),
+    );
+}
+
+function suggestedSheets(cutting: CuttingPlan) {
+  // A square-metre material is already priced. Its sheets are only a cutting guide.
+  return cutting.groups
+    .filter((group) => group.suggested && !group.soldByM2)
+    .flatMap((group) =>
+      group.tally.map((line) => {
+        const sheets = group.boards.filter((board) => board.stock.id === line.id);
+        const partIds = new Set(sheets.flatMap((board) => board.pieces.map((piece) => piece.partId)));
+        return {
+          name: line.name,
+          sheets: line.count,
+          pieces: partIds.size,
+          usedPercents: sheets.map((board) => board.usedPercent).sort((a, b) => b - a),
+        };
+      }),
+    );
 }

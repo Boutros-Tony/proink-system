@@ -104,6 +104,19 @@ describe("quotation sections", () => {
     expect(sections.reduce((sum, section) => sum + (section.costCents ?? 0), 0)).toBe(10000 + 4920 + 60000);
   });
 
+  it("gives a painted piece a share of the MDF board when the quote has no painted sheet", () => {
+    const document = createEmptyDesign();
+    document.groups = { "item-a": "Counter", "item-b": "Plinth" };
+    document.parts = [
+      { id: "a", name: "Side", shape: "box", x: 0, y: 0, z: 0, width: 2000, height: 1000, depth: 17, material: "paint", group: "item-a" },
+      { id: "b", name: "Rib", shape: "box", x: 0, y: 0, z: 0, width: 1000, height: 1000, depth: 17, material: "mdf", group: "item-b" },
+    ];
+    const board = { ...line("board", "materials", "MDF 17 mm", 3000), sku: "MAT-mdf-17", piece: "mdf" };
+    const sections = buildSections(document, [board], 0, emptyQuoteMeta());
+    expect(sections.find((section) => section.itemId === "item-a")?.costCents).toBe(2000);
+    expect(sections.find((section) => section.itemId === "item-b")?.costCents).toBe(1000);
+  });
+
   it("rebuilds an older cost-type quotation into items", () => {
     const old = buildSections(stand(), [line("board", "materials", "MDF board", 10000)], 20, emptyQuoteMeta()).map((section) => ({
       ...section,

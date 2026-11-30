@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { buildCuttingPlan, bladeFor, tallyText, type CuttingMaterial } from "./cutting";
+import { finishingLines } from "../systems/finishing";
+import { defaultPriceBook } from "../systems/materials";
 import type { ScenePart } from "../systems/modular/schema";
+import { buildCuttingPlan, bladeFor, tallyText, type CuttingMaterial } from "./cutting";
 
 function sheet(id: string, name: string, width: number, height: number, priceCents: number, piece: CuttingMaterial["piece"] = "paint"): CuttingMaterial {
   return { id, name, piece, unit: "board", priceCents, boardWidthMm: width, boardHeightMm: height, thicknessMm: 18, wastePercent: 15 };
 }
 
-function panel(id: string, name: string, width: number, height: number, material: ScenePart["material"] = "paint"): ScenePart {
-  return { id, name, shape: "box", x: 0, y: 0, z: 0, width, height, depth: 18, material };
+function panel(id: string, name: string, width: number, height: number, material: ScenePart["material"] = "paint", depth = 18): ScenePart {
+  return { id, name, shape: "box", x: 0, y: 0, z: 0, width, height, depth, material };
 }
 
 describe("cutting plan", () => {
@@ -112,5 +114,99 @@ describe("cutting plan", () => {
     expect(bladeFor("glass", ["Tempered glass"]).id).toBe("glass");
     expect(bladeFor("glass", ["Plexi letters S I C"]).id).toBe("acrylic");
     expect(bladeFor("metal", ["Aluminum sheet"]).id).toBe("metal");
+  });
+});
+
+describe("shared boards", () => {
+  const book = defaultPriceBook();
+
+  it("cuts 41 painted panels and one raw rib from two large MDF boards, and paints only the panels", () => {
+    const painted = Array.from({ length: 41 }, (_, index) => panel(`p${index}`, `Panel ${index + 1}`, 2900, 83, "paint", 17));
+    const rib = panel("rib", "Plinth centre rib", 970, 80, "mdf", 17);
+    const parts = [...painted, rib];
+    const plan = buildCuttingPlan(parts, book.materials);
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0].partIds).toHaveLength(42);
+    expect(plan.groups[0].boards).toHaveLength(2);
+    expect(plan.groups[0].tally).toEqual([expect.objectContaining({ id: "mdf-17-3660x1830", count: 2 })]);
+    const lines = finishingLines(parts, book);
+    expect(lines.find((line) => line.key === "FIN-fin-paint")?.description).toContain("41 pieces");
+    expect(lines.find((line) => line.key === "FIN-fin-primer")?.description).toContain("41 pieces");
+  });
+
+  it("keeps a painted piece named like glass or metal on the MDF boards", () => {
+    const plan = buildCuttingPlan(
+      [panel("frame", "Mirror frame", 500, 400, "paint", 17), panel("backer", "Metal bracket support", 500, 400, "paint", 17)],
+      book.materials,
+    );
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0].suggested).toBe(false);
+    expect(plan.groups[0].blade.id).toBe("panel");
+    expect(plan.groups[0].tally.every((line) => book.materials.find((material) => material.id === line.id)?.piece === "mdf")).toBe(true);
+  });
+
+  it("packs sheet metal, plywood, and a named acrylic sheet on their own boards", () => {
+    const steel: CuttingMaterial = {
+      id: "steel-2",
+      name: "Steel sheet 2 mm",
+      piece: "metal",
+      unit: "board",
+      priceCents: 8000,
+      boardWidthMm: 2500,
+      boardHeightMm: 1250,
+      thicknessMm: 2,
+      wastePercent: 10,
+    };
+    const plan = buildCuttingPlan(
+      [
+        panel("m1", "Mirror frame", 1000, 500, "metal", 2),
+        panel("m2", "Bracket", 1000, 500, "metal", 2),
+        panel("ply", "Metal bracket backer", 1000, 500, "wood", 18),
+        { ...panel("a1", "Acrylic shelf support", 400, 200, "glass", 2), materialId: "acrylic-clear-2" },
+        { ...panel("a2", "Acrylic shelf support 2", 400, 200, "glass", 2), materialId: "acrylic-clear-2" },
+      ],
+      [...book.materials, steel],
+    );
+    const metal = plan.groups.find((group) => group.partIds.includes("m1"))!;
+    expect(metal.suggested).toBe(false);
+    expect(metal.partIds.sort()).toEqual(["m1", "m2"]);
+    expect(metal.tally).toEqual([expect.objectContaining({ id: "steel-2", count: 1 })]);
+    const plywood = plan.groups.find((group) => group.partIds.includes("ply"))!;
+    expect(plywood.tally).toEqual([expect.objectContaining({ id: "plywood-18", count: 1 })]);
+    const acrylic = plan.groups.find((group) => group.id === "row:acrylic-clear-2")!;
+    expect(acrylic.tally).toEqual([expect.objectContaining({ id: "acrylic-clear-2", count: 1 })]);
+    expect(acrylic.boards[0].pieces).toHaveLength(2);
+  });
+});
+
+describe("packing strategies", () => {
+  it("fits a tall piece beside a wide one when a horizontal-only split cannot", () => {
+    // 800×500 leaves a 400×800 strip only if the cut runs the full height. A horizontal cut leaves that strip 500 tall.
+    const glass: CuttingMaterial = {
+      id: "glass-sheet",
+      name: "Glass sheet",
+      piece: "glass",
+      unit: "board",
+      priceCents: 1000,
+      boardWidthMm: 1200,
+      boardHeightMm: 800,
+      thicknessMm: 6,
+      wastePercent: 10,
+    };
+    const plan = buildCuttingPlan(
+      [panel("wide", "Wide", 800, 500, "glass", 6), panel("tall", "Tall", 400, 800, "glass", 6), panel("foot", "Foot", 800, 300, "glass", 6)],
+      [glass],
+    );
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0].boards).toHaveLength(1);
+    expect(plan.groups[0].boards[0].pieces).toHaveLength(3);
+  });
+
+  it("packs a hundred pieces across the strategies in well under a second", () => {
+    const parts = Array.from({ length: 100 }, (_, index) => panel(`n${index}`, `Nest ${index}`, 300, 200, "mdf", 17));
+    const start = performance.now();
+    const plan = buildCuttingPlan(parts, defaultPriceBook().materials);
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(plan.groups[0].boards.flatMap((board) => board.pieces)).toHaveLength(100);
   });
 });

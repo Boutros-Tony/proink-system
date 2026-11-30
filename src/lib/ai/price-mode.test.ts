@@ -11,7 +11,7 @@ import { hasBlockingIssues, validateDesign } from "@/lib/systems/modular/validat
 import { buildSections, emptyQuoteMeta } from "@/lib/systems/sections";
 import type { BomLine } from "@/lib/systems/types";
 import { PRICE_TOOLS, pricePrompt } from "./price-prompt";
-import { priceBoardPieces } from "./price-boards";
+import { briefPriceBoards, priceBoardPieces } from "./price-boards";
 
 const DRAWING_TOOLS = ["addElements", "addParts", "updateParts", "moveParts", "removeParts", "arrangeParts", "assemble", "applyTemplate", "applyDesignPatch", "inspect", "generateStandImage", "blenderPython", "blenderLook"];
 
@@ -113,5 +113,49 @@ describe("pricing mode", () => {
     expect(rows.some((row) => (row.costCents ?? 0) > 0)).toBe(true);
     expect(reviewIssues(priced.document)).toEqual([]);
     expect(hasBlockingIssues(validateDesign(priced.document, seedCatalog(), book))).toBe(false);
+  });
+
+  it("shares one MDF board between a painted item and a raw item, and paints only the painted one", () => {
+    const book = defaultPriceBook();
+    const priced = priceBoardPieces(
+      createEmptyDesign(),
+      [
+        { name: "Painted side", width: 1000, height: 800, thickness: 17, material: "paint", item: "Counter" },
+        { name: "Raw rib", width: 1000, height: 400, thickness: 17, material: "mdf", item: "Plinth" },
+      ],
+      book,
+    );
+    const boards = priced.extras.filter((line) => line.ref?.startsWith("material:"));
+    expect(boards.some((line) => line.item === "item-counter")).toBe(true);
+    expect(boards.some((line) => line.item === "item-plinth")).toBe(true);
+    const boardTotal = priced.boards.reduce((sum, board) => sum + board.totalCents, 0);
+    const share = boards.reduce((sum, line) => sum + lineCents(line.quantity, line.unitCents), 0);
+    expect(Math.abs(share - boardTotal)).toBeLessThanOrEqual(boards.length);
+    const finish = priced.extras.filter((line) => line.ref === "item:fin-paint" || line.ref === "item:fin-primer");
+    expect(finish.length).toBeGreaterThan(0);
+    expect(finish.every((line) => line.item === "item-counter")).toBe(true);
+  });
+
+  it("tells the model how full each board is, when a sheet is sparse, and when a sheet is unpriced", () => {
+    const book = defaultPriceBook();
+    const sparse = priceBoardPieces(createEmptyDesign(), [{ name: "Marker", width: 800, height: 400, thickness: 17, material: "paint" }], book);
+    const sparseText = briefPriceBoards(sparse);
+    expect(sparse.boards[0]?.usedPercents?.length).toBeGreaterThan(0);
+    expect(sparseText).toMatch(/1 piece; \d+% used/);
+    expect(sparse.sparse?.some((row) => row.usedPercent < 15)).toBe(true);
+    expect(sparseText).toMatch(/Sparse board: MDF 17 mm, 2440 × 1220 \(\d+% used, 1 piece: Marker\)/);
+
+    const metal = priceBoardPieces(
+      createEmptyDesign(),
+      Array.from({ length: 6 }, (_, index) => ({ name: `Bracket ${index + 1}`, width: 1200, height: 600, thickness: 2, material: "metal" as const })),
+      book,
+    );
+    const metalText = briefPriceBoards(metal);
+    expect(metal.suggested?.some((sheet) => sheet.name.includes("Metal sheet") && sheet.sheets >= 1)).toBe(true);
+    expect(metalText).toMatch(/Unpriced \(no shop board\): Metal sheet 2500 × 1250 mm — \d+ sheets estimated for \d+ pieces \(\d+%, \d+% used\)/);
+
+    const thick = priceBoardPieces(createEmptyDesign(), [{ name: "Plinth box", width: 400, height: 600, thickness: 80, material: "paint" }], book);
+    expect(thick.hollowBoxes).toEqual(["Plinth box"]);
+    expect(briefPriceBoards(thick)).toContain("Note: thick pieces (> 50 mm) were counted as 6-sided hollow boxes: Plinth box.");
   });
 });
