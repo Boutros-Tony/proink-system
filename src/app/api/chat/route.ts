@@ -38,7 +38,7 @@ import { bookForJob, addJobMaterial } from "@/lib/systems/modular/job-materials"
 import { addParts, editableIds, moveParts, partIds, removeParts, updateParts } from "@/lib/systems/modular/ops";
 import { applyDesignPatch } from "@/lib/systems/modular/patch";
 import { arrangeParts, checkAssembly, placementSchema } from "@/lib/systems/modular/assemble";
-import { ASSEMBLE_TOOLS, assemblePrompt, assemblyBatchPlan } from "@/lib/ai/assemble-prompt";
+import { ASSEMBLE_TOOLS, assemblePrompt, assemblyBatchPlan, nextAssemblyBatch } from "@/lib/ai/assemble-prompt";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import { setReview } from "@/lib/systems/modular/review";
 import { applyItemEdits, buildSections } from "@/lib/systems/sections";
@@ -195,6 +195,7 @@ function briefAssembly(output: unknown) {
   const record = output as {
     error?: string;
     deferred?: boolean;
+    batched?: boolean;
     placed?: number;
     rejected?: { id: string; reason: string }[];
     waiting?: string[];
@@ -206,9 +207,11 @@ function briefAssembly(output: unknown) {
   const lines = [`Placed ${record.placed ?? 0} pieces.`];
   for (const item of record.rejected ?? []) lines.push(`Not placed ${item.id}: ${item.reason}`);
   if (record.waiting?.length) {
-    const shown = record.waiting.slice(0, 25).join(", ");
-    const extra = record.waiting.length > 25 ? ` … (${record.waiting.length} total)` : "";
-    lines.push(`Not placed yet: ${shown}${extra}. Place the next batch of pieces.`);
+    if (record.batched) {
+      lines.push(`${record.waiting.length} pieces remain in upcoming batches — see <place-now> for the next batch.`);
+    } else {
+      lines.push(`Not placed yet: ${record.waiting.join(", ")}.`);
+    }
   }
   const problems = [...(record.check?.overlaps ?? []), ...(record.check?.floating ?? [])];
   lines.push(problems.length ? `Fix: ${problems.join("; ")}.` : "No piece passes through another and nothing floats.");
@@ -421,8 +424,29 @@ export async function POST(request: Request) {
   }
 
   /** What assembly placed and could not place during this reply, across every arrangeParts call. */
-  const assembled = { placed: placedIdsFromTrailingAssembly(messages), rejected: new Map<string, string>() };
+  const assembled = {
+    placed: placedIdsFromTrailingAssembly(messages),
+    rejected: new Map<string, string>(),
+    rejectCounts: new Map<string, number>(),
+    issuePartIds: new Set<string>(),
+  };
   let inAssembleTool = false;
+  function skippedAssemblyIds() {
+    const skip = new Set<string>();
+    for (const [id, count] of assembled.rejectCounts) {
+      if (count >= 2 && !assembled.placed.has(id)) skip.add(id);
+    }
+    return skip;
+  }
+  function noteAssemblyIssues(check: { overlaps: string[]; floating: string[] }) {
+    assembled.issuePartIds.clear();
+    const known = partIds(current);
+    for (const line of [...check.overlaps, ...check.floating]) {
+      for (const match of line.matchAll(/\(([^()]+)\)/g)) {
+        if (known.has(match[1])) assembled.issuePartIds.add(match[1]);
+      }
+    }
+  }
   /** Successful production checks in this reply. The foreman runs at most twice. */
   let inspections = 0;
   const arrangeTool = tool({
@@ -436,15 +460,23 @@ export async function POST(request: Request) {
         for (const id of arranged.placed) {
           assembled.placed.add(id);
           assembled.rejected.delete(id);
+          assembled.rejectCounts.delete(id);
         }
-        for (const item of arranged.rejected) assembled.rejected.set(item.id, item.reason);
-        const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id)).map((part) => part.id);
+        for (const item of arranged.rejected) {
+          assembled.rejected.set(item.id, item.reason);
+          assembled.rejectCounts.set(item.id, (assembled.rejectCounts.get(item.id) ?? 0) + 1);
+        }
+        const skip = skippedAssemblyIds();
+        const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id) && !skip.has(part.id)).map((part) => part.id);
+        const batched = (assembleMode || inAssembleTool) && assemblyBatchPlan(current).batched;
         // While assembling a large stand in batches, check only the pieces placed so far so parked unplaced pieces do not cause false clashes.
         const toCheck =
           (assembleMode || inAssembleTool) && waiting.length > 0
             ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
             : current.parts;
-        return { document: current, placed: arranged.placed.length, rejected: arranged.rejected, waiting, check: checkAssembly(toCheck) };
+        const check = checkAssembly(toCheck);
+        noteAssemblyIssues(check);
+        return { document: current, placed: arranged.placed.length, rejected: arranged.rejected, waiting, batched, check };
       }),
     toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
   });
@@ -771,8 +803,12 @@ export async function POST(request: Request) {
           }
           const plan = assemblyBatchPlan(current);
           const continuingBatch = assembled.placed.size > 0 && current.parts.some((part) => !part.locked && !assembled.placed.has(part.id));
-          if (!continuingBatch) assembled.placed.clear();
+          if (!continuingBatch) {
+            assembled.placed.clear();
+            assembled.rejectCounts.clear();
+          }
           assembled.rejected.clear();
+          assembled.issuePartIds.clear();
           const history = assemblyHistory(messages);
           if (ask) history.push({ id: "assemble-request", role: "user", parts: [{ type: "text", text: ask }] });
           inAssembleTool = true;
@@ -780,7 +816,7 @@ export async function POST(request: Request) {
           try {
             sub = await generateText({
               model: resolved.model,
-              system: assemblePrompt(current, { placedIds: assembled.placed }),
+              system: assemblePrompt(current, { placedIds: assembled.placed, skipIds: skippedAssemblyIds(), issuePartIds: assembled.issuePartIds }),
               ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
               messages: await convertToModelMessages(history),
               tools: {
@@ -791,9 +827,20 @@ export async function POST(request: Request) {
                   toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
                 }),
               },
+              ...(plan.batched
+                ? {
+                    prepareStep: () => ({
+                      instructions: assemblePrompt(current, {
+                        placedIds: assembled.placed,
+                        skipIds: skippedAssemblyIds(),
+                        issuePartIds: assembled.issuePartIds,
+                      }),
+                    }),
+                  }
+                : {}),
               temperature: 0,
               stopWhen: [
-                stepCountIs(plan.batched ? Math.min(14, Math.max(6, plan.groupCount + 4)) : 4),
+                stepCountIs(plan.batched ? Math.min(18, Math.max(6, plan.totalBatches + 4)) : 4),
                 () => {
                   if (budgetReached()) {
                     continueTurn = true;
@@ -1134,12 +1181,12 @@ export async function POST(request: Request) {
   }
 
   const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
-  const assembleMaxSteps = assemblePlan?.batched ? Math.min(20, Math.max(8, assemblePlan.groupCount + 6)) : 6;
+  const assembleMaxSteps = assemblePlan?.batched ? Math.min(24, Math.max(8, assemblePlan.totalBatches + 6)) : 6;
   const modelLabel = [body.provider, body.model].filter(Boolean).join("/") || "unknown";
   const stream = streamText({
     model: resolved.model,
     system: assembleMode
-      ? assemblePrompt(current, { inspect: true, placedIds: assembled.placed })
+      ? assemblePrompt(current, { inspect: true, placedIds: assembled.placed, skipIds: skippedAssemblyIds(), issuePartIds: assembled.issuePartIds })
       : imageMode
         ? imagePrompt(current)
         : priceMode
@@ -1148,6 +1195,24 @@ export async function POST(request: Request) {
     ...providerOptions(),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
+    ...(assembleMode && assemblePlan?.batched
+      ? {
+          prepareStep: () => {
+            const skipIds = skippedAssemblyIds();
+            const batch = nextAssemblyBatch(current, assembled.placed, skipIds);
+            return {
+              instructions: assemblePrompt(current, {
+                inspect: true,
+                placedIds: assembled.placed,
+                skipIds,
+                issuePartIds: assembled.issuePartIds,
+              }),
+              // Lock out inspect while batches are still unplaced so each step stays focused on one arrangeParts call.
+              activeTools: batch ? ["arrangeParts"] : [...ASSEMBLE_TOOLS],
+            };
+          },
+        }
+      : {}),
     stopWhen: [
       stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : priceMode ? 8 : 20),
       () => {
