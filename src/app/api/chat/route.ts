@@ -3,6 +3,7 @@ import {
   createIdGenerator,
   createUIMessageStreamResponse,
   generateText,
+  isToolUIPart,
   stepCountIs,
   streamText,
   toUIMessageStream,
@@ -58,14 +59,26 @@ import { BLENDER_SECTION, BLENDER_TOOLS } from "@/lib/ai/blender-prompt";
 import { blenderAllowed, failed, lookInBlender, pullFromBlender, pushToBlender, runInBlender } from "@/lib/blender/bridge";
 import type { LookReply } from "@/lib/blender/protocol";
 import { attachedPictures, pictureList, zoomPicture } from "@/lib/ai/zoom";
+import {
+  continuationMetadata,
+  DEFERRED_TOOL_NOTE,
+  MAX_CONTINUATIONS,
+  readContinuationCount,
+  RUN_LIMIT_MS_LOCAL,
+  RUN_LIMIT_MS_PROD,
+  SOFT_LIMIT_MS_LOCAL,
+  SOFT_LIMIT_MS_PROD,
+} from "@/lib/ai/turn-continuation";
 
 export const maxDuration = 300;
 
-// Slow thinking models such as Claude Fable need minutes for a quote. Hosted, both stay under maxDuration.
-// The studio computer has no hosting limit, so a slow model can finish there and be judged on its result.
+// Vercel Hobby caps every request at 300s. We pause cleanly at SOFT_LIMIT_MS between steps and let the client
+// continue in a fresh request on the same assistant message, keeping RUN_LIMIT_MS as a hard safety net before 300s.
+// Locally there is no hosting limit, so a slow model can finish in one request.
 const LOCAL = process.env.NODE_ENV === "development";
-const RUN_LIMIT_MS = LOCAL ? 20 * 60_000 : 290_000;
-const ASSEMBLE_LIMIT_MS = LOCAL ? 20 * 60_000 : 180_000;
+const RUN_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
+const ASSEMBLE_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
+const SOFT_LIMIT_MS = LOCAL ? SOFT_LIMIT_MS_LOCAL : SOFT_LIMIT_MS_PROD;
 const SIDE_FACE =
   "On the side face the left edge is the front, toward the viewer, and the right edge is the back: topLeft is the top front corner, topRight the top back, bottomLeft the bottom front, bottomRight the bottom back. A chamfer's x and a hole's x run from the front edge toward the back.";
 const OUTLINE =
@@ -176,12 +189,14 @@ function briefAssembly(output: unknown) {
   if (!output || typeof output !== "object") return "Done.";
   const record = output as {
     error?: string;
+    deferred?: boolean;
     placed?: number;
     rejected?: { id: string; reason: string }[];
     waiting?: string[];
     check?: { overlaps?: string[]; floating?: string[] };
     note?: string;
   };
+  if (record.deferred) return record.note || DEFERRED_TOOL_NOTE;
   if (record.error) return record.error;
   const lines = [`Placed ${record.placed ?? 0} pieces.`];
   for (const item of record.rejected ?? []) lines.push(`Not placed ${item.id}: ${item.reason}`);
@@ -195,14 +210,21 @@ function briefAssembly(output: unknown) {
 /**
  * Assembly reads what the user wrote and the latest sheet they attached, nothing else.
  * Earlier replies and tool results are left out: the pieces are in the system prompt.
+ * When continuing a standalone Assemble run across requests, keep the trailing assistant step so it picks up where it left off.
  */
-function assemblyHistory(messages: UIMessage[]): UIMessage[] {
+function assemblyHistory(messages: UIMessage[], keepContinuation = false): UIMessage[] {
   const users = messages.filter((message) => message.role === "user");
   const withFile = users.findLast((message) => message.parts.some((part) => part.type === "file"));
-  return users.map((message) => ({
+  const base = users.map((message) => ({
     ...message,
     parts: message.parts.filter((part) => part.type === "text" || (part.type === "file" && message === withFile)),
   }));
+  if (!keepContinuation) return base;
+  const last = messages.at(-1);
+  if (last?.role === "assistant" && last.parts.some((part) => isToolUIPart(part) && part.state === "output-available")) {
+    return [...base, slimQuoteHistory([last])[0]];
+  }
+  return base;
 }
 
 /** Drop designs already stored in the chat before a quote request. The saved chat is not changed. */
@@ -333,6 +355,11 @@ export async function POST(request: Request) {
   const stored = await expandStoredFiles(body.messages ?? [], gate);
   if (stored.failed.length > 0) return storedFileError(stored.failed, stored.status ?? 400);
   const messages = stored.messages;
+  const startedAt = Date.now();
+  const continuationCount = readContinuationCount(messages);
+  const canContinue = continuationCount < MAX_CONTINUATIONS;
+  let continueTurn = false;
+  const budgetReached = () => canContinue && Date.now() - startedAt >= SOFT_LIMIT_MS;
   const pictures = buildMode || priceMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
   const costing = readCosting(body.costing);
@@ -723,6 +750,10 @@ export async function POST(request: Request) {
         inputSchema: z.object({ request: z.string().max(600).optional() }),
         execute: async ({ request: ask }, { abortSignal }) => {
           if (current.parts.length === 0) return { error: "There are no pieces to assemble yet." };
+          if (budgetReached()) {
+            continueTurn = true;
+            return { deferred: true, note: DEFERRED_TOOL_NOTE };
+          }
           assembled.placed.clear();
           assembled.rejected.clear();
           const history = assemblyHistory(messages);
@@ -741,7 +772,16 @@ export async function POST(request: Request) {
               }),
             },
             temperature: 0,
-            stopWhen: stepCountIs(4),
+            stopWhen: [
+              stepCountIs(4),
+              () => {
+                if (budgetReached()) {
+                  continueTurn = true;
+                  return true;
+                }
+                return false;
+              },
+            ],
             abortSignal,
           });
           const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id) && !assembled.rejected.has(part.id)).map((part) => part.id);
@@ -930,6 +970,10 @@ export async function POST(request: Request) {
         execute: async ({ focus }, { abortSignal }) => {
           if (current.parts.length === 0) return { error: "There are no pieces to check yet." };
           if (inspections >= 2) return { error: "The production check already ran twice in this reply. Report the open findings." };
+          if (continueTurn || budgetReached()) {
+            continueTurn = true;
+            return { deferred: true, note: DEFERRED_TOOL_NOTE };
+          }
           const asked = focus?.trim();
           const outcome = await inspectStand({
             document: current,
@@ -996,7 +1040,7 @@ export async function POST(request: Request) {
   }
   arrangeForAssembly = tools.arrangeParts.execute as never;
 
-  const outgoing = assembleMode ? assemblyHistory(messages) : buildMode || priceMode ? slimQuoteHistory(withMentions(messages)) : withMentions(messages);
+  const outgoing = assembleMode ? assemblyHistory(messages, true) : buildMode || priceMode ? slimQuoteHistory(withMentions(messages)) : withMentions(messages);
   if (buildMode) {
     const brief = ({ output }: { output: unknown }) => ({ type: "text" as const, value: briefQuoteResult(output) });
     for (const name of ["getDesign", "addElements", "updateParts", "moveParts", "removeParts", "applyTemplate", "applyDesignPatch", "blenderPython", "addJobMaterial"] as const) tools[name].toModelOutput = brief;
@@ -1068,7 +1112,16 @@ export async function POST(request: Request) {
     ...providerOptions(),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
-    stopWhen: stepCountIs(imageMode ? 4 : assembleMode ? 6 : priceMode ? 8 : 20),
+    stopWhen: [
+      stepCountIs(imageMode ? 4 : assembleMode ? 6 : priceMode ? 8 : 20),
+      () => {
+        if (continueTurn || budgetReached()) {
+          if (canContinue) continueTurn = true;
+          return true;
+        }
+        return false;
+      },
+    ],
     activeTools: assembleMode
       ? [...ASSEMBLE_TOOLS]
       : imageMode
@@ -1117,7 +1170,10 @@ export async function POST(request: Request) {
     messageMetadata: ({ part }) => {
       if (part.type !== "finish") return undefined;
       const spend = spendFor(providerId, modelId, part.totalUsage);
-      return spend ? { spend } : undefined;
+      const willContinue = continueTurn && !deadline.aborted && !stopper.signal.aborted;
+      const cont = continuationMetadata(willContinue, continuationCount);
+      if (!spend && !willContinue && continuationCount === 0) return undefined;
+      return { ...(spend ? { spend } : {}), ...cont };
     },
   });
   // The time limit ends the reply like Stop does, which the chat shows as nothing. Say why instead.

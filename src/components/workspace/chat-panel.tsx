@@ -54,6 +54,7 @@ import { setSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { inspectionLine, withDuration } from "@/lib/ai/chat-timing";
 import { findingIdsToAccept } from "@/lib/ai/kept-findings";
+import { isContinuingMessage, shouldAutoContinue } from "@/lib/ai/turn-continuation";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
 import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
@@ -68,6 +69,7 @@ import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/s
 type ToolOutput = {
   document?: unknown;
   error?: string;
+  deferred?: boolean;
   issues?: Array<{ severity: string; message: string }>;
   ids?: string[];
   suggestions?: unknown;
@@ -333,16 +335,99 @@ export function ChatProvider({
     [],
   );
 
+  const onOpenPanelRef = useRef(onOpenPanel);
+  useLayoutEffect(() => {
+    onOpenPanelRef.current = onOpenPanel;
+  });
+
+  const applyToolOutputs = useMemo(
+    () => (history: UIMessage[]) => {
+      let next: DesignDocument | null = null;
+      // The Price panel opens for a priced change only. Drawing and assembly keep the 3D view in front.
+      let repriced = false;
+      const costChanges: Array<(costing: Costing) => Costing> = [];
+      for (const message of history) {
+        for (const part of message.parts) {
+          if (!isToolUIPart(part) || part.state !== "output-available") continue;
+          const name = getToolName(part);
+          if (name === "generateStandImage") {
+            if (applied.current.has(part.toolCallId)) continue;
+            applied.current.add(part.toolCallId);
+            const output = part.output as ToolOutput;
+            if (typeof output.image === "string" && output.image.startsWith("data:")) {
+              setSimulation(output.image);
+            }
+            recordSpend(output);
+            continue;
+          }
+          if (name !== "suggestCosts" && name !== "editCosts" && name !== "groupSections" && name !== "priceBoards" && name !== "nameItems" && !(name in DOCUMENT_TOOLS)) continue;
+          if (applied.current.has(part.toolCallId)) continue;
+          applied.current.add(part.toolCallId);
+          const output = part.output as ToolOutput;
+          if (output.deferred) continue;
+          if (name === "groupSections" || name === "nameItems") {
+            const grouped = sectionSchema.array().safeParse(output.sections);
+            if (grouped.success) setCosting({ ...getCosting(), sections: grouped.data });
+            const moved = openDesignDocument(output.document);
+            if (moved.status === "ready") next = moved.document;
+            continue;
+          }
+          if (name === "priceBoards") {
+            const lines = extraLineSchema.array().safeParse(output.suggestions);
+            if (lines.success) costChanges.push((costing) => replaceCutExtras(costing, lines.data));
+            const moved = openDesignDocument(output.document);
+            if (moved.status === "ready") next = moved.document;
+            continue;
+          }
+          if (name === "suggestCosts") {
+            const lines = extraLineSchema.array().safeParse(output.suggestions);
+            if (lines.success && lines.data.length > 0) costChanges.push((costing) => addExtras(costing, lines.data));
+            const moved = openDesignDocument(output.document);
+            if (moved.status === "ready") next = moved.document;
+            continue;
+          }
+          if (name === "editCosts") {
+            const edits = costEditSchema.array().safeParse(output.edits);
+            if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
+            continue;
+          }
+          const opened = openDesignDocument(output.document);
+          if (opened.status === "ready") {
+            next = opened.document;
+            const edits = costEditSchema.array().safeParse(output.edits);
+            if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
+            if (name === "inspect" || name === "assemble") recordSpend(output);
+            else if (name === "addJobMaterial" || (modeRef.current === "design" && name !== "arrangeParts" && name !== "assemble")) repriced = true;
+          }
+        }
+      }
+      if (next) {
+        onDocument(next);
+        const id = getActiveChatId();
+        jobs.current = jobs.current.map((job) => (job.chatId === id ? { ...job, document: next } : job));
+        if (repriced) onOpenPanelRef.current("cost");
+      }
+      if (costChanges.length > 0) {
+        setCosting(costChanges.reduce((costing, change) => change(costing), getCosting()));
+        onOpenPanelRef.current("cost");
+      }
+    },
+    [onDocument],
+  );
+
   const { messages, sendMessage, status, error, setMessages, clearError, stop, addToolOutput } = useChat({
     transport,
-    // Continues only after the user answers askUser. A finished server tool step does not start another request,
-    // and a message typed into the composer is sent by submit() instead of this automatic resend.
+    // Continues after the user answers askUser, or when the server paused at a time checkpoint so the turn finishes in a fresh request.
     sendAutomaticallyWhen: ({ messages: history }) =>
-      lastAssistantMessageIsCompleteWithToolCalls({ messages: history }) && lastStepResolvedAskUser(history) && !userRepliedInChat(history),
+      (lastAssistantMessageIsCompleteWithToolCalls({ messages: history }) && lastStepResolvedAskUser(history) && !userRepliedInChat(history)) ||
+      shouldAutoContinue(history),
     // The server stores the turn as it streams, so nothing is saved from here.
-    onFinish: ({ message, isAbort }) => {
+    onFinish: ({ message, messages: history, isAbort, isError }) => {
+      // Apply finished tool outputs synchronously before any automatic continuation reads getBooth()/getCosting().
+      applyToolOutputs(history);
       recordSpend(message.metadata);
-      setAssembling(false);
+      const continuing = !isAbort && !isError && !detaching.current && isContinuingMessage(message);
+      if (!continuing) setAssembling(false);
       if (isAbort && !detaching.current) setStopped(true);
       detaching.current = false;
     },
@@ -368,7 +453,9 @@ export function ChatProvider({
   const imageKeyMissing = providersLoaded && !imageReady;
   /** The open chat has a reply running on the server that this tab is not streaming: after a reload, or after Stop until the server ends. */
   const [background, setBackground] = useState(false);
-  const busy = status === "submitted" || status === "streaming" || background;
+  /** Brief handoff between a time-checkpointed request and its automatic continuation, so the working bar does not flicker. */
+  const autoContinuing = status === "ready" && !stopped && shouldAutoContinue(messages);
+  const busy = status === "submitted" || status === "streaming" || background || autoContinuing;
 
   // Follow a reply running on the server: show each stored step, and the drawing and costs it saved.
   useEffect(() => {
@@ -469,75 +556,8 @@ export function ChatProvider({
   }, [ready, activeId, activeTitle, mode]);
 
   useEffect(() => {
-    let next: DesignDocument | null = null;
-    // The Price panel opens for a priced change only. Drawing and assembly keep the 3D view in front.
-    let repriced = false;
-    const costChanges: Array<(costing: Costing) => Costing> = [];
-    for (const message of messages) {
-      for (const part of message.parts) {
-        if (!isToolUIPart(part) || part.state !== "output-available") continue;
-        const name = getToolName(part);
-        if (name === "generateStandImage") {
-          if (applied.current.has(part.toolCallId)) continue;
-          applied.current.add(part.toolCallId);
-          const output = part.output as ToolOutput;
-          if (typeof output.image === "string" && output.image.startsWith("data:")) {
-            setSimulation(output.image);
-          }
-          recordSpend(output);
-          continue;
-        }
-        if (name !== "suggestCosts" && name !== "editCosts" && name !== "groupSections" && name !== "priceBoards" && name !== "nameItems" && !(name in DOCUMENT_TOOLS)) continue;
-        if (applied.current.has(part.toolCallId)) continue;
-        applied.current.add(part.toolCallId);
-        const output = part.output as ToolOutput;
-        if (name === "groupSections" || name === "nameItems") {
-          const grouped = sectionSchema.array().safeParse(output.sections);
-          if (grouped.success) setCosting({ ...getCosting(), sections: grouped.data });
-          const moved = openDesignDocument(output.document);
-          if (moved.status === "ready") next = moved.document;
-          continue;
-        }
-        if (name === "priceBoards") {
-          const lines = extraLineSchema.array().safeParse(output.suggestions);
-          if (lines.success) costChanges.push((costing) => replaceCutExtras(costing, lines.data));
-          const moved = openDesignDocument(output.document);
-          if (moved.status === "ready") next = moved.document;
-          continue;
-        }
-        if (name === "suggestCosts") {
-          const lines = extraLineSchema.array().safeParse(output.suggestions);
-          if (lines.success && lines.data.length > 0) costChanges.push((costing) => addExtras(costing, lines.data));
-          const moved = openDesignDocument(output.document);
-          if (moved.status === "ready") next = moved.document;
-          continue;
-        }
-        if (name === "editCosts") {
-          const edits = costEditSchema.array().safeParse(output.edits);
-          if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
-          continue;
-        }
-        const opened = openDesignDocument(output.document);
-        if (opened.status === "ready") {
-          next = opened.document;
-          const edits = costEditSchema.array().safeParse(output.edits);
-          if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
-          if (name === "inspect" || name === "assemble") recordSpend(output);
-          else if (name === "addJobMaterial" || (modeRef.current === "design" && name !== "arrangeParts" && name !== "assemble")) repriced = true;
-        }
-      }
-    }
-    if (next) {
-      onDocument(next);
-      const id = getActiveChatId();
-      jobs.current = jobs.current.map((job) => (job.chatId === id ? { ...job, document: next } : job));
-      if (repriced) onOpenPanel("cost");
-    }
-    if (costChanges.length > 0) {
-      setCosting(costChanges.reduce((costing, change) => change(costing), getCosting()));
-      onOpenPanel("cost");
-    }
-  }, [messages, onDocument]);
+    applyToolOutputs(messages);
+  }, [messages, applyToolOutputs]);
 
   function rememberCurrent() {
     jobs.current = jobs.current.map((job) =>
@@ -1428,6 +1448,7 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
   }
   const output = (part.output ?? {}) as ToolOutput;
   if (output.error) return { label: output.error, state: "failed" };
+  if (output.deferred) return null;
   const viewPrice = { label: "View price", onClick: () => openPanel("cost") };
 
   if (name === "generateStandImage") return { label: "Simulation ready", state: "done", ...(pricing ? {} : { action: { label: "View simulation", onClick: () => openPanel("simulation") } }) };

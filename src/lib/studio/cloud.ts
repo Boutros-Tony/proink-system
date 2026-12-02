@@ -33,8 +33,8 @@ export type SavedJob = {
   running: boolean;
 };
 
-/** A reply ends within about two minutes. A mark older than this was left by a server that stopped, so it is ignored. */
-const RUN_WINDOW_MS = 150_000;
+/** A reply can run up to Vercel's 300s maxDuration. A mark older than this was left by a server that stopped, so it is ignored. */
+const RUN_WINDOW_MS = 310_000;
 
 function isRunning(startedAt: string | null | undefined) {
   if (!startedAt) return false;

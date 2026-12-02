@@ -22,7 +22,8 @@ function findingLine(raw: unknown) {
  */
 export function briefInspection(output: unknown, options: { ask?: boolean } = {}) {
   if (!output || typeof output !== "object") return "The production check failed.";
-  const record = output as { error?: unknown; inspection?: unknown };
+  const record = output as { error?: unknown; deferred?: unknown; note?: unknown; inspection?: unknown };
+  if (record.deferred === true) return typeof record.note === "string" && record.note ? record.note : "Paused before the production check; call inspect again now.";
   if (typeof record.error === "string" && record.error) return record.error;
   const inspection = record.inspection;
   if (!inspection || typeof inspection !== "object") return "The production check failed.";
