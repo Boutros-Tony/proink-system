@@ -1,15 +1,18 @@
 "use client";
 
-import { ArrowLeft, Boxes, FileClock, Gauge, HardDrive, Loader2, Users, type LucideIcon } from "lucide-react";
+import { ArrowLeft, Boxes, FileClock, Gauge, HardDrive, Loader2, LogOut, UserRound, Users, type LucideIcon } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import { ThemeToggle } from "@/components/workspace/theme-toggle";
 import { loadShop, startCloudSync } from "@/lib/studio/cloud";
+import { createClient } from "@/lib/supabase/client";
 
 type Section = { href: string; label: string; detail: string; Icon: LucideIcon };
 
 /** Settings sections. Add the next screen here and it appears in the list. */
 const SECTIONS: Section[] = [
+  { href: "/settings/account", label: "Account", detail: "Name, email, and password", Icon: UserRound },
   { href: "/settings/usage", label: "Usage", detail: "Credits left on each model", Icon: Gauge },
   { href: "/settings/materials", label: "Price book", detail: "Boards, items, and prices", Icon: Boxes },
   { href: "/settings/clients", label: "Clients", detail: "Who you build stands for", Icon: Users },
@@ -18,11 +21,20 @@ const SECTIONS: Section[] = [
 
 export function SettingsShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [ready, setReady] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   useEffect(() => {
     startCloudSync();
     void loadShop().finally(() => setReady(true));
   }, []);
+
+  async function signOut() {
+    setSigningOut(true);
+    await createClient().auth.signOut();
+    router.replace("/login");
+    router.refresh();
+  }
   return (
     <div className="flex h-dvh bg-bg text-ink">
       <aside className="flex w-64 shrink-0 flex-col border-r border-line bg-panel">
@@ -59,10 +71,25 @@ export function SettingsShell({ children }: { children: ReactNode }) {
             );
           })}
         </nav>
-        <p className="flex items-start gap-2 border-t border-line px-5 py-4 text-[11px] leading-4 text-muted">
-          <HardDrive size={13} strokeWidth={1.9} aria-hidden="true" className="mt-px shrink-0" />
-          Prices and clients are saved for the whole shop.
-        </p>
+        <div className="space-y-3 border-t border-line px-4 py-4">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="text-[12.5px] font-medium text-muted">Appearance</span>
+            <ThemeToggle />
+          </div>
+          <button
+            type="button"
+            disabled={signingOut}
+            onClick={() => void signOut()}
+            className="flex w-full items-center gap-2.5 rounded-lg border border-line bg-bg px-3 py-2 text-[12.5px] font-medium text-muted transition-colors hover:border-danger/30 hover:bg-danger-soft hover:text-danger disabled:opacity-50"
+          >
+            <LogOut size={14} strokeWidth={2} aria-hidden="true" />
+            {signingOut ? "Signing out…" : "Sign out"}
+          </button>
+          <p className="flex items-start gap-2 px-1 pt-1 text-[11px] leading-4 text-subtle">
+            <HardDrive size={13} strokeWidth={1.9} aria-hidden="true" className="mt-px shrink-0" />
+            Prices and clients are saved for the whole shop.
+          </p>
+        </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-y-auto">
         {ready ? (

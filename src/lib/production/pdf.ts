@@ -1,7 +1,22 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import PDFDocument from "pdfkit";
+import SVGtoPDF from "svg-to-pdfkit";
 import { formatCents } from "../format";
 import { QUOTATION_FOOTER, quotationTerms, sectionMark, sectionSizeText, type QuoteMeta, type QuoteSection } from "../systems/sections";
 import type { DesignDocument } from "../systems/modular/schema";
+
+let cachedLogoSvg: string | null | undefined;
+
+function readBrandLogoSvg() {
+  if (cachedLogoSvg !== undefined) return cachedLogoSvg;
+  try {
+    cachedLogoSvg = readFileSync(path.join(process.cwd(), "public/brand/logo.svg"), "utf8");
+  } catch {
+    cachedLogoSvg = null;
+  }
+  return cachedLogoSvg;
+}
 
 function toBuffer(doc: PDFKit.PDFDocument) {
   return new Promise<Buffer>((resolve, reject) => {
@@ -38,12 +53,17 @@ export async function buildQuotationPdf(input: {
   };
   const rule = (y: number) => doc.moveTo(left, y).lineTo(left + width, y).strokeColor("#1a1814").lineWidth(0.6).stroke();
 
-  doc.circle(58, 58, 8).fill("#2f6fed");
-  doc.circle(74, 50, 7).fill("#f5a524");
-  doc.circle(62, 74, 8).fill("#1e4b9c");
-  doc.circle(80, 70, 7).fill(red);
-  doc.fillColor("#2c3a4a").font("Helvetica-Bold").fontSize(22).text("Proink", 96, 46, { lineBreak: false });
-  doc.font("Helvetica").fontSize(8).fillColor("#8aa0b8").text("Your Partner For Growth", 96, 70, { lineBreak: false });
+  const logoSvg = readBrandLogoSvg();
+  if (logoSvg) {
+    SVGtoPDF(doc, logoSvg, left, 42, { width: 176, height: 42, preserveAspectRatio: "xMinYMid meet", assumePt: true });
+  } else {
+    doc.circle(58, 58, 8).fill("#2f6fed");
+    doc.circle(74, 50, 7).fill("#f5a524");
+    doc.circle(62, 74, 8).fill("#1e4b9c");
+    doc.circle(80, 70, 7).fill(red);
+    doc.fillColor("#2c3a4a").font("Helvetica-Bold").fontSize(22).text("Proink", 96, 46, { lineBreak: false });
+    doc.font("Helvetica").fontSize(8).fillColor("#8aa0b8").text("Your Partner For Growth", 96, 70, { lineBreak: false });
+  }
   doc.font("Helvetica").fontSize(9).fillColor(ink);
   doc.text("Date:", 400, 46, { width: 50, lineBreak: false });
   doc.text(date, 450, 46, { width: 120, align: "right" });

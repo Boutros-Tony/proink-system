@@ -156,11 +156,11 @@ function QuantityAndPrice({
 type Tag = { text: string; tone: "accent" | "amber" | "red" | "green" | "plain" };
 
 const TAG_TONE: Record<Tag["tone"], string> = {
-  accent: "text-accent",
-  amber: "text-warn",
-  red: "text-danger",
-  green: "text-success",
-  plain: "text-subtle",
+  accent: "bg-accent-soft text-accent",
+  amber: "bg-warn-soft text-warn",
+  red: "bg-danger-soft text-danger",
+  green: "bg-success-soft text-success",
+  plain: "bg-raised text-muted",
 };
 
 function extraTag(line: Pick<ExtraLine, "source" | "unitCents" | "reason">): Tag | null {
@@ -173,13 +173,13 @@ function extraTag(line: Pick<ExtraLine, "source" | "unitCents" | "reason">): Tag
 
 function Meta({ quantity, unit, unitCents, tags }: { quantity: number; unit: string; unitCents: number; tags: Tag[] }) {
   return (
-    <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-muted">
-      <span className="font-mono">
+    <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] leading-4 text-muted">
+      <span className="font-mono text-muted">
         {formatQuantity(quantity)} {unitLabel(unit)} × {formatCents(unitCents)}
       </span>
       {tags.map((tag) => (
-        <span key={tag.text} className={`font-medium ${TAG_TONE[tag.tone]}`}>
-          · {tag.text}
+        <span key={tag.text} className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium ${TAG_TONE[tag.tone]}`}>
+          {tag.text}
         </span>
       ))}
     </span>
@@ -349,102 +349,131 @@ export function CostPanel({
   }
 
   return (
-    <div className="pb-10">
-      {/* The client's price, with the cost and margin only the studio sees. */}
-      <div className="sticky top-0 z-10 border-b border-line bg-panel/95 px-5 py-4 backdrop-blur">
-        <p className="text-[11px] text-muted">Client price</p>
-        <p className="mt-0.5 font-mono text-[28px] leading-tight font-medium tracking-tight">{formatCents(clientCents)}</p>
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
-          <span>
-            Cost <span className="font-mono text-ink">{formatCents(costed.subtotalCents)}</span>
-          </span>
-          <label className="flex items-center gap-1" title="Added on top of the cost. It is not shown on the quotation.">
-            Margin
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={marginPercent}
-              onChange={(event) => onMargin(Number(event.target.value))}
-              aria-label="Margin percent"
-              className="w-10 rounded-md border border-line bg-bg px-1 py-0.5 text-right font-mono text-ink outline-none focus:border-subtle"
-            />
-            %
-            <span className="font-mono text-ink">{formatCents(marginCents)}</span>
-          </label>
-          <span className="text-subtle">Only you see these</span>
-        </div>
-      </div>
+    <div className="@container mx-auto w-full max-w-6xl px-6 py-6 pb-14">
+      <div className="grid grid-cols-1 items-start gap-6 @3xl:grid-cols-[minmax(0,1fr)_380px]">
+        {/* Right column on wide screens (top on narrow): Client price summary & quotation sections */}
+        <aside className="order-first overflow-hidden rounded-2xl border border-line bg-panel shadow-soft @3xl:sticky @3xl:top-6 @3xl:order-last">
+          <div className="border-b border-accent-line/60 bg-accent-soft/55 px-5 py-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold tracking-wider text-accent uppercase">Client selling price</p>
+              <span className="text-[11px] text-muted">Internal view</span>
+            </div>
+            <p className="mt-1.5 font-mono text-[32px] leading-tight font-semibold tracking-tight text-brand-navy tabular-nums">
+              {formatCents(clientCents)}
+            </p>
+            <div className="mt-3.5 grid grid-cols-2 gap-2">
+              <div className="rounded-xl border border-line bg-panel px-3 py-2">
+                <p className="text-[10px] font-medium text-subtle uppercase">Workshop cost</p>
+                <p className="mt-0.5 font-mono text-[13px] font-semibold text-ink tabular-nums">{formatCents(costed.subtotalCents)}</p>
+              </div>
+              <label
+                className="flex flex-col justify-between rounded-xl border border-line bg-panel px-3 py-2"
+                title="Added on top of the cost. It is not shown on the quotation."
+              >
+                <span className="flex items-center justify-between text-[10px] font-medium text-subtle uppercase">
+                  Margin
+                  <span className="font-mono text-[11px] font-semibold text-accent normal-case tabular-nums">{formatCents(marginCents)}</span>
+                </span>
+                <span className="mt-0.5 flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={marginPercent}
+                    onChange={(event) => onMargin(Number(event.target.value))}
+                    aria-label="Margin percent"
+                    className="w-12 rounded-md border border-line bg-raised/60 px-1.5 py-0.5 text-right font-mono text-[13px] font-semibold text-ink outline-none focus:border-accent focus:bg-panel"
+                  />
+                  <span className="text-xs font-medium text-muted">%</span>
+                </span>
+              </label>
+            </div>
+          </div>
 
-      <QuoteSections
-        rows={rows}
-        document={document}
-        lines={costed.lines}
-        quote={costing.quote}
-        jobTitle={jobTitle}
-        onPreview={onPreview}
-        onDownload={onDownload}
-        downloading={downloading}
-      />
+          <QuoteSections
+            rows={rows}
+            document={document}
+            lines={costed.lines}
+            quote={costing.quote}
+            jobTitle={jobTitle}
+            onPreview={onPreview}
+            onDownload={onDownload}
+            downloading={downloading}
+          />
+        </aside>
 
-      <section aria-labelledby="costs-title" className="px-5 pt-5">
-        <div className="flex items-center justify-between gap-2">
-          <h3 id="costs-title" className="text-[13px] font-medium">Costs</h3>
-          {edits > 0 ? (
-            <TextAction icon={<Undo2 size={12} strokeWidth={2.25} aria-hidden="true" />} label={`Undo ${edits} ${edits === 1 ? "change" : "changes"}`} onClick={() => patch((current) => ({ ...current, overrides: {} }))} />
+        {/* Left column on wide screens: Itemized workshop costs & review */}
+        <section aria-labelledby="costs-title" className="min-w-0 rounded-2xl border border-line bg-panel p-5 shadow-soft">
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <div className="flex items-center gap-2">
+              <h3 id="costs-title" className="text-[15px] font-semibold tracking-tight text-ink">Workshop costs</h3>
+              {costed.lines.length > 0 ? (
+                <span className="rounded-full bg-raised px-2 py-0.5 font-mono text-[11px] font-medium text-muted">
+                  {costed.lines.length}
+                </span>
+              ) : null}
+            </div>
+            {edits > 0 ? (
+              <TextAction icon={<Undo2 size={12} strokeWidth={2.25} aria-hidden="true" />} label={`Undo ${edits} ${edits === 1 ? "change" : "changes"}`} onClick={() => patch((current) => ({ ...current, overrides: {} }))} />
+            ) : (
+              <span className="text-xs text-subtle">Click any line to adjust qty or price</span>
+            )}
+          </div>
+
+          {costed.lines.length === 0 ? (
+            <p className="mt-3 rounded-xl border border-dashed border-line-strong bg-raised/35 px-4 py-10 text-center text-[13px] text-muted">
+              Nothing priced yet. Describe the job in the chat, or add a line below.
+            </p>
           ) : (
-            <span className="text-[11px] text-subtle">Tap a line to change it</span>
-          )}
-        </div>
-
-        {costed.lines.length === 0 ? (
-          <p className="mt-3 rounded-lg border border-dashed border-line-strong px-4 py-7 text-center text-[13px] text-muted">Nothing priced yet. Describe the job in the chat, or add a line below.</p>
-        ) : (
-          <div className="mt-2 space-y-4">
-            {groups.map(({ group, lines }) => (
-              <div key={group}>
-                <div className="flex items-center justify-between py-1">
-                  <p className="text-[11px] text-subtle">{QUOTE_GROUP_LABEL[group]}</p>
-                  <p className="font-mono text-[11px] text-subtle">{formatCents(lines.reduce((sum, line) => sum + (line.excluded ? 0 : line.totalCents), 0))}</p>
-                </div>
-                <ul className="divide-y divide-line border-y border-line">
-                  {lines.map((line) => {
-                    const extra = line.origin === "extra" ? costing.extras.find((item) => extraKey(item.id) === line.key) : undefined;
-                    const editing = open === line.key;
-                    const tags: Tag[] = [];
-                    if (line.excluded) tags.push({ text: "Left out", tone: "plain" });
-                    if (line.priceEdited || line.quantityEdited) tags.push({ text: "Changed", tone: "accent" });
-                    const tag = extra ? extraTag(extra) : null;
-                    if (tag) tags.push(tag);
-                    return (
-                      <li key={line.key} className={editing ? "bg-raised/40" : ""}>
-                        <div className="group flex items-start">
-                          <button
-                            type="button"
-                            aria-expanded={editing}
-                            onClick={() => toggle(line.key)}
-                            className="flex min-w-0 flex-1 items-start gap-3 px-1 py-2.5 text-left transition-colors hover:bg-raised/50"
-                          >
-                            <span className="min-w-0 flex-1">
-                              <span className={`block text-[13px] leading-5 ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>{line.description}</span>
-                              <Meta quantity={line.quantity} unit={line.unit} unitCents={line.unitCostCents} tags={tags} />
-                            </span>
-                            <span className={`font-mono text-[13px] ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>{formatCents(line.totalCents)}</span>
-                          </button>
-                          {extra ? (
+            <div className="mt-4 space-y-5">
+              {groups.map(({ group, lines }) => (
+                <div key={group} className="overflow-hidden rounded-xl border border-line">
+                  <div className="flex items-center justify-between border-b border-line bg-raised/65 px-3.5 py-2">
+                    <p className="text-[11px] font-semibold tracking-wider text-muted uppercase">{QUOTE_GROUP_LABEL[group]}</p>
+                    <p className="font-mono text-xs font-semibold text-ink tabular-nums">
+                      {formatCents(lines.reduce((sum, line) => sum + (line.excluded ? 0 : line.totalCents), 0))}
+                    </p>
+                  </div>
+                  <ul className="divide-y divide-line bg-panel">
+                    {lines.map((line) => {
+                      const extra = line.origin === "extra" ? costing.extras.find((item) => extraKey(item.id) === line.key) : undefined;
+                      const editing = open === line.key;
+                      const tags: Tag[] = [];
+                      if (line.excluded) tags.push({ text: "Left out", tone: "plain" });
+                      if (line.priceEdited || line.quantityEdited) tags.push({ text: "Changed", tone: "accent" });
+                      const tag = extra ? extraTag(extra) : null;
+                      if (tag) tags.push(tag);
+                      return (
+                        <li key={line.key} className={editing ? "bg-accent-soft/25" : "transition-colors hover:bg-raised/40"}>
+                          <div className="group flex items-start">
                             <button
                               type="button"
-                              onClick={() => dropExtra(extra.id)}
-                              aria-label={`Remove ${extra.description}`}
-                              title="Remove"
-                              className="mt-2 ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-subtle opacity-60 transition hover:bg-danger-soft hover:text-danger group-hover:opacity-100 focus-visible:opacity-100"
+                              aria-expanded={editing}
+                              onClick={() => toggle(line.key)}
+                              className="flex min-w-0 flex-1 items-start gap-3 px-3.5 py-3 text-left"
                             >
-                              <X size={14} strokeWidth={2} aria-hidden="true" />
+                              <span className="min-w-0 flex-1">
+                                <span className={`block text-[13.5px] leading-5 font-medium ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>{line.description}</span>
+                                <Meta quantity={line.quantity} unit={line.unit} unitCents={line.unitCostCents} tags={tags} />
+                              </span>
+                              <span className={`shrink-0 pt-0.5 font-mono text-[13.5px] font-semibold tabular-nums ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>
+                                {formatCents(line.totalCents)}
+                              </span>
                             </button>
-                          ) : null}
-                        </div>
-                        {editing ? (
-                          <div className="space-y-3 px-1 pb-3">
+                            {extra ? (
+                              <button
+                                type="button"
+                                onClick={() => dropExtra(extra.id)}
+                                aria-label={`Remove ${extra.description}`}
+                                title="Remove"
+                                className="mt-2.5 mr-2 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-subtle opacity-60 transition hover:bg-danger-soft hover:text-danger group-hover:opacity-100 focus-visible:opacity-100"
+                              >
+                                <X size={14} strokeWidth={2} aria-hidden="true" />
+                              </button>
+                            ) : null}
+                          </div>
+                          {editing ? (
+                            <div className="mx-3 mb-3 space-y-3 rounded-xl border border-accent-line/70 bg-panel p-3.5 shadow-soft">
                             {extra && extra.source !== "data" ? (
                               <Field label="Name">
                                 <input
@@ -580,18 +609,19 @@ export function CostPanel({
         ) : stale ? (
           <p className="mt-2 text-[11px] leading-4 text-warn">The job changed since the last check.</p>
         ) : null}
-        {error ? (
-          <p role="alert" className="mt-2.5 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-xs leading-5 text-danger">
-            <TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-            {error}
-          </p>
-        ) : null}
-      </section>
+          {error ? (
+            <p role="alert" className="mt-2.5 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-xs leading-5 text-danger">
+              <TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+              {error}
+            </p>
+          ) : null}
 
-      <p className="px-5 pt-6 text-[11px] leading-4 text-subtle">
-        Changes are for this job only. Standing prices are in{" "}
-        <Link href="/settings" className="font-medium text-accent hover:underline">Settings</Link>.
-      </p>
+          <p className="mt-5 border-t border-line pt-4 text-[11px] leading-4 text-subtle">
+            Changes are for this job only. Standing prices are in{" "}
+            <Link href="/settings" className="font-medium text-accent hover:underline">Settings</Link>.
+          </p>
+        </section>
+      </div>
     </div>
   );
 }

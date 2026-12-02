@@ -1,8 +1,9 @@
 "use client";
 
-import { X, Check, Download, Image as ImageIcon, ImagePlus, Loader2 } from "lucide-react";
+import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Loader2, Ruler, Sparkles } from "lucide-react";
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ImageRegion } from "@/lib/ai/image-edit";
+import { BrandMark } from "@/components/workspace/brand";
 import { Menu, useCloseMenu } from "@/components/workspace/menu";
 import { formatCents } from "@/lib/format";
 import { constraintNumber, findSku, LIMIT_DEFAULTS, seedCatalog, SKU } from "@/lib/systems/catalog";
@@ -33,7 +34,11 @@ export function QuotePreview({
   quote,
   marginPercent,
   pending,
+  blocked = false,
+  blockedHint,
   onDownload,
+  onOpenPrice,
+  onOpenChecks,
   onClose,
 }: {
   title: string;
@@ -44,8 +49,12 @@ export function QuotePreview({
   quote: QuoteMeta;
   marginPercent: number;
   pending: boolean;
+  blocked?: boolean;
+  blockedHint?: string;
   onDownload: () => void;
-  onClose: () => void;
+  onOpenPrice?: () => void;
+  onOpenChecks?: () => void;
+  onClose?: () => void;
 }) {
   const priced = clientSections(document, lines, marginPercent, quote, sections);
   const totals = quoteTotals(priced, quote.vatPercent);
@@ -53,25 +62,47 @@ export function QuotePreview({
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       <PreviewBar title="Quotation" detail={heading} onClose={onClose}>
-        <button type="button" disabled={pending || priced.length === 0} onClick={onDownload} className="btn btn-primary px-3.5 py-2 text-xs">
+        {blocked && onOpenChecks ? (
+          <button type="button" onClick={onOpenChecks} className="btn btn-secondary border-danger/40 text-danger px-3 py-1.5 text-xs">
+            Fix errors in Checks
+          </button>
+        ) : null}
+        <button
+          type="button"
+          disabled={pending || blocked || priced.length === 0}
+          title={blocked ? blockedHint : undefined}
+          onClick={onDownload}
+          className="btn btn-primary px-3.5 py-2 text-xs"
+        >
           {pending ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           {pending ? "Preparing PDF…" : "Download PDF"}
         </button>
       </PreviewBar>
-      <div className="min-h-0 flex-1 overflow-auto bg-[#e7e5e0] p-6">
+      {priced.length === 0 ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-raised/40 p-6">
+          <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-soft">
+            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-raised text-muted">
+              <FileText size={20} aria-hidden="true" />
+            </span>
+            <div>
+              <p className="text-sm font-medium text-ink">No quotation yet</p>
+              <p className="mt-1 text-xs leading-5 text-muted">Price the job in Chat or add lines in Price to generate the client quotation sheet.</p>
+            </div>
+            {onOpenPrice ? (
+              <button type="button" onClick={onOpenPrice} className="btn btn-secondary mt-1 px-3.5 py-1.5 text-xs">
+                Open Price
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-auto bg-[#e7e5e0] p-6">
         <article className="mx-auto min-h-[900px] max-w-[780px] bg-white px-10 py-8 text-[#1a1814] shadow-float">
           <header className="flex items-start justify-between">
-            <div className="flex items-center gap-3">
-              <span className="relative h-10 w-10" aria-hidden="true">
-                <span className="absolute left-0 top-1 h-4 w-4 rounded-full bg-[#2f6fed]" />
-                <span className="absolute left-3.5 top-0 h-3.5 w-3.5 rounded-full bg-[#f5a524]" />
-                <span className="absolute bottom-0 left-1 h-4 w-4 rounded-full bg-[#1e4b9c]" />
-                <span className="absolute right-0 bottom-1 h-3.5 w-3.5 rounded-full bg-[#e10600]" />
-              </span>
-              <span>
-                <span className="block text-2xl font-semibold tracking-tight text-[#2c3a4a]">Proink</span>
-                <span className="block text-[10px] tracking-wide text-[#8aa0b8]">Your Partner For Growth</span>
-              </span>
+            <div>
+              {/* Static brand SVG logo from /public/brand/logo.svg */}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/brand/logo.svg" alt="ProInk — Your Partner For Growth" className="h-11 w-auto" />
             </div>
             <dl className="text-right text-xs">
               <div className="flex justify-end gap-4">
@@ -148,6 +179,7 @@ export function QuotePreview({
           <p className="mt-10 text-center text-[9px] text-[#6b6560]">{QUOTATION_FOOTER}</p>
         </article>
       </div>
+      )}
     </div>
   );
 }
@@ -161,15 +193,17 @@ export function SimulationPreview({
   onDownload,
   onClose,
   onEdit,
+  onStartSimulation,
   notice,
 }: {
   image: string | null;
   pending: boolean;
   error: string | null;
   onDownload: () => void;
-  onClose: () => void;
+  onClose?: () => void;
   /** Sends the selection and any uploaded artwork to the image model. */
   onEdit?: (edit: { instruction: string; region: ImageRegion; baseImage: string; references: { name: string; url: string }[] }) => Promise<void>;
+  onStartSimulation?: () => void;
   /** Shown when a simulation cannot be generated or edited, such as a missing image key. */
   notice?: string;
 }) {
@@ -261,8 +295,8 @@ export function SimulationPreview({
         <div className="flex min-h-0 flex-1 items-center justify-center p-5">
           {pending ? (
             <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-float">
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent-soft text-accent">
-                <Loader2 size={20} className="animate-spin" aria-hidden="true" />
+              <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-raised">
+                <BrandMark size={28} spinning />
               </span>
               <p className="text-sm text-muted">Generating the simulation…</p>
             </div>
@@ -290,11 +324,17 @@ export function SimulationPreview({
               ) : null}
             </div>
           ) : (
-            <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-float">
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-float">
               <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent-soft text-accent">
                 <ImageIcon size={20} aria-hidden="true" />
               </span>
               <p className="text-sm text-muted">{error ?? "Describe the stand in the chat. The simulation will appear here."}</p>
+              {onStartSimulation ? (
+                <button type="button" onClick={onStartSimulation} className="btn btn-secondary mt-1 px-3.5 py-1.5 text-xs">
+                  <Sparkles size={13} strokeWidth={2.25} aria-hidden="true" />
+                  Start simulation in Chat
+                </button>
+              ) : null}
             </div>
           )}
         </div>
@@ -369,9 +409,13 @@ export function DrawingsPreview({
   sheet,
   onSheet,
   pending,
+  blocked = false,
+  blockedHint,
   onDownload,
   onDownloadDxf,
   onOpenCutting,
+  onOpenModel,
+  onOpenChecks,
   onClose,
 }: {
   document: DesignDocument;
@@ -380,12 +424,17 @@ export function DrawingsPreview({
   sheet: DrawingSheet;
   onSheet: (sheet: DrawingSheet) => void;
   pending: "pdf" | "dxf" | null;
+  blocked?: boolean;
+  blockedHint?: string;
   onDownload: () => void;
   onDownloadDxf: () => void;
   onOpenCutting: () => void;
-  onClose: () => void;
+  onOpenModel?: () => void;
+  onOpenChecks?: () => void;
+  onClose?: () => void;
 }) {
   const hasBooth = document.walls.some((wall) => wall.bays.length > 0);
+  const hasGeometry = document.parts.length > 0 || hasBooth;
   const sheets = SHEETS.filter((item) => !item.booth || hasBooth);
   const current = sheets.find((item) => item.id === sheet) ?? sheets[0];
   const shown = current.id;
@@ -397,30 +446,61 @@ export function DrawingsPreview({
       <PreviewBar
         title="Technical file"
         detail={
-          document.parts.length > 0 || document.walls.some((wall) => wall.bays.length > 0)
+          hasGeometry
             ? `${Math.round(document.envelope.width)} × ${Math.round(document.envelope.depth)} × ${Math.round(document.envelope.height)} mm`
             : "Empty"
         }
         onClose={onClose}
       >
-        <Menu label={current.label} width="w-52" variant="outline" align="right">
-          <SheetMenu sheets={sheets} sheet={shown} onSheet={onSheet} onOpenCutting={onOpenCutting} />
-        </Menu>
+        {blocked && onOpenChecks ? (
+          <button type="button" onClick={onOpenChecks} className="btn btn-secondary border-danger/40 text-danger px-3 py-1.5 text-xs">
+            Fix errors in Checks
+          </button>
+        ) : null}
+        {hasGeometry ? (
+          <Menu label={current.label} width="w-52" variant="outline" align="right">
+            <SheetMenu sheets={sheets} sheet={shown} onSheet={onSheet} onOpenCutting={onOpenCutting} />
+          </Menu>
+        ) : null}
         <button
           type="button"
-          disabled={pending !== null || !hasBoards}
+          disabled={pending !== null || blocked || !hasBoards}
           onClick={onDownloadDxf}
-          title={hasBoards ? "Cut files for the CNC or laser, one per material" : "Nothing in this stand is cut from board"}
+          title={blocked ? blockedHint : hasBoards ? "Cut files for the CNC or laser, one per material" : "Nothing in this stand is cut from board"}
           className="btn btn-secondary px-3 py-2 text-xs"
         >
           {pending === "dxf" ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           CNC files (DXF)
         </button>
-        <button type="button" disabled={pending !== null} onClick={onDownload} className="btn btn-primary px-3.5 py-2 text-xs">
+        <button
+          type="button"
+          disabled={pending !== null || blocked || !hasGeometry}
+          title={blocked ? blockedHint : undefined}
+          onClick={onDownload}
+          className="btn btn-primary px-3.5 py-2 text-xs"
+        >
           {pending === "pdf" ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           {pending === "pdf" ? "Preparing PDF…" : "Download PDF"}
         </button>
       </PreviewBar>
+      {!hasGeometry ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-raised/40 p-6">
+          <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-soft">
+            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-raised text-muted">
+              <Ruler size={20} aria-hidden="true" />
+            </span>
+            <div>
+              <p className="text-sm font-medium text-ink">No technical sheets yet</p>
+              <p className="mt-1 text-xs leading-5 text-muted">Build the cut list and assemble pieces in 3D to generate dimensioned technical drawings and CNC DXF files.</p>
+            </div>
+            {onOpenModel ? (
+              <button type="button" onClick={onOpenModel} className="btn btn-secondary mt-1 px-3.5 py-1.5 text-xs">
+                Open 3D &amp; Edit
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : (
       <div className="min-h-0 flex-1 overflow-auto bg-[radial-gradient(circle_at_1px_1px,#d5d9e8_1px,transparent_0)] bg-[length:20px_20px] bg-raised p-6">
         {shown === "technical" ? <SvgSheet markup={technicalSvg(document, model)} /> : null}
         {shown === "plan" ? <SvgSheet markup={planSvg(document, model)} /> : null}
@@ -505,6 +585,7 @@ export function DrawingsPreview({
           </DataSheet>
         ) : null}
       </div>
+      )}
     </div>
   );
 }
@@ -560,20 +641,24 @@ export function PreviewBar({
 }: {
   title: string;
   detail: string;
-  onClose: () => void;
+  onClose?: () => void;
   children: ReactNode;
 }) {
   return (
-    <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-4">
+    <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-4">
       <div className="flex min-w-0 items-center gap-3">
-        <button type="button" onClick={onClose} className="btn btn-secondary px-2.5 py-1.5 text-xs">
-          <X size={14} strokeWidth={2.25} aria-hidden="true" />
-          Close
-        </button>
-        <span className="h-6 w-px bg-line" aria-hidden="true" />
+        {onClose ? (
+          <>
+            <button type="button" onClick={onClose} className="btn btn-secondary px-2.5 py-1.5 text-xs">
+              <X size={14} strokeWidth={2.25} aria-hidden="true" />
+              Close
+            </button>
+            <span className="h-5 w-px bg-line" aria-hidden="true" />
+          </>
+        ) : null}
         <div className="min-w-0">
-          <p className="text-sm leading-none font-semibold tracking-tight">{title}</p>
-          <p className="mt-1 truncate font-mono text-[11px] text-muted">{detail}</p>
+          <p className="text-[13px] leading-none font-semibold tracking-tight">{title}</p>
+          <p className="mt-1 truncate font-mono text-[11px] leading-none text-muted">{detail}</p>
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-2">

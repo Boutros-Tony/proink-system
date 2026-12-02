@@ -1,22 +1,65 @@
 "use client";
 
-import { Download } from "lucide-react";
+import { Download, Scissors } from "lucide-react";
 import { PreviewBar } from "@/components/workspace/preview";
 import { formatCents } from "@/lib/format";
 import { cuttingPlanSvg } from "@/lib/production/cutting-svg";
 import { formatBoardSize, labelPoint, shapeOnBoard, tallyText, type CutBoard, type CuttingPlan, type PlacedPiece } from "@/lib/production/cutting";
 
 /** The sheets to buy and how the workshop cuts them, opened over the model like the technical file. */
-export function CuttingPreview({ plan, onClose }: { plan: CuttingPlan; onClose: () => void }) {
+export function CuttingPreview({
+  plan,
+  blocked = false,
+  blockedHint,
+  onOpenChecks,
+  onOpenModel,
+  onClose,
+}: {
+  plan: CuttingPlan;
+  blocked?: boolean;
+  blockedHint?: string;
+  onOpenChecks?: () => void;
+  onOpenModel?: () => void;
+  onClose?: () => void;
+}) {
   const boards = plan.groups.reduce((sum, group) => sum + group.boards.length, 0);
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       <PreviewBar title="Cutting plans" detail={plan.bladeSummary ?? (boards === 0 ? "Nothing to cut" : `${boards} ${boards === 1 ? "board" : "boards"}`)} onClose={onClose}>
-        <button type="button" onClick={() => downloadPlan(plan)} disabled={plan.groups.length === 0} className="btn btn-primary px-3.5 py-2 text-xs">
+        {blocked && onOpenChecks ? (
+          <button type="button" onClick={onOpenChecks} className="btn btn-secondary border-danger/40 text-danger px-3 py-1.5 text-xs">
+            Fix errors in Checks
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => downloadPlan(plan)}
+          disabled={blocked || plan.groups.length === 0}
+          title={blocked ? blockedHint : undefined}
+          className="btn btn-primary px-3.5 py-2 text-xs"
+        >
           <Download size={14} strokeWidth={2.25} aria-hidden="true" />
           Download file
         </button>
       </PreviewBar>
+      {plan.groups.length === 0 ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-raised/40 p-6">
+          <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-soft">
+            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-raised text-muted">
+              <Scissors size={20} aria-hidden="true" />
+            </span>
+            <div>
+              <p className="text-sm font-medium text-ink">No cutting sheets yet</p>
+              <p className="mt-1 text-xs leading-5 text-muted">Build the cut list in Chat or add board pieces in 3D &amp; Edit to lay out the workshop boards.</p>
+            </div>
+            {onOpenModel ? (
+              <button type="button" onClick={onOpenModel} className="btn btn-secondary mt-1 px-3.5 py-1.5 text-xs">
+                Open 3D &amp; Edit
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : (
       <div className="min-h-0 flex-1 overflow-auto bg-[radial-gradient(circle_at_1px_1px,#d5d9e8_1px,transparent_0)] bg-[length:20px_20px] bg-raised p-6">
         <div className="mx-auto max-w-5xl">
           <header className="mb-6 flex items-start justify-between gap-6">
@@ -28,42 +71,39 @@ export function CuttingPreview({ plan, onClose }: { plan: CuttingPlan; onClose: 
             </div>
             {plan.bladeSummary ? <p className="shrink-0 text-sm text-muted">{plan.bladeSummary}</p> : null}
           </header>
-          {plan.groups.length === 0 ? (
-            <p className="rounded-2xl border border-line paper px-6 py-10 text-sm text-muted shadow-float">Nothing to cut yet. Add panels, shelves, or sheets and the boards they come out of will show up here.</p>
-          ) : (
-            <div className="space-y-8">
-              {plan.groups.map((group) => (
-                <section key={group.id}>
-                  <h3 className="text-sm font-semibold">{group.title}</h3>
-                  <p className="mt-1 text-sm text-ink">
-                    {tallyText(group)} · {group.usedPercent}% used
+          <div className="space-y-8">
+            {plan.groups.map((group) => (
+              <section key={group.id}>
+                <h3 className="text-sm font-semibold">{group.title}</h3>
+                <p className="mt-1 text-sm text-ink">
+                  {tallyText(group)} · {group.usedPercent}% used
+                </p>
+                <p className="mt-1 text-xs leading-5 text-muted">
+                  {group.blade.title}. {group.blade.detail}
+                </p>
+                {group.tally.some((line) => line.totalCents !== null) ? (
+                  <p className="mt-1 font-mono text-xs text-muted">
+                    {group.tally
+                      .filter((line) => line.count > 0)
+                      .map((line) => `${line.count} × ${line.name}${line.totalCents === null ? "" : ` · ${formatCents(line.totalCents)}`}`)
+                      .join(" · ")}
                   </p>
-                  <p className="mt-1 text-xs leading-5 text-muted">
-                    {group.blade.title}. {group.blade.detail}
-                  </p>
-                  {group.tally.some((line) => line.totalCents !== null) ? (
-                    <p className="mt-1 font-mono text-xs text-muted">
-                      {group.tally
-                        .filter((line) => line.count > 0)
-                        .map((line) => `${line.count} × ${line.name}${line.totalCents === null ? "" : ` · ${formatCents(line.totalCents)}`}`)
-                        .join(" · ")}
-                    </p>
-                  ) : null}
-                  {group.suggestionNote ? <p className="mt-2 max-w-2xl text-xs leading-5 text-warn">{group.suggestionNote}</p> : null}
-                  {group.oversize.length > 0 ? (
-                    <p className="mt-1 text-xs text-muted">{group.oversize.join(", ")} {group.oversize.length === 1 ? "is" : "are"} bigger than one sheet, so the plan joins pieces.</p>
-                  ) : null}
-                  <div className="mt-4 flex flex-wrap gap-6">
-                    {group.boards.map((board) => (
-                      <BoardCard key={`${group.id}-${board.number}`} board={board} saw={group.blade.kerfMm > 0} />
-                    ))}
-                  </div>
-                </section>
-              ))}
-            </div>
-          )}
+                ) : null}
+                {group.suggestionNote ? <p className="mt-2 max-w-2xl text-xs leading-5 text-warn">{group.suggestionNote}</p> : null}
+                {group.oversize.length > 0 ? (
+                  <p className="mt-1 text-xs text-muted">{group.oversize.join(", ")} {group.oversize.length === 1 ? "is" : "are"} bigger than one sheet, so the plan joins pieces.</p>
+                ) : null}
+                <div className="mt-4 flex flex-wrap gap-6">
+                  {group.boards.map((board) => (
+                    <BoardCard key={`${group.id}-${board.number}`} board={board} saw={group.blade.kerfMm > 0} />
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
         </div>
       </div>
+      )}
     </div>
   );
 }

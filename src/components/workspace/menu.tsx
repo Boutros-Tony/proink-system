@@ -53,7 +53,7 @@ export function Menu({
   align?: "left" | "right";
   side?: "top" | "bottom";
   width?: string;
-  variant?: "ghost" | "outline";
+  variant?: "ghost" | "outline" | "pill";
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -100,13 +100,20 @@ export function Menu({
     };
   }, [open, side, align, width]);
 
-  const base = "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors";
+  const base =
+    variant === "pill"
+      ? "flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium transition-colors"
+      : "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors";
   const tone =
     variant === "outline"
       ? `border shadow-soft ${open ? "border-accent-line bg-accent-soft text-accent" : "border-line-strong bg-panel text-ink hover:bg-raised"}`
-      : open
-        ? "bg-raised text-ink"
-        : "text-muted hover:bg-raised hover:text-ink";
+      : variant === "pill"
+        ? open
+          ? "bg-accent-soft text-accent"
+          : "bg-raised/75 text-ink hover:bg-raised"
+        : open
+          ? "bg-raised text-ink"
+          : "text-muted hover:bg-raised hover:text-ink";
 
   return (
     <div ref={rootRef} className="relative">

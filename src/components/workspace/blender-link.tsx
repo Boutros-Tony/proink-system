@@ -127,7 +127,7 @@ export function BlenderLink({ document, onDocument }: { document: DesignDocument
           aria-pressed={link.on}
           title={title}
           onClick={() => void toggle()}
-          className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${link.on ? "bg-ink text-bg" : "text-muted hover:bg-raised hover:text-ink"}`}
+          className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${link.on ? "bg-accent text-on-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
         >
           {link.busy ? <Loader2 size={12} strokeWidth={2} className="animate-spin" aria-hidden="true" /> : <span className={`h-1.5 w-1.5 rounded-full ${dot}`} aria-hidden="true" />}
           Blender

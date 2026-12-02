@@ -68,9 +68,15 @@ function Row({ rows, index, document, lines }: { rows: QuoteSection[]; index: nu
   }
 
   return (
-    <li className="py-2">
+    <li className="py-2.5">
       <div className="flex items-center gap-2">
-        <span className="w-12 shrink-0 text-[10px] font-semibold tracking-wide text-subtle">{mark ? `ITEM ${mark}` : ""}</span>
+        {mark ? (
+          <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-accent">
+            ITEM {mark}
+          </span>
+        ) : (
+          <span className="w-12 shrink-0" aria-hidden="true" />
+        )}
         <input
           key={row.title}
           aria-label={`${name} name`}
@@ -82,11 +88,11 @@ function Row({ rows, index, document, lines }: { rows: QuoteSection[]; index: nu
             else event.currentTarget.value = row.title;
           }}
           onKeyDown={blurOnEnter}
-          className="-ml-1.5 min-w-0 flex-1 truncate rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[13px] font-medium transition-colors outline-none hover:border-line focus:border-line-strong focus:bg-bg"
+          className="-ml-1 min-w-0 flex-1 truncate rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[13px] font-medium text-ink transition-colors outline-none hover:border-line focus:border-accent-line focus:bg-bg"
         />
         <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
       </div>
-      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 pl-14 text-[11px] leading-4 text-muted">
+      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 pl-14 text-[11px] leading-4 text-muted">
         {size ? <span>{size}</span> : null}
         {size && count > 0 ? <span aria-hidden="true">·</span> : null}
         {count > 0 ? (
@@ -177,9 +183,9 @@ export function QuoteSections({
   }
 
   return (
-    <section aria-labelledby="quotation-title" className="border-b border-line px-5 pt-4 pb-5">
+    <section aria-labelledby="quotation-title" className="px-5 pt-4 pb-5">
       <div className="flex items-baseline justify-between gap-2">
-        <h3 id="quotation-title" className="text-[13px] font-medium">Quotation</h3>
+        <h3 id="quotation-title" className="text-[13px] font-semibold text-ink">Quotation</h3>
         <span className="text-[11px] text-subtle">What the client sees</span>
       </div>
 

@@ -13,19 +13,30 @@ import {
   ChevronRight,
   CircleSlash,
   FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Image as ImageIcon,
-  Loader2,
+  ListChecks,
+  ListFilter,
+  MessageSquare,
+  Paperclip,
   Plus,
+  Receipt,
+  Scissors,
   Sparkles,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { providerById, type ProviderId } from "@/lib/ai/models";
 import { SKILLS, defaultSkillForJob, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
+import { BrandLogo, BrandMark } from "@/components/workspace/brand";
 import { ASK_USER_CHAT_NOTE, QuestionCard, openAskUserCallIds, type AskUserOutput } from "@/components/workspace/question-card";
 import { Menu, useCloseMenu } from "@/components/workspace/menu";
-import { EffortControl, ModelPicker } from "@/components/workspace/model-picker";
+import { ModelPicker } from "@/components/workspace/model-picker";
 import { describeAssets, getAssets } from "@/lib/studio/assets";
 import { formatCents } from "@/lib/format";
 import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
@@ -51,8 +62,9 @@ import {
   uploadAttachment,
   type SavedJob,
 } from "@/lib/studio/cloud";
-import { getJob, setJob } from "@/lib/studio/job";
-import { NO_CLIENT } from "@/components/workspace/client-picker";
+import { addClient, getClients, getServerClients, subscribeClients } from "@/lib/studio/clients";
+import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
+import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
 import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { inspectionLine, withDuration } from "@/lib/ai/chat-timing";
@@ -93,7 +105,7 @@ type ToolOutput = {
   ms?: number;
 };
 
-type Thread = { id: string; projectId: string; title: string; skill: SkillId };
+type Thread = { id: string; projectId: string; title: string; skill: SkillId; clientName: string };
 
 /** Stored chat mode in Supabase (kept compatible with the DB check constraint). */
 export type ChatMode = "design" | "quote" | "image";
@@ -215,9 +227,9 @@ type ChatContextValue = {
   provider: ProviderId;
   model: string;
   openThread: (id: string) => void;
-  newChat: () => void;
+  newChat: (initialClient?: ChatClient) => void;
   sceneEmpty: boolean;
-  deleteChat: (id: string) => void;
+  deleteChat: (id: string) => Promise<void>;
   submit: (event?: FormEvent) => Promise<void>;
   onComposerKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
   /** Ask the image model to change the current simulation, optionally only inside a selected area. */
@@ -514,17 +526,49 @@ export function ChatProvider({
     startCloudSync();
     let cancel = false;
     void openStudio()
-      .then((loaded) => {
+      .then(async (loaded) => {
         if (cancel) return;
-        jobs.current = loaded;
-        const first = loaded[0];
-        showJob(first);
-        markApplied(first.messages);
-        loadedFor.current = first.chatId;
-        setThreads(loaded.map(threadFrom));
-        setActiveId(first.chatId);
-        setMessages(first.messages);
-        setBackground(first.running);
+        const isBlankUnassigned = (job: SavedJob | undefined): job is SavedJob =>
+          Boolean(
+            job &&
+              job.messages.length === 0 &&
+              job.document.parts.length === 0 &&
+              job.document.walls.every((wall) => wall.bays.length === 0) &&
+              job.costing.extras.length === 0 &&
+              Object.keys(job.costing.overrides).length === 0 &&
+              !job.simulationPath &&
+              !job.running &&
+              !job.clientId &&
+              !job.clientName.trim(),
+          );
+        const existingBlank = isBlankUnassigned(loaded[0]) ? loaded[0] : loaded.find(isBlankUnassigned);
+        let activeJob = existingBlank;
+        let allJobs =
+          existingBlank && loaded[0]?.chatId !== existingBlank.chatId
+            ? [existingBlank, ...loaded.filter((job) => job.chatId !== existingBlank.chatId)]
+            : loaded;
+        if (!activeJob) {
+          const fresh = await createJob({
+            title: "New chat",
+            mode: "quote",
+            document: createEmptyDesign(),
+            costing: emptyCosting(),
+            client: NO_CLIENT,
+            margin: 20,
+            sourceKind: "description",
+          });
+          if (cancel) return;
+          activeJob = fresh;
+          allJobs = [fresh, ...loaded];
+        }
+        jobs.current = allJobs;
+        showJob(activeJob);
+        markApplied(activeJob.messages);
+        loadedFor.current = activeJob.chatId;
+        setThreads(allJobs.map(threadFrom));
+        setActiveId(activeJob.chatId);
+        setMessages(activeJob.messages);
+        setBackground(activeJob.running);
         setReady(true);
       })
       .catch((error: unknown) => {
@@ -574,10 +618,23 @@ export function ChatProvider({
   }, [messages, applyToolOutputs]);
 
   function rememberCurrent() {
+    const currentJob = getJob();
     jobs.current = jobs.current.map((job) =>
       job.chatId === activeId
-        ? { ...job, messages, document: getBooth(), costing: getCosting(), title: threads.find((thread) => thread.id === activeId)?.title ?? job.title, mode: storedModeForSkill(skill) }
+        ? {
+            ...job,
+            messages,
+            document: getBooth(),
+            costing: getCosting(),
+            clientId: currentJob.client.id,
+            clientName: currentJob.client.name,
+            title: threads.find((thread) => thread.id === activeId)?.title ?? job.title,
+            mode: storedModeForSkill(skill),
+          }
         : job,
+    );
+    setThreads((current) =>
+      current.map((thread) => (thread.id === activeId ? { ...thread, clientName: currentJob.client.name } : thread)),
     );
   }
 
@@ -621,16 +678,17 @@ export function ChatProvider({
     setOpening(false);
   }
 
-  async function newChat() {
+  async function newChat(initialClient?: ChatClient) {
     if (!ready || opening) return;
     await leaveCurrent();
     setStopped(false);
+    const targetClient = initialClient ?? NO_CLIENT;
     const created = await createJob({
       title: "New chat",
       mode: "quote",
       document: createEmptyDesign(),
       costing: emptyCosting(),
-      client: NO_CLIENT,
+      client: targetClient,
       margin: 20,
       sourceKind: "description",
     });
@@ -646,13 +704,15 @@ export function ChatProvider({
     setAttachError(null);
     clearError();
     onNewChat?.();
+    if (targetClient.name) {
+      setJob({ client: targetClient, margin: 20, sourceKind: "description" });
+    }
     onFocus();
   }
 
   async function deleteChat(id: string) {
     const target = threads.find((thread) => thread.id === id);
     if (!target || (busy && id === activeId)) return;
-    if (!window.confirm(`Delete “${target.title}”? Its quote, files, and drawing are removed too.`)) return;
     cancelScheduled(`chat:${id}`);
     if (id === activeId) {
       cancelScheduled("design");
@@ -767,7 +827,7 @@ export function ChatProvider({
     if (trimmed) {
       setThreads((current) =>
         current.map((thread) =>
-          thread.id === activeId && thread.title === "New chat" ? { ...thread, title: trimmed.slice(0, 48) } : thread,
+          thread.id === activeId && thread.title === "New chat" ? { ...thread, title: formatChatTitle(trimmed, 48) } : thread,
         ),
       );
     }
@@ -838,7 +898,7 @@ export function ChatProvider({
     const text = [regionLine(edit.region), placed, instruction || "Apply the change in that area only."].filter(Boolean).join("\n\n");
     setThreads((current) =>
       current.map((thread) =>
-        thread.id === activeId && thread.title === "New chat" ? { ...thread, title: (instruction || "Edit the simulation").slice(0, 48) } : thread,
+        thread.id === activeId && thread.title === "New chat" ? { ...thread, title: formatChatTitle(instruction || "Edit the simulation", 48) } : thread,
       ),
     );
     try {
@@ -967,46 +1027,530 @@ export function ChatProvider({
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
 }
 
-export function ChatList() {
-  const { threads, activeId, openThread, deleteChat, busy, ready } = useChatStudio();
-  if (!ready) {
-    return (
-      <ul className="min-h-0 flex-1 space-y-2 overflow-auto px-3 pt-1 pb-3" aria-busy="true" aria-label="Loading chats">
-        {[0, 1, 2].map((row) => (
-          <li key={row} className="h-7 animate-pulse rounded-lg bg-sidebar-raised" />
-        ))}
-      </ul>
-    );
+type ChatGroupBy = "chats" | "clients";
+
+const chatGroupListeners = new Set<() => void>();
+
+function subscribeChatGroup(listener: () => void) {
+  chatGroupListeners.add(listener);
+  return () => {
+    chatGroupListeners.delete(listener);
+  };
+}
+
+function readChatGroup(): ChatGroupBy {
+  if (typeof window === "undefined") return "chats";
+  return window.localStorage.getItem("proink.chatGroupBy") === "clients" ? "clients" : "chats";
+}
+
+function writeChatGroup(next: ChatGroupBy) {
+  if (typeof window !== "undefined") window.localStorage.setItem("proink.chatGroupBy", next);
+  chatGroupListeners.forEach((listener) => listener());
+}
+
+const NO_CLIENT_FOLDER = "No client";
+
+/**
+ * Format a chat title: strip ellipses/repeated punctuation, capitalize the first letter,
+ * and trim to the last complete word when `maxChars` is provided (never appending "...").
+ */
+function formatChatTitle(raw: string, maxChars?: number): string {
+  const cleaned = raw
+    .replace(/\.{2,}|,{2,}|…+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.,…;:\-–—(\[{]+$/g, "")
+    .trim();
+  if (!cleaned) return "New chat";
+  let result = cleaned;
+  if (maxChars && result.length > maxChars) {
+    const slice = result.slice(0, maxChars + 1);
+    const lastSpace = slice.lastIndexOf(" ");
+    result = (lastSpace > 0 ? slice.slice(0, lastSpace) : result.slice(0, maxChars))
+      .replace(/[.,…;:\-–—(\[{]+$/g, "")
+      .trim();
+    if (!result) result = cleaned.slice(0, maxChars).trim();
   }
+  return result.charAt(0).toUpperCase() + result.slice(1);
+}
+
+function ChatRow({
+  thread,
+  active,
+  busy,
+  nested = false,
+  onOpen,
+  onDelete,
+}: {
+  thread: Thread;
+  active: boolean;
+  busy: boolean;
+  nested?: boolean;
+  onOpen: () => void;
+  onDelete: () => void;
+}) {
+  const fullTitle = formatChatTitle(thread.title);
+  const displayTitle = formatChatTitle(thread.title, nested ? 20 : 24);
   return (
-    <ul className="min-h-0 flex-1 space-y-px overflow-auto px-2 pb-3">
-      {threads.map((thread) => {
-        const active = thread.id === activeId;
-        return (
-          <li key={thread.id} className="group relative flex items-center">
+    <li className="group min-w-0">
+      <div
+        className={`relative flex min-w-0 items-center rounded-lg transition-colors ${
+          active
+            ? "bg-sidebar-raised text-ink"
+            : "text-muted hover:bg-sidebar-raised/60 hover:text-ink"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={onOpen}
+          title={fullTitle}
+          className={`flex min-w-0 flex-1 items-center gap-2 text-left leading-[1.35] disabled:cursor-not-allowed disabled:opacity-50 ${
+            nested ? "py-1.5 pl-2.5 pr-7 text-[12.5px]" : "py-[7px] pl-2.5 pr-7 text-[13px]"
+          } ${active ? "font-semibold text-ink" : "font-medium"}`}
+        >
+          {active && busy ? <BrandMark size={13} spinning /> : null}
+          <span className="overflow-hidden whitespace-nowrap">{displayTitle}</span>
+        </button>
+        <button
+          type="button"
+          aria-label={`Delete ${fullTitle}`}
+          title={active && busy ? "Wait for the reply to finish" : "Delete chat"}
+          disabled={active && busy}
+          onClick={onDelete}
+          className="absolute right-1 flex h-6 w-6 items-center justify-center rounded-md text-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:bg-danger-soft hover:text-danger focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-0"
+        >
+          <Trash2 size={13} strokeWidth={1.9} aria-hidden="true" />
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function DeleteChatDialog({
+  thread,
+  deleting,
+  onCancel,
+  onConfirm,
+}: {
+  thread: Thread;
+  deleting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const title = formatChatTitle(thread.title);
+
+  useEffect(() => {
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !deleting) onCancel();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleting, onCancel]);
+
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-chat-title"
+      aria-describedby="delete-chat-desc"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !deleting) onCancel();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+    >
+      <div className="animate-pop w-full max-w-[360px] rounded-2xl border border-line bg-panel p-5 shadow-pop">
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-danger-soft text-danger">
+            <Trash2 size={16} strokeWidth={2} aria-hidden="true" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 id="delete-chat-title" className="text-[15px] font-semibold text-ink">
+              Delete chat?
+            </h2>
+            <p id="delete-chat-desc" className="mt-1 text-[13px] leading-relaxed text-muted">
+              <span className="font-medium text-ink">&ldquo;{title}&rdquo;</span> and its quote, files, and drawing will be permanently removed.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={onCancel}
+            className="rounded-lg border border-line bg-panel px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            autoFocus
+            disabled={deleting}
+            onClick={onConfirm}
+            className="rounded-lg bg-danger px-3.5 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {deleting ? "Deleting…" : "Delete"}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export function ChatList() {
+  const { threads, activeId, openThread, newChat, deleteChat, busy, ready } = useChatStudio();
+  const activeJob = useSyncExternalStore(subscribeJob, getJob, getServerJob);
+  const savedClients = useSyncExternalStore(subscribeClients, getClients, getServerClients);
+  const groupBy = useSyncExternalStore(subscribeChatGroup, readChatGroup, () => "chats" as ChatGroupBy);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [addingClient, setAddingClient] = useState(false);
+  const [newClientName, setNewClientName] = useState("");
+  const [pendingDelete, setPendingDelete] = useState<Thread | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const filterRef = useRef<HTMLDivElement>(null);
+  const newClientInputRef = useRef<HTMLInputElement>(null);
+
+  async function confirmDelete() {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteChat(pendingDelete.id);
+    } finally {
+      setDeleting(false);
+      setPendingDelete(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (!filterRef.current?.contains(event.target as Node)) setFilterOpen(false);
+    }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") setFilterOpen(false);
+    }
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [filterOpen]);
+
+  const resolvedThreads = useMemo(
+    () =>
+      threads.map((thread) =>
+        thread.id === activeId ? { ...thread, clientName: activeJob.client.name } : thread,
+      ),
+    [threads, activeId, activeJob.client.name],
+  );
+
+  const clientFolders = useMemo(() => {
+    const clientByKey = new Map<string, { id: string; name: string }>();
+    for (const client of savedClients) {
+      clientByKey.set(client.name.trim().toLowerCase(), { id: client.id, name: client.name });
+    }
+    const named = new Map<string, { key: string; id: string | null; label: string; items: Thread[] }>();
+    const ungrouped: Thread[] = [];
+    for (const thread of resolvedThreads) {
+      const label = thread.clientName.trim();
+      if (!label) {
+        ungrouped.push(thread);
+        continue;
+      }
+      const key = label.toLowerCase();
+      const existing = named.get(key);
+      if (existing) existing.items.push(thread);
+      else named.set(key, { key, id: clientByKey.get(key)?.id ?? null, label: clientByKey.get(key)?.name ?? label, items: [thread] });
+    }
+    // Include saved clients that do not have chats yet so newly created client folders appear immediately.
+    for (const client of [...savedClients].reverse()) {
+      const key = client.name.trim().toLowerCase();
+      if (!named.has(key)) {
+        named.set(key, { key, id: client.id, label: client.name, items: [] });
+      }
+    }
+    const folders: Array<{ key: string; id: string | null; label: string; items: Thread[]; isEmptyClient?: boolean }> = Array.from(named.values());
+    if (ungrouped.length > 0) {
+      folders.push({ key: "__no_client__", id: null, label: NO_CLIENT_FOLDER, items: ungrouped, isEmptyClient: true });
+    }
+    return folders;
+  }, [resolvedThreads, savedClients]);
+
+  function toggleFolder(key: string) {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function startAddClient() {
+    setFilterOpen(false);
+    setAddingClient(true);
+    setNewClientName("");
+    requestAnimationFrame(() => newClientInputRef.current?.focus());
+  }
+
+  function submitNewClient(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = newClientName.trim();
+    if (!trimmed) {
+      setAddingClient(false);
+      return;
+    }
+    const created = addClient(trimmed);
+    setAddingClient(false);
+    setNewClientName("");
+    writeChatGroup("clients");
+    const key = created.name.trim().toLowerCase();
+    setCollapsed((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Compact Antigravity-style header with New client (+) and Filter icon buttons */}
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-1.5">
+        <span className="text-[11px] font-semibold tracking-wider text-subtle uppercase">
+          {groupBy === "clients" ? "Clients" : "Chats"}
+        </span>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={startAddClient}
+            title="New client"
+            aria-label="New client"
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              addingClient ? "bg-accent-soft text-accent" : "text-muted hover:bg-sidebar-raised hover:text-ink"
+            }`}
+          >
+            <FolderPlus size={14} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+
+          <div ref={filterRef} className="relative">
             <button
               type="button"
-              onClick={() => openThread(thread.id)}
-              className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-1.5 pr-8 text-left text-[13px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${active ? "bg-sidebar-raised text-ink" : "text-muted hover:bg-sidebar-raised/60 hover:text-ink"}`}
+              onClick={() => setFilterOpen((open) => !open)}
+              aria-expanded={filterOpen}
+              aria-label="Filter chats or clients"
+              title={groupBy === "clients" ? "Grouped by client — click to switch" : "Showing all chats — click to filter"}
+              className={`relative flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                filterOpen || groupBy === "clients"
+                  ? "bg-accent-soft text-accent"
+                  : "text-muted hover:bg-sidebar-raised hover:text-ink"
+              }`}
             >
-              <span
-                aria-hidden="true"
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${active && busy ? "animate-dot bg-accent" : active ? "bg-accent" : "bg-subtle/60"}`}
-              />
-              <span className="truncate">{thread.title}</span>
+              <ListFilter size={14} strokeWidth={2} aria-hidden="true" />
+              {groupBy === "clients" ? (
+                <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+              ) : null}
             </button>
-            <button
-              type="button"
-              aria-label={`Delete ${thread.title}`}
-              onClick={() => deleteChat(thread.id)}
-              className="absolute right-1.5 rounded-md p-1 text-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:bg-ink/10 hover:text-ink focus-visible:opacity-100"
-            >
-              <X size={12} strokeWidth={2.25} aria-hidden="true" />
-            </button>
-          </li>
-        );
-      })}
-    </ul>
+
+            {filterOpen ? (
+              <div
+                role="menu"
+                aria-label="Group sidebar list"
+                className="animate-pop absolute top-full right-0 z-40 mt-1 w-40 rounded-xl border border-line bg-panel p-1 shadow-pop"
+              >
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={groupBy === "chats"}
+                  onClick={() => {
+                    writeChatGroup("chats");
+                    setFilterOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    groupBy === "chats" ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
+                  }`}
+                >
+                  <MessageSquare size={13} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+                  <span className="flex-1">By chats</span>
+                  {groupBy === "chats" ? <Check size={13} strokeWidth={2.5} aria-hidden="true" /> : null}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={groupBy === "clients"}
+                  onClick={() => {
+                    writeChatGroup("clients");
+                    setFilterOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    groupBy === "clients" ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
+                  }`}
+                >
+                  <Folder size={13} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+                  <span className="flex-1">By clients</span>
+                  {groupBy === "clients" ? <Check size={13} strokeWidth={2.5} aria-hidden="true" /> : null}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {/* Inline New client creation bar */}
+      {addingClient ? (
+        <form onSubmit={submitNewClient} className="animate-rise mb-2 ml-2.5 mr-3 flex items-center gap-1 rounded-lg border border-accent-line bg-panel px-2 py-1 shadow-soft">
+          <FolderPlus size={13} className="shrink-0 text-accent" aria-hidden="true" />
+          <input
+            ref={newClientInputRef}
+            value={newClientName}
+            onChange={(event) => setNewClientName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                setAddingClient(false);
+                setNewClientName("");
+              }
+            }}
+            placeholder="Client name…"
+            aria-label="New client name"
+            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-subtle"
+          />
+          <button
+            type="submit"
+            disabled={!newClientName.trim()}
+            aria-label="Save client"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-accent text-on-accent transition-opacity hover:opacity-90 disabled:opacity-35"
+          >
+            <Check size={11} strokeWidth={2.75} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            aria-label="Cancel"
+            onClick={() => {
+              setAddingClient(false);
+              setNewClientName("");
+            }}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-subtle hover:bg-raised hover:text-ink"
+          >
+            <X size={11} strokeWidth={2.25} aria-hidden="true" />
+          </button>
+        </form>
+      ) : null}
+
+      {!ready ? (
+        <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pl-2.5 pr-3 pt-1 pb-3" aria-busy="true" aria-label="Loading chats">
+          {[0, 1, 2].map((row) => (
+            <li key={row} className="h-8 animate-pulse rounded-lg bg-sidebar-raised" />
+          ))}
+        </ul>
+      ) : groupBy === "chats" ? (
+        <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden pl-2.5 pr-3 pb-3">
+          {resolvedThreads.map((thread) => (
+            <ChatRow
+              key={thread.id}
+              thread={thread}
+              active={thread.id === activeId}
+              busy={busy}
+              onOpen={() => openThread(thread.id)}
+              onDelete={() => setPendingDelete(thread)}
+            />
+          ))}
+        </ul>
+      ) : (
+        <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overflow-x-hidden pl-2.5 pr-3 pb-3">
+          {clientFolders.map((folder) => {
+            const isOpen = !collapsed.has(folder.key);
+            const FolderIcon = isOpen ? FolderOpen : Folder;
+            return (
+              <div key={folder.key} className="min-w-0">
+                <div className="group/folder relative flex min-w-0 items-center">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleFolder(folder.key)}
+                    className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg py-1.5 pl-1.5 pr-2 text-left text-[12.5px] transition-colors hover:bg-sidebar-raised/60 ${
+                      folder.isEmptyClient ? "font-normal text-muted" : "font-medium text-ink"
+                    }`}
+                  >
+                    <ChevronRight
+                      size={12}
+                      strokeWidth={2.25}
+                      aria-hidden="true"
+                      className={`shrink-0 text-subtle transition-transform duration-150 ${isOpen ? "rotate-90" : ""}`}
+                    />
+                    <FolderIcon
+                      size={14}
+                      strokeWidth={1.85}
+                      aria-hidden="true"
+                      className={`shrink-0 ${folder.isEmptyClient ? "text-subtle" : "text-muted"}`}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{folder.label}</span>
+                    <span
+                      className={`shrink-0 font-mono text-[11px] tabular-nums text-subtle transition-opacity ${
+                        !folder.isEmptyClient ? "group-hover/folder:opacity-0" : ""
+                      }`}
+                    >
+                      {folder.items.length}
+                    </span>
+                  </button>
+                  {!folder.isEmptyClient ? (
+                    <button
+                      type="button"
+                      aria-label={`New chat for ${folder.label}`}
+                      title={`New chat for ${folder.label}`}
+                      onClick={() => newChat({ id: folder.id, name: folder.label })}
+                      className="absolute right-1 flex h-6 w-6 items-center justify-center rounded-md text-muted opacity-0 transition-opacity group-hover/folder:opacity-100 hover:bg-sidebar-raised hover:text-ink focus-visible:opacity-100"
+                    >
+                      <Plus size={13} strokeWidth={2.25} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                </div>
+                {isOpen ? (
+                  folder.items.length > 0 ? (
+                    <ul className="mt-0.5 ml-3 space-y-0.5 border-l border-sidebar-line/90 pl-2">
+                      {folder.items.map((thread) => (
+                        <ChatRow
+                          key={thread.id}
+                          thread={thread}
+                          active={thread.id === activeId}
+                          busy={busy}
+                          nested
+                          onOpen={() => openThread(thread.id)}
+                          onDelete={() => setPendingDelete(thread)}
+                        />
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="mt-0.5 ml-3 border-l border-sidebar-line/90 pl-2">
+                      <button
+                        type="button"
+                        onClick={() => newChat({ id: folder.id, name: folder.label })}
+                        className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] text-subtle transition-colors hover:bg-sidebar-raised/60 hover:text-ink"
+                      >
+                        <Plus size={12} strokeWidth={2.25} aria-hidden="true" />
+                        <span>New chat</span>
+                      </button>
+                    </div>
+                  )
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {pendingDelete ? (
+        <DeleteChatDialog
+          thread={pendingDelete}
+          deleting={deleting}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={() => void confirmDelete()}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -1017,16 +1561,16 @@ export function ChatList() {
 const STARTERS: { id: string; label: string; hint: string; Icon: typeof FileText; prompt: string }[] = [
   {
     id: "simulation",
-    label: "Simulation",
-    hint: "A render or AI image of the stand",
+    label: "Price a render",
+    hint: "Attach a render or AI image of the stand to price it",
     Icon: ImageIcon,
     prompt:
       "The attached image is a simulation (a render) of the stand. List every element the workshop builds from it, with a size and a material for each, then price the job. There is no scale in a render, so use the reference size below and do not invent other sizes. If I gave none, ask me for one first.\n\nReference size (for example the stand width, or the counter height): ",
   },
   {
     id: "technical",
-    label: "Technical file",
-    hint: "A drawing, sheet or PDF with dimensions",
+    label: "Technical sheet",
+    hint: "Attach a drawing, sheet or PDF with dimensions",
     Icon: FileText,
     prompt:
       "The attached file is the technical sheet. Read every dimension, material note, quantity and bill of materials exactly as written, list the elements, then price the job. Sizes written on the sheet are final, so do not change them. If something is unclear or missing, ask me.\n\nExtra details (finish, quantity, anything not on the sheet): ",
@@ -1034,12 +1578,20 @@ const STARTERS: { id: string; label: string; hint: string; Icon: typeof FileText
   {
     id: "3d",
     label: "3D file",
-    hint: "Views or an export of a 3D model",
+    hint: "Attach views or an export of a 3D model",
     Icon: Box,
     prompt:
       "The attached files are views or an export of a 3D model of the stand. Use the views to list every element the workshop builds, with a size and a material for each, then price the job. Use the overall size below to scale the model.\n\nOverall size (width × depth × height) and materials: ",
   },
 ];
+
+const SKILL_ICON: Record<SkillId, typeof Receipt> = {
+  pricing: Receipt,
+  simulation: Sparkles,
+  cut_list: Scissors,
+  assemble: Box,
+  check: ListChecks,
+};
 
 function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
   const close = useCloseMenu();
@@ -1048,6 +1600,7 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
   const renderOption = (option: (typeof SKILLS)[number]) => {
     const selected = skill === option.id;
     const isSimMissing = option.id === "simulation" && imageKeyMissing;
+    const Icon = SKILL_ICON[option.id];
     return (
       <button
         key={option.id}
@@ -1056,32 +1609,34 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
           onChange(option.id);
           close();
         }}
-        className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${selected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"}`}
+        className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+          selected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
+        }`}
       >
         <span
-          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${
-            selected ? "bg-accent text-white" : "bg-raised text-muted"
+          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
+            selected ? "bg-panel text-accent shadow-soft" : "bg-raised text-muted"
           }`}
           aria-hidden="true"
         >
-          {option.step ?? (option.id === "simulation" ? <Sparkles size={10} strokeWidth={2.25} /> : "$")}
+          <Icon size={13} strokeWidth={2} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block">{option.label}</span>
-          <span className="block text-[10px] font-normal text-muted">
+          <span className="block leading-4">{option.label}</span>
+          <span className="mt-0.5 block text-[10.5px] leading-4 font-normal text-muted">
             {isSimMissing ? "Needs Google image key in .env.local." : option.detail}
           </span>
         </span>
-        {selected ? <Check size={14} strokeWidth={2.5} className="mt-0.5 shrink-0" aria-hidden="true" /> : null}
+        {selected ? <Check size={14} strokeWidth={2.5} className="mt-1 shrink-0 text-accent" aria-hidden="true" /> : null}
       </button>
     );
   };
   return (
-    <div className="p-1.5">
-      <p className="eyebrow px-2.5 pt-1 pb-1">Client quote</p>
+    <div className="p-2">
+      <p className="eyebrow px-2.5 pt-1 pb-1.5">Client quote</p>
       <div className="space-y-0.5">{quotePhase.map(renderOption)}</div>
-      <div className="my-1.5 border-t border-line" />
-      <p className="eyebrow px-2.5 pt-0.5 pb-1">Workshop engineering</p>
+      <div className="my-2 h-px bg-line" />
+      <p className="eyebrow px-2.5 pt-0.5 pb-1.5">Workshop engineering</p>
       <div className="space-y-0.5">{engineeringPhase.map(renderOption)}</div>
     </div>
   );
@@ -1089,24 +1644,19 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
 
 function SkillMenu({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
   const info = skillById(skill) ?? SKILLS[0];
+  const Icon = SKILL_ICON[info.id];
   return (
     <Menu
       label={
-        <span className="flex items-center gap-1.5 text-xs font-medium">
-          {info.step ? (
-            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-raised text-[10px] font-semibold text-muted" aria-hidden="true">
-              {info.step}
-            </span>
-          ) : info.id === "simulation" ? (
-            <Sparkles size={12} strokeWidth={2.25} className="text-muted" aria-hidden="true" />
-          ) : null}
-          {info.shortLabel}
+        <span className="flex items-center gap-1.5 text-[12px] font-medium">
+          <Icon size={12} strokeWidth={2} className="shrink-0 text-accent" aria-hidden="true" />
+          <span>{info.shortLabel}</span>
         </span>
       }
       side="top"
       align="left"
-      width="w-72"
-      variant="outline"
+      width="w-76"
+      variant="pill"
     >
       <SkillChoices skill={skill} onChange={onChange} imageKeyMissing={imageKeyMissing} />
     </Menu>
@@ -1119,22 +1669,34 @@ function threadFrom(job: SavedJob): Thread {
     projectId: job.projectId,
     title: job.title,
     skill: defaultSkillForJob({ mode: job.mode, document: job.document }),
+    clientName: job.clientName ?? "",
   };
 }
 
-function PromptStarters({ onPick, onStartSimulation }: { onPick: (id: string, prompt: string) => void; onStartSimulation: () => void }) {
+function PromptStarters({
+  onPick,
+  onStartSimulation,
+  centered = false,
+}: {
+  onPick: (id: string, prompt: string) => void;
+  onStartSimulation: () => void;
+  centered?: boolean;
+}) {
   return (
-    <div className="mb-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Start from a file type or simulation">
-      <span className="mr-0.5 text-xs text-subtle">Start from</span>
+    <div
+      className={`flex flex-wrap items-center gap-1.5 ${centered ? "mb-3 justify-center" : "mb-2.5"}`}
+      role="group"
+      aria-label="What would you like to start from"
+    >
       {STARTERS.map(({ id, label, hint, Icon, prompt }) => (
         <button
           key={id}
           type="button"
           title={hint}
           onClick={() => onPick(id, prompt)}
-          className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-ink"
+          className="flex items-center gap-1.5 rounded-full border border-line/80 bg-raised/55 px-3 py-1.5 text-xs font-medium text-muted transition-all hover:border-accent-line hover:bg-panel hover:text-ink hover:shadow-soft"
         >
-          <Icon size={12} strokeWidth={2} aria-hidden="true" />
+          <Icon size={13} strokeWidth={1.9} className="text-subtle" aria-hidden="true" />
           {label}
         </button>
       ))}
@@ -1142,20 +1704,33 @@ function PromptStarters({ onPick, onStartSimulation }: { onPick: (id: string, pr
         type="button"
         title="Generate a photoreal stand render first, then price and engineer it"
         onClick={onStartSimulation}
-        className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-ink"
+        className="flex items-center gap-1.5 rounded-full border border-line/80 bg-raised/55 px-3 py-1.5 text-xs font-medium text-muted transition-all hover:border-accent-line hover:bg-panel hover:text-ink hover:shadow-soft"
       >
-        <Sparkles size={12} strokeWidth={2} aria-hidden="true" />
-        New simulation
+        <Sparkles size={13} strokeWidth={1.9} className="text-brand-blue" aria-hidden="true" />
+        Generate simulation
       </button>
     </div>
   );
 }
 
+export type ChatComposerHandle = {
+  focus: () => void;
+  startBrief: (kind?: "technical" | "simulation" | "3d") => void;
+  startSimulation: () => void;
+};
+
 /**
- * The conversation, laid out like the Cursor agent window. A new chat is only the composer in the middle
- * of the screen. Once it starts, messages sit in a centered column with the composer docked underneath.
+ * The conversation panel. Centered welcome & composer on a new chat; focused full-width conversation once active.
  */
-export function ChatConversation({ above }: { above?: ReactNode }) {
+export function ChatConversation({
+  above,
+  userName,
+  composerRef,
+}: {
+  above?: ReactNode;
+  userName?: string;
+  composerRef?: RefObject<ChatComposerHandle | null>;
+}) {
   const chat = useChatStudio();
   const empty = chat.messages.length === 0 && !chat.opening;
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -1168,6 +1743,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
   const selection = useSyncExternalStore(subscribeSelection, getSelection, getServerSelection);
   const costing = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
   const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
+  const job = useSyncExternalStore(subscribeJob, getJob, getServerJob);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
@@ -1249,8 +1825,8 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Put the ready-made message in the box (above anything already typed), switch to pricing, and ask for the file if none is attached yet.
-  function useStarter(id: string, prompt: string) {
+  // Put the ready-made message in the box (above anything already typed), switch to pricing, and open the file picker if none is attached yet.
+  function applyStarter(id: string, prompt: string) {
     chat.setSkill("pricing");
     setJob({ sourceKind: id === "3d" ? "3d_file" : id === "simulation" || id === "technical" ? id : "description" });
     const current = chat.text.trim();
@@ -1274,6 +1850,25 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
       textareaRef.current?.focus();
     });
   }
+
+  useEffect(() => {
+    if (!composerRef) return;
+    composerRef.current = {
+      focus: () => {
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+        });
+      },
+      startBrief: (kind = "technical") => {
+        const starter = STARTERS.find((item) => item.id === kind) ?? STARTERS[0];
+        if (starter) applyStarter(starter.id, starter.prompt);
+      },
+      startSimulation,
+    };
+    return () => {
+      composerRef.current = null;
+    };
+  });
 
   const canSend = chat.providerReady && (!chat.busy || (chat.questionOpen && !chat.replying)) && (chat.text.trim().length > 0 || chat.attachments.length > 0);
 
@@ -1307,14 +1902,14 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           ))}
         </ul>
       ) : null}
-      <div className="rounded-2xl border border-line-strong bg-panel shadow-soft transition-[border-color] focus-within:border-subtle">
+      <div className="rounded-[22px] border border-line bg-panel shadow-[0_2px_14px_-3px_rgb(12_39_133/0.07),0_1px_2px_rgb(12_39_133/0.04)] transition-all focus-within:border-accent-line focus-within:shadow-[0_6px_24px_-6px_rgb(43_130_196/0.16),0_0_0_3px_var(--accent-soft)]">
         {chat.attachments.length > 0 ? (
-          <ul className="flex flex-wrap gap-1.5 px-3 pt-3">
+          <ul className="flex flex-wrap gap-1.5 px-3.5 pt-3">
             {chat.attachments.map(({ id, file }) => {
               const Icon = file.type === "application/pdf" ? FileText : ImageIcon;
               return (
-                <li key={id} className="flex max-w-56 items-center gap-1.5 rounded-lg border border-line bg-raised px-2 py-1 text-xs text-ink">
-                  <Icon size={13} className="shrink-0 text-muted" aria-hidden="true" />
+                <li key={id} className="flex max-w-56 items-center gap-1.5 rounded-lg border border-line bg-raised/75 px-2.5 py-1 text-xs text-ink">
+                  <Icon size={13} className="shrink-0 text-accent" aria-hidden="true" />
                   <span className="truncate">{file.name}</span>
                   <button type="button" aria-label={`Remove ${file.name}`} className="shrink-0 rounded p-0.5 text-muted hover:text-ink" onClick={() => chat.removeFile(id)}>
                     <X size={12} strokeWidth={2.25} aria-hidden="true" />
@@ -1325,7 +1920,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           </ul>
         ) : null}
         {mentions.length > 0 ? (
-          <div className="px-3 pt-3">
+          <div className="px-3.5 pt-3">
             <MentionChips mentions={mentions} onRemove={removeMention} />
           </div>
         ) : null}
@@ -1339,32 +1934,32 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           }}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onKeyDown={onComposerKeyDown}
-          rows={empty ? (chat.text.length > 160 ? 7 : 3) : 2}
+          rows={empty ? (chat.text.length > 160 ? 6 : 3) : 2}
           placeholder={
             mentions.length > 0
               ? "Say what to change on the selected piece"
               : empty
                 ? skillInfo.placeholder
                 : chat.skill === "pricing"
-                  ? "Add a detail, or say what to change in the price."
+                  ? "Add a detail, or say what to change in the price…"
                   : chat.skill === "simulation"
-                    ? "Describe a new simulation or what to change in the render."
+                    ? "Describe a render or what to adjust in the simulation…"
                     : chat.skill === "assemble"
-                      ? "Say how to adjust how pieces sit in 3D, or re-run assembly."
+                      ? "Adjust how pieces sit in 3D, or re-run assembly…"
                       : chat.skill === "check"
-                        ? "Ask the foreman to re-check or focus on a detail."
+                        ? "Ask the foreman to re-check or focus on a detail…"
                         : "Add or adjust elements, sizes, materials, or costs. @ to mention a piece"
           }
           aria-describedby="composer-hint"
-          className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[15px] leading-6 text-ink outline-none placeholder:text-subtle"
+          className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14.5px] leading-6 text-ink outline-none placeholder:text-subtle"
         />
-        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 pb-2.5">
-          <div className="flex min-w-0 items-center gap-1">
+        <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-0.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
             <label
-              title="Attach a technical sheet, PDF or image"
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-line-strong text-muted transition-colors hover:bg-raised hover:text-ink"
+              title="Attach a PDF, technical sheet, or image"
+              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-ink"
             >
-              <Plus size={15} strokeWidth={2} aria-hidden="true" />
+              <Paperclip size={14} strokeWidth={2} aria-hidden="true" />
               <span className="sr-only">Attach a file</span>
               <input
                 ref={fileInputRef}
@@ -1379,17 +1974,22 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
               />
             </label>
             <SkillMenu skill={chat.skill} onChange={chat.setSkill} imageKeyMissing={chat.imageKeyMissing} />
+            <ClientPicker
+              value={job.client}
+              onChange={(client) => setJob({ client })}
+              side="top"
+              variant="composer"
+            />
+            <ModelPicker side="top" align="left" variant="ghost" imageFocus={chat.skill === "simulation"} />
           </div>
-          <div className="flex max-w-full flex-wrap items-center justify-end gap-1">
-            <EffortControl />
-            <ModelPicker side="top" align="right" />
+          <div className="flex shrink-0 items-center gap-1.5">
             {chat.busy && !(chat.questionOpen && !chat.replying) ? (
               <button
                 type="button"
                 aria-label="Stop"
                 title="Stop (Esc)"
                 onClick={chat.stop}
-                className="flex h-7 w-7 items-center justify-center rounded-full bg-ink text-bg transition-opacity hover:opacity-85"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-danger/35 bg-danger-soft text-danger transition-colors hover:bg-danger hover:text-white"
               >
                 <Square size={10} fill="currentColor" strokeWidth={0} aria-hidden="true" />
               </button>
@@ -1397,8 +1997,9 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
               <button
                 type="submit"
                 aria-label="Send"
+                title="Send (Enter)"
                 disabled={!canSend}
-                className="flex h-7 w-7 items-center justify-center rounded-full bg-ink text-bg transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-on-accent shadow-soft transition-all hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-raised disabled:text-subtle disabled:shadow-none"
               >
                 <ArrowUp size={15} strokeWidth={2.5} aria-hidden="true" />
               </button>
@@ -1406,8 +2007,8 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           </div>
         </div>
       </div>
-      <p id="composer-hint" className="mt-2 px-1 text-xs text-muted">
-        Enter to send · Shift+Enter for a new line
+      <p id="composer-hint" className="sr-only">
+        Enter to send, Shift+Enter for a new line
       </p>
       {chat.attachError ? (
         <p role="alert" className="mt-2 flex items-start gap-1.5 text-xs text-danger">
@@ -1428,20 +2029,36 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
 
   if (!chat.ready || chat.opening) {
     return (
-      <section className="flex h-full min-h-0 flex-col items-center justify-center gap-3" aria-busy="true">
-        <Loader2 size={18} className="animate-spin text-muted" aria-hidden="true" />
+      <section className="flex h-full min-h-0 flex-col items-center justify-center gap-3 px-4" aria-busy="true">
+        <BrandMark size={26} spinning />
         <p className="text-sm text-muted">{chat.opening ? "Opening the chat…" : "Loading chats…"}</p>
       </section>
     );
   }
 
   if (empty) {
+    const greeting = userName?.trim()
+      ? `Hi ${userName.trim()}, what would you like to start from?`
+      : "Hi, what would you like to start from?";
     return (
-      <section className="flex h-full min-h-0 flex-col">
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6">
-          <div className="w-full max-w-[640px]">
+      <section className="flex h-full min-h-0 flex-col bg-bg">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto px-6 py-10">
+          <div className="w-full max-w-[660px]">
+            <div className="mb-6 flex flex-col items-center text-center">
+              <BrandLogo height={30} />
+              <h1 className="mt-4 text-[24px] font-semibold tracking-tight text-ink">
+                {greeting}
+              </h1>
+              <p className="mt-1.5 max-w-md text-[13px] leading-5 text-muted">
+                Describe a stand, attach a PDF or image, or pick a starting point below.
+              </p>
+            </div>
             {above ? <div className="mb-2.5 flex flex-wrap items-center gap-1.5">{above}</div> : null}
-            <PromptStarters onPick={useStarter} onStartSimulation={startSimulation} />
+            <PromptStarters
+              centered
+              onPick={applyStarter}
+              onStartSimulation={startSimulation}
+            />
             {composer}
             {chat.error ? (
               <p className="mt-3 flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3 py-2.5 text-sm text-danger">
@@ -1451,18 +2068,18 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
             ) : null}
           </div>
         </div>
-        <p className="shrink-0 px-6 pb-6 text-center text-xs text-subtle">{skillInfo.emptyHint}</p>
+        <p className="shrink-0 px-6 pb-5 text-center text-xs text-subtle">{skillInfo.emptyHint}</p>
       </section>
     );
   }
 
   return (
-    <section className="flex h-full min-h-0 flex-col">
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto px-5">
+    <section className="flex h-full min-h-0 flex-col bg-bg">
+      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto px-6">
         <div className="mx-auto w-full max-w-3xl space-y-5 py-6">
           {chat.messages.map((message) =>
             message.role === "user" ? (
-              <article key={message.id} className="animate-rise ml-auto w-fit max-w-[85%] space-y-2 rounded-2xl bg-raised px-4 py-2.5 text-[15px] leading-6 break-words text-ink">
+              <article key={message.id} className="animate-rise ml-auto w-fit max-w-[85%] space-y-2 rounded-2xl bg-raised px-4 py-3 text-[15px] leading-[1.65] break-words text-ink">
                 <MentionChips mentions={readMentions(message.metadata)} />
                 {message.parts.map((part, index) => {
                   if (part.type === "text") return <p key={index} className="whitespace-pre-wrap">{part.text}</p>;
@@ -1510,7 +2127,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => void chat.runSkill(nextAction.skill, nextAction.prompt)}
-                  className="flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-85"
+                  className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition-colors hover:bg-accent-hover"
                 >
                   {nextAction.label}
                   <ArrowRight size={13} strokeWidth={2.25} aria-hidden="true" />
@@ -1526,7 +2143,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           ) : null}
         </div>
       </div>
-      <div className="shrink-0 px-5 pb-4">
+      <div className="shrink-0 px-6 pb-4">
         <div className="mx-auto w-full max-w-3xl">{composer}</div>
       </div>
     </section>
@@ -1644,11 +2261,13 @@ type Segment =
 function AssistantMessage({
   message,
   live,
+  docked = false,
   openPanel,
   onAnswer,
 }: {
   message: UIMessage;
   live: boolean;
+  docked?: boolean;
   openPanel: (panel: ChatPanel) => void;
   onAnswer: (toolCallId: string, output: AskUserOutput) => Promise<void>;
 }) {
@@ -1674,7 +2293,7 @@ function AssistantMessage({
   });
   if (segments.length === 0) return null;
   return (
-    <article className="animate-rise space-y-2 px-1 text-[15px] leading-7 text-ink">
+    <article className={`animate-rise space-y-3 px-1 text-ink ${docked ? "text-[14.5px] leading-[1.68]" : "text-[15.5px] leading-[1.75]"}`}>
       {segments.map((segment) => {
         if (segment.kind === "text") return <ReplyText key={segment.key} text={segment.text} />;
         if (segment.kind === "thinking") return <Thinking key={segment.key} text={segment.text} live={segment.live} />;
@@ -1719,14 +2338,14 @@ function ReplyText({ text }: { text: string }) {
   flushList();
   flushProse();
   return (
-    <div>
+    <div className="space-y-3">
       {blocks.map((block, index) =>
         block.kind === "text" ? (
           <p key={index} className="whitespace-pre-wrap">
             {block.text}
           </p>
         ) : block.ordered ? (
-          <ol key={index} className="my-1.5 list-decimal space-y-1.5 pl-5 marker:text-muted">
+          <ol key={index} className="my-2 list-decimal space-y-2 pl-5 marker:font-medium marker:text-muted">
             {block.items.map((item, itemIndex) => (
               <li key={itemIndex} className="whitespace-pre-wrap">
                 {item}
@@ -1734,7 +2353,7 @@ function ReplyText({ text }: { text: string }) {
             ))}
           </ol>
         ) : (
-          <ul key={index} className="my-1.5 list-disc space-y-1.5 pl-5 marker:text-muted">
+          <ul key={index} className="my-2 list-disc space-y-2 pl-5 marker:text-muted">
             {block.items.map((item, itemIndex) => (
               <li key={itemIndex} className="whitespace-pre-wrap">
                 {item}
@@ -1753,7 +2372,7 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
   return (
     <details className="group/thinking">
       <summary className="flex cursor-pointer list-none items-center gap-2 text-[13px] leading-5 text-muted marker:hidden [&::-webkit-details-marker]:hidden">
-        {live ? <Loader2 size={13} className="shrink-0 animate-spin" aria-hidden="true" /> : <Brain size={13} className="shrink-0" aria-hidden="true" />}
+        {live ? <BrandMark size={15} spinning /> : <Brain size={13} className="shrink-0" aria-hidden="true" />}
         <span className="shrink-0">{live ? "Thinking" : "Thought"}</span>
         <span className="min-w-0 truncate text-subtle group-open/thinking:hidden">{latest}</span>
         <ChevronRight size={12} className="shrink-0 text-subtle transition-transform group-open/thinking:rotate-90" aria-hidden="true" />
@@ -1800,7 +2419,7 @@ function StepGroup({ steps }: { steps: Step[] }) {
 }
 
 function StepIcon({ state }: { state: StepState }) {
-  if (state === "working") return <Loader2 size={13} className="shrink-0 animate-spin" aria-hidden="true" />;
+  if (state === "working") return <BrandMark size={15} spinning />;
   if (state === "failed") return <AlertCircle size={13} className="shrink-0 text-danger" aria-hidden="true" />;
   if (state === "stopped") return <CircleSlash size={13} className="shrink-0" aria-hidden="true" />;
   return <CheckCircle2 size={13} className="shrink-0 text-success" aria-hidden="true" />;
@@ -1863,13 +2482,13 @@ function WorkingBar({ activity, pulse, onStop }: { activity: string; pulse: stri
   if (seen.pulse !== pulse) setSeen({ pulse, at: now });
   const quiet = now - seen.at > QUIET_MS;
   return (
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-1 text-[13px] text-muted">
-      <Loader2 size={13} className="shrink-0 animate-spin" aria-hidden="true" />
-      <span role="status" className="text-ink">
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-line bg-panel/80 px-3 py-2 text-[13px] text-muted shadow-soft">
+      <BrandMark size={18} spinning />
+      <span role="status" className="font-medium text-ink">
         {activity}
       </span>
       <span className="font-mono text-[12px] text-subtle tabular-nums">{clock(Math.max(0, Math.floor((now - started) / 1000)))}</span>
-      {quiet ? <span className="text-subtle">Still working. You can stop at any time.</span> : null}
+      {quiet ? <span className="text-xs text-subtle">Still working. You can stop at any time.</span> : null}
       <button type="button" onClick={onStop} className="ml-auto flex items-center gap-1.5 rounded-md border border-line px-2 py-0.5 text-xs text-muted transition-colors hover:bg-raised hover:text-ink">
         <Square size={8} fill="currentColor" strokeWidth={0} aria-hidden="true" />
         Stop

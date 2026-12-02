@@ -12,7 +12,17 @@ export const NO_CLIENT: ChatClient = { id: null, name: "" };
  * The client this chat is for. A new chat starts without one. Pick a client from the list, or type a new name:
  * the client is created in the clients table straight away.
  */
-export function ClientPicker({ value, onChange }: { value: ChatClient; onChange: (client: ChatClient) => void }) {
+export function ClientPicker({
+  value,
+  onChange,
+  side = "bottom",
+  variant = "subtle",
+}: {
+  value: ChatClient;
+  onChange: (client: ChatClient) => void;
+  side?: "top" | "bottom";
+  variant?: "subtle" | "composer";
+}) {
   const clients = useSyncExternalStore(subscribeClients, getClients, getServerClients);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -68,13 +78,14 @@ export function ClientPicker({ value, onChange }: { value: ChatClient; onChange:
     }
   }
 
-  const label = value.name || "New client";
+  const label = value.name || "Client";
+  const openUp = side === "top";
 
   return (
     <div ref={rootRef} className="relative min-w-0">
       {open ? (
-        <div className="flex items-center gap-1.5 rounded-md border border-line-strong bg-panel px-2 py-1 shadow-soft">
-          <UserRound size={13} className="shrink-0 text-muted" aria-hidden="true" />
+        <div className="flex items-center gap-1.5 rounded-full border border-accent-line bg-panel px-2.5 py-1 shadow-soft">
+          <UserRound size={12} className="shrink-0 text-accent" aria-hidden="true" />
           <input
             ref={inputRef}
             autoFocus
@@ -88,10 +99,25 @@ export function ClientPicker({ value, onChange }: { value: ChatClient; onChange:
             aria-expanded="true"
             aria-controls={listId}
             aria-label="Client"
-            placeholder="Search or type a new client"
-            className="w-56 bg-transparent text-[13px] outline-none placeholder:text-subtle"
+            placeholder="Search or add client…"
+            className="w-40 bg-transparent text-[12px] text-ink outline-none placeholder:text-subtle"
           />
         </div>
+      ) : variant === "composer" ? (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          title={value.name ? `Client: ${value.name}` : "Choose client"}
+          className={`flex max-w-40 items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium transition-colors ${
+            value.name
+              ? "bg-accent-soft text-accent hover:bg-accent-line/50"
+              : "text-muted hover:bg-raised hover:text-ink"
+          }`}
+        >
+          <UserRound size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+          <span className="truncate">{label}</span>
+          <ChevronDown size={12} strokeWidth={2.25} className="shrink-0 opacity-70" aria-hidden="true" />
+        </button>
       ) : (
         <button
           type="button"
@@ -106,7 +132,27 @@ export function ClientPicker({ value, onChange }: { value: ChatClient; onChange:
       )}
 
       {open ? (
-        <ul id={listId} role="listbox" className="animate-pop absolute top-full left-0 z-30 mt-1.5 max-h-72 w-72 origin-top overflow-auto rounded-xl border border-line bg-panel p-1 shadow-pop">
+        <ul
+          id={listId}
+          role="listbox"
+          className={`animate-pop absolute left-0 z-40 max-h-64 w-64 overflow-auto rounded-xl border border-line bg-panel p-1.5 shadow-pop ${
+            openUp ? "bottom-full mb-1.5 origin-bottom" : "top-full mt-1.5 origin-top"
+          }`}
+        >
+          {value.name && !trimmed ? (
+            <li role="option" aria-selected={false}>
+              <button
+                type="button"
+                onClick={() => {
+                  onChange(NO_CLIENT);
+                  close();
+                }}
+                className="mb-1 flex w-full items-center gap-2 rounded-lg border-b border-line px-2.5 py-1.5 text-left text-xs text-muted transition-colors hover:bg-raised hover:text-ink"
+              >
+                <span className="min-w-0 flex-1 truncate">No client</span>
+              </button>
+            </li>
+          ) : null}
           {matches.map((client, index) => (
             <li key={client.id} role="option" aria-selected={index === activeIndex}>
               <button

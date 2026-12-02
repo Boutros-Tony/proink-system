@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Sparkles, Zap } from "lucide-react";
+import { Check, Cpu, Image as ImageIcon, Sparkles } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Menu, useCloseMenu } from "@/components/workspace/menu";
 import {
@@ -14,77 +14,107 @@ import {
   type ModelOption,
   type ProviderId,
 } from "@/lib/ai/models";
-import { getModelEffort, getServerEffort, getServerSettings, getStudioSettings, setModelEffort, setStudioSettings, subscribeEffort, subscribeSettings } from "@/lib/studio/local-booth";
+import {
+  getModelEffort,
+  getServerEffort,
+  getServerSettings,
+  getStudioSettings,
+  setModelEffort,
+  setStudioSettings,
+  subscribeEffort,
+  subscribeSettings,
+} from "@/lib/studio/local-booth";
+
+const EFFORT_LABEL = { low: "Low", medium: "Med", high: "High" } as const;
+
+const IMAGE_NOTES: Record<string, string> = {
+  "gemini-3-pro-image": "Highest quality",
+  "gemini-nano-banana-2.1": "Fast everyday",
+};
+
+/** Curated chat models shown in the picker, in display order. */
+const VISIBLE_CHAT_MODEL_IDS = [
+  "anthropic:claude-opus-5-5",
+  "anthropic:claude-fable-5-2",
+  "google:gemini-4-neon",
+  "google:gemini-3.8-flash",
+] as const;
 
 /**
- * Choose the AI model from two curated tiers: Premium and Fast & Economical.
- * The chat, the cost check, and every other AI feature share this selection.
+ * Single unified model selector inspired by Antigravity & Cursor.
+ * Houses chat models (Premium / Fast), reasoning effort, and Google image simulation models in one organized menu.
  */
-export function EffortControl() {
-  const settings = useSyncExternalStore(subscribeSettings, getStudioSettings, getServerSettings);
-  const effort = useSyncExternalStore(subscribeEffort, () => getModelEffort(settings.provider, settings.model), getServerEffort);
-  if (!supportsEffort(settings.provider, settings.model)) return null;
-  return (
-    <div role="group" aria-label="Reasoning effort" title="Higher thinks longer and costs more" className="inline-flex h-[30px] max-w-full rounded-[10px] border border-line bg-panel p-0.5 shadow-soft">
-      {EFFORTS.map((item) => {
-        const active = effort === item;
-        const label = item === "low" ? "Low" : item === "medium" ? "Medium" : "High";
-        return (
-          <button
-            key={item}
-            type="button"
-            aria-pressed={active}
-            onClick={() => setModelEffort(settings.provider, settings.model, item)}
-            className={`rounded-lg px-2 text-xs font-semibold transition-colors sm:px-3 ${active ? "bg-accent-soft text-accent" : "text-muted hover:text-ink"}`}
-          >
-            {label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 export function ModelPicker({
-  side = "bottom",
+  side = "top",
   align = "left",
   variant = "ghost",
-  purpose = "chat",
+  imageFocus = false,
 }: {
   side?: "top" | "bottom";
   align?: "left" | "right";
-  variant?: "ghost" | "outline";
-  /** "image" lists Google's image models. The default lists the language models. */
-  purpose?: "chat" | "image";
+  variant?: "ghost" | "outline" | "pill";
+  /** True when the active skill is Simulation so the trigger highlights the active image model and puts Image Simulation first. */
+  imageFocus?: boolean;
 }) {
   const settings = useSyncExternalStore(subscribeSettings, getStudioSettings, getServerSettings);
-  const activeOption = purpose === "image" ? findImageModel(settings.imageModel) : findModelOption(settings.provider, settings.model);
+  const effort = useSyncExternalStore(subscribeEffort, () => getModelEffort(settings.provider, settings.model), getServerEffort);
+  const chatOption = findModelOption(settings.provider, settings.model);
+  const imageOption = findImageModel(settings.imageModel);
+  const hasEffort = supportsEffort(settings.provider, settings.model);
 
   return (
     <Menu
       label={
-        <span className="flex max-w-32 items-center gap-1.5 truncate text-xs font-medium sm:max-w-44">
-          <span className="truncate">{activeOption.label}</span>
+        <span className="flex max-w-44 items-center gap-1.5 truncate text-[12px] font-medium sm:max-w-56">
+          {imageFocus ? (
+            <>
+              <ImageIcon size={12} strokeWidth={2} className="shrink-0 text-accent" aria-hidden="true" />
+              <span className="truncate">{imageOption.label}</span>
+            </>
+          ) : (
+            <>
+              <Cpu size={12} strokeWidth={2} className="shrink-0 text-muted" aria-hidden="true" />
+              <span className="truncate">{chatOption.label}</span>
+              {hasEffort ? (
+                <span className="hidden rounded bg-raised px-1.5 py-px text-[10px] font-medium text-muted sm:inline">
+                  {EFFORT_LABEL[effort]}
+                </span>
+              ) : null}
+            </>
+          )}
         </span>
       }
       side={side}
       align={align}
-      width="w-72"
+      width="w-80"
       variant={variant}
     >
-      {purpose === "image" ? (
-        <ImageModelMenu model={settings.imageModel} />
-      ) : (
-        <ModelMenu provider={settings.provider} model={settings.model} imageModel={settings.imageModel} />
-      )}
+      <UnifiedModelMenu
+        provider={settings.provider}
+        model={settings.model}
+        imageModel={settings.imageModel}
+        imageFocus={imageFocus}
+      />
     </Menu>
   );
 }
 
-function ModelMenu({ provider, model, imageModel }: { provider: ProviderId; model: string; imageModel: string }) {
+function UnifiedModelMenu({
+  provider,
+  model,
+  imageModel,
+  imageFocus,
+}: {
+  provider: ProviderId;
+  model: string;
+  imageModel: string;
+  imageFocus: boolean;
+}) {
   const close = useCloseMenu();
   const [available, setAvailable] = useState<Record<string, boolean> | null>(null);
+  const effort = useSyncExternalStore(subscribeEffort, () => getModelEffort(provider, model), getServerEffort);
   const selectedProvider = providerById(provider);
+  const hasEffort = supportsEffort(provider, model);
 
   useEffect(() => {
     void fetch("/api/providers")
@@ -93,37 +123,99 @@ function ModelMenu({ provider, model, imageModel }: { provider: ProviderId; mode
       .catch(() => setAvailable({}));
   }, []);
 
-  const premiumModels = MODEL_CATALOG.filter((item) => item.tier === "premium");
-  const standardModels = MODEL_CATALOG.filter((item) => item.tier === "standard");
+  const chatModels = VISIBLE_CHAT_MODEL_IDS.map((id) => MODEL_CATALOG.find((item) => item.id === id)).filter((item): item is ModelOption => Boolean(item));
+  const imageReady = available === null || available.google === true;
 
-  function choose(option: ModelOption) {
+  function chooseChat(option: ModelOption) {
     setStudioSettings({ provider: option.provider, model: option.model, imageModel });
     close();
   }
 
-  return (
-    <div className="p-2">
+  function chooseImage(option: ModelOption) {
+    setStudioSettings({ provider, model, imageModel: option.model });
+    close();
+  }
+
+  const imageSection = (
+    <div>
       <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5">
-        <Sparkles size={12} className="text-muted" aria-hidden="true" />
-        <p className="eyebrow text-ink">Premium</p>
-        <span className="ml-auto text-[10px] text-muted">High accuracy</span>
+        <ImageIcon size={12} className="text-brand-blue" aria-hidden="true" />
+        <p className="eyebrow text-ink">Image simulation</p>
+        <span className="ml-auto text-[10px] text-subtle">Google</span>
       </div>
       <div className="space-y-0.5">
-        {premiumModels.map((item) => {
-          const isSelected = provider === item.provider && model === item.model;
-          const ready = available === null || available[item.provider] === true;
+        {IMAGE_MODEL_CATALOG.map((item) => {
+          const isSelected = imageModel === item.model;
           return (
             <button
               key={item.id}
               type="button"
-              onClick={() => choose(item)}
+              onClick={() => chooseImage(item)}
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
                 isSelected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
               }`}
             >
               <span className="min-w-0 flex-1">
                 <span className="block truncate">{item.label}</span>
-                <span className="block text-[10px] text-muted">
+                <span className="block text-[10px] font-normal text-muted">
+                  {IMAGE_NOTES[item.model]}
+                  {!imageReady ? " · Key missing" : ""}
+                </span>
+              </span>
+              {isSelected ? <Check size={14} strokeWidth={2.5} className="shrink-0 text-accent" aria-hidden="true" /> : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const chatSections = (
+    <>
+      {hasEffort ? (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl bg-raised/70 px-2.5 py-1.5">
+          <span className="text-[11px] font-medium text-muted">Thinking effort</span>
+          <div role="group" aria-label="Reasoning effort" className="inline-flex rounded-lg bg-panel p-0.5 shadow-soft ring-1 ring-line">
+            {EFFORTS.map((item) => {
+              const active = effort === item;
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setModelEffort(provider, model, item)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    active ? "bg-accent-soft text-accent" : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {EFFORT_LABEL[item]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5">
+        <Sparkles size={12} className="text-brand-navy" aria-hidden="true" />
+        <p className="eyebrow text-ink">Models</p>
+      </div>
+      <div className="space-y-0.5">
+        {chatModels.map((item) => {
+          const isSelected = provider === item.provider && model === item.model;
+          const ready = available === null || available[item.provider] === true;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => chooseChat(item)}
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                isSelected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
+              }`}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{item.label}</span>
+                <span className="block text-[10px] font-normal text-muted">
                   {item.providerLabel}
                   {!ready ? " · Key missing" : ""}
                 </span>
@@ -133,107 +225,28 @@ function ModelMenu({ provider, model, imageModel }: { provider: ProviderId; mode
           );
         })}
       </div>
+    </>
+  );
 
-      <div className="my-2 h-px bg-line" />
-
-      <div className="flex items-center gap-1.5 px-2.5 pt-0.5 pb-1.5">
-        <Zap size={12} className="text-muted" aria-hidden="true" />
-        <p className="eyebrow text-ink">Fast & Economical</p>
-        <span className="ml-auto text-[10px] text-muted">Normal use</span>
-      </div>
-      <div className="space-y-0.5">
-        {standardModels.map((item) => {
-          const isSelected = provider === item.provider && model === item.model;
-          const ready = available === null || available[item.provider] === true;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => choose(item)}
-              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                isSelected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
-              }`}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate">{item.label}</span>
-                <span className="block text-[10px] text-muted">
-                  {item.providerLabel}
-                  {!ready ? " · Key missing" : ""}
-                </span>
-              </span>
-              {isSelected ? <Check size={14} strokeWidth={2.5} className="shrink-0 text-accent" aria-hidden="true" /> : null}
-            </button>
-          );
-        })}
-      </div>
+  return (
+    <div className="max-h-[70vh] overflow-y-auto p-2">
+      {imageFocus ? (
+        <>
+          {imageSection}
+          <div className="my-2.5 h-px bg-line" />
+          {chatSections}
+        </>
+      ) : (
+        <>
+          {chatSections}
+          <div className="my-2.5 h-px bg-line" />
+          {imageSection}
+        </>
+      )}
 
       {selectedProvider && available !== null && available[provider] !== true ? (
         <p className="mx-1 mt-2.5 rounded-lg bg-raised px-2.5 py-2 text-[11px] leading-4 text-muted">
           Add <span className="font-mono">{selectedProvider.env}</span> to .env.local and restart to run {selectedProvider.label}.
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-const IMAGE_NOTES: Record<string, string> = {
-  "gemini-3-pro-image": "Highest quality",
-  "gemini-nano-banana-2.1": "Best everyday",
-};
-
-function ImageModelMenu({ model }: { model: string }) {
-  const close = useCloseMenu();
-  const settings = useSyncExternalStore(subscribeSettings, getStudioSettings, getServerSettings);
-  const [available, setAvailable] = useState<Record<string, boolean> | null>(null);
-  const google = providerById("google");
-
-  useEffect(() => {
-    void fetch("/api/providers")
-      .then((response) => response.json())
-      .then((payload: { available?: Record<string, boolean> }) => setAvailable(payload.available ?? {}))
-      .catch(() => setAvailable({}));
-  }, []);
-
-  const ready = available === null || available.google === true;
-
-  function choose(option: ModelOption) {
-    setStudioSettings({ provider: settings.provider, model: settings.model, imageModel: option.model });
-    close();
-  }
-
-  return (
-    <div className="p-2">
-      <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5">
-        <Sparkles size={12} className="text-muted" aria-hidden="true" />
-        <p className="eyebrow text-ink">Google image</p>
-      </div>
-      <div className="space-y-0.5">
-        {IMAGE_MODEL_CATALOG.map((item) => {
-          const isSelected = model === item.model;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => choose(item)}
-              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                isSelected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
-              }`}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate">{item.label}</span>
-                <span className="block text-[10px] text-muted">
-                  {IMAGE_NOTES[item.model]}
-                  {!ready ? " · Key missing" : ""}
-                </span>
-              </span>
-              {isSelected ? <Check size={14} strokeWidth={2.5} className="shrink-0 text-accent" aria-hidden="true" /> : null}
-            </button>
-          );
-        })}
-      </div>
-      {google && available !== null && available.google !== true ? (
-        <p className="mx-1 mt-2.5 rounded-lg bg-raised px-2.5 py-2 text-[11px] leading-4 text-muted">
-          Add <span className="font-mono">{google.env}</span> to .env.local and restart to generate images.
         </p>
       ) : null}
     </div>

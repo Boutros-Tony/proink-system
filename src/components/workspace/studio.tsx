@@ -2,57 +2,73 @@
 
 import {
   Aperture,
+  ArrowLeft,
   Box,
   Boxes,
   Check,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
-  FileClock,
+  Eraser,
   FileText,
   FolderOpen,
-  Gauge,
   Grid2x2,
-  Eraser,
   Lamp,
-  Layers,
+  LayoutGrid,
   LayoutTemplate,
   Lightbulb,
   ListChecks,
   Loader2,
   Maximize2,
+  MessageSquare,
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRight,
+  PanelRightClose,
+  PanelRightOpen,
   Receipt,
   RectangleHorizontal,
   Ruler,
   Scissors,
+  Settings,
   SlidersHorizontal,
   SquarePen,
   Table2,
   TriangleAlert,
-  Users,
   X,
   type LucideIcon,
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { BlenderLink } from "@/components/workspace/blender-link";
+import { BrandLogo, BrandMark } from "@/components/workspace/brand";
 import { CheckPanel } from "@/components/workspace/check-panel";
 import { CostPanel } from "@/components/workspace/cost-panel";
-import { ChatConversation, ChatList, ChatProvider, readSimulation, useChatStudio, type ChatPanel } from "@/components/workspace/chat-panel";
+import {
+  ChatConversation,
+  ChatList,
+  ChatProvider,
+  readSimulation,
+  useChatStudio,
+  type ChatComposerHandle,
+  type ChatPanel,
+} from "@/components/workspace/chat-panel";
+import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
+import { CuttingPreview } from "@/components/workspace/cutting-preview";
 import { EditPanel } from "@/components/workspace/edit-panel";
 import { EditorToolbar } from "@/components/workspace/editor-toolbar";
 import { DEFAULT_SNAP, type GizmoMode, type PickModifiers, type SnapSetting } from "@/components/workspace/editor-types";
-import { SelectField, NumberField } from "@/components/workspace/fields";
-import { CuttingPreview } from "@/components/workspace/cutting-preview";
+import { NumberField, SelectField } from "@/components/workspace/fields";
 import { DrawingsPreview, QuotePreview, SimulationPreview, type DrawingSheet } from "@/components/workspace/preview";
 import { ProjectFiles } from "@/components/workspace/project-files";
 import { TemplatesPanel } from "@/components/workspace/templates-panel";
-import { ThemeToggle } from "@/components/workspace/theme-toggle";
+import { jobBrief } from "@/lib/ai/job-brief";
+import { providerById } from "@/lib/ai/models";
+import { addModelFile } from "@/lib/files/add-model";
+import type { OpenedProject } from "@/lib/files/project-file";
+import { formatCents } from "@/lib/format";
+import { getAssets, restoreAssets } from "@/lib/studio/assets";
+import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
+import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import {
   getBooth,
   getServerBooth,
@@ -61,21 +77,11 @@ import {
   subscribeBooth,
   undoBooth,
 } from "@/lib/studio/local-booth";
-import { getAssets, restoreAssets } from "@/lib/studio/assets";
-import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
 import { saveMeshes } from "@/lib/studio/meshes";
-import { issueQuote } from "@/lib/studio/quotes";
-import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
-import { createClient } from "@/lib/supabase/client";
-import { getServerSimulation, getSimulation, subscribeSimulation } from "@/lib/studio/simulation";
-import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
-import { addModelFile } from "@/lib/files/add-model";
-import type { OpenedProject } from "@/lib/files/project-file";
-import { providerById } from "@/lib/ai/models";
-import { jobBrief } from "@/lib/ai/job-brief";
-import { formatCents } from "@/lib/format";
 import { getPriceBook, getServerPriceBook, subscribePriceBook } from "@/lib/studio/price-book";
+import { issueQuote } from "@/lib/studio/quotes";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
+import { getServerSimulation, getSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { applyCosting } from "@/lib/systems/costing";
 import { compileDesign } from "@/lib/systems/modular/compile";
@@ -105,8 +111,7 @@ const Viewport = dynamic(() => import("@/components/workspace/viewport"), {
 });
 
 type ViewMode = "perspective" | "plan" | "front" | "render";
-/** What can open beside the chat. Nothing opens by itself: the user picks it from the job list. */
-type Pane = "price" | "quote" | "boards" | "drawings" | "model" | "checks" | "files" | "simulation";
+type WorkspaceTab = "price" | "quote" | "simulation" | "model" | "boards" | "drawings" | "checks";
 type DrawerTool = "edit" | "templates" | "booth";
 
 const VIEW_LABEL: Record<ViewMode, string> = {
@@ -138,24 +143,31 @@ const BAY_DOT: Record<Bay["kind"], string> = {
 
 const EMPTY_IDS: string[] = [];
 
-const drawerListeners = new Set<() => void>();
+// --- Persisted layout stores (hydration-safe via useSyncExternalStore) ------------------------
 
-function subscribeDrawer(listener: () => void) {
-  drawerListeners.add(listener);
-  return () => {
-    drawerListeners.delete(listener);
+function createBoolStore(key: string, fallback: boolean) {
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
   };
+  const read = () => {
+    if (typeof window === "undefined") return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return raw !== "false";
+  };
+  const write = (value: boolean) => {
+    if (typeof window !== "undefined") window.localStorage.setItem(key, String(value));
+    listeners.forEach((listener) => listener());
+  };
+  return { subscribe, read, write, server: () => fallback };
 }
 
-function readDrawerOpen() {
-  if (typeof window === "undefined") return true;
-  return window.localStorage.getItem("proink.drawerOpen") !== "false";
-}
-
-function writeDrawerOpen(open: boolean) {
-  window.localStorage.setItem("proink.drawerOpen", String(open));
-  drawerListeners.forEach((listener) => listener());
-}
+const sidebarStore = createBoolStore("proink.sidebarOpen", true);
+const drawerStore = createBoolStore("proink.drawerOpen", true);
 
 function subscribeFullscreenSupport() {
   return () => {};
@@ -175,7 +187,7 @@ function isTyping(target: EventTarget | null) {
 
 type Actions = { openPanel: (panel: ChatPanel) => void; newChat: () => void };
 
-export default function Studio() {
+export default function Studio({ userName }: { userName?: string }) {
   const document = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   // The chat lives above the workspace, so the workspace hands its handlers up through this ref.
   const actions = useRef<Actions>({ openPanel: () => {}, newChat: () => {} });
@@ -187,25 +199,42 @@ export default function Studio() {
       onOpenPanel={(panel) => actions.current.openPanel(panel)}
       sceneEmpty={document.parts.length === 0 && document.walls.every((wall) => wall.bays.length === 0)}
     >
-      <Workspace actionsRef={actions} />
+      <Workspace actionsRef={actions} userName={userName} />
     </ChatProvider>
   );
 }
 
-function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
+type SignalSnapshot = {
+  threadId: string;
+  ready: boolean;
+  opening: boolean;
+  messageCount: number;
+  priceSig: string;
+  modelSig: string;
+  boardsSig: string;
+  checksSig: string;
+  simSig: string;
+  generating: boolean;
+};
+
+function Workspace({ actionsRef, userName }: { actionsRef: RefObject<Actions>; userName?: string }) {
   const chat = useChatStudio();
   const document = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const rawSelection = useSyncExternalStore(subscribeSelection, getSelection, getServerSelection);
   const priceBook = useSyncExternalStore(subscribePriceBook, getPriceBook, getServerPriceBook);
   const costing = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [railOpen, setRailOpen] = useState(true);
+  const sidebarOpen = useSyncExternalStore(sidebarStore.subscribe, sidebarStore.read, sidebarStore.server);
+  const drawerOpen = useSyncExternalStore(drawerStore.subscribe, drawerStore.read, drawerStore.server);
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab | null>(null);
   const [railPinned, setRailPinned] = useState(false);
-  const [pane, setPane] = useState<Pane | null>(null);
+  const [updatedTabs, setUpdatedTabs] = useState<ReadonlySet<WorkspaceTab>>(() => new Set());
+  const [filesOpen, setFilesOpen] = useState(false);
+
   const [drawerTool, setDrawerTool] = useState<DrawerTool>("edit");
-  const drawerOpen = useSyncExternalStore(subscribeDrawer, readDrawerOpen, () => true);
   const viewportBox = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<ChatComposerHandle | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const canFullscreen = useSyncExternalStore(subscribeFullscreenSupport, fullscreenSupported, () => false);
 
@@ -242,6 +271,21 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
     return () => root.removeEventListener("fullscreenchange", onFullscreenChange);
   }, []);
 
+  // Gracefully reclaim space when crossing below 1280px (13–14" laptops) without fighting manual toggles.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const narrowQuery = window.matchMedia("(max-width: 1279px)");
+    const onNarrowChange = (event: MediaQueryListEvent) => {
+      if (event.matches && sidebarStore.read()) {
+        sidebarStore.write(false);
+      }
+    };
+    narrowQuery.addEventListener("change", onNarrowChange);
+    return () => {
+      narrowQuery.removeEventListener("change", onNarrowChange);
+    };
+  }, []);
+
   const model = useMemo(() => compileDesign(document), [document]);
   const production = useMemo(() => produceDesign(document, seedCatalog(), priceBook), [document, priceBook]);
   const blocked = hasBlockingIssues(production.issues);
@@ -251,9 +295,7 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
 
   const hasSuggestedCosts = (costing.review?.suggestions.length ?? 0) > 0;
   const isPriced = costed.lines.length > 0 || hasSuggestedCosts;
-  // A new chat is only the composer. The job panel appears once the conversation starts, or something is opened.
-  const started = chat.messages.length > 0 || pane !== null;
-  const railShown = railOpen && (started || railPinned);
+  const hasDesign = document.parts.length > 0 || document.walls.some((wall) => wall.bays.length > 0);
 
   const totalCents = useMemo(
     () => quoteTotals(clientSections(document, costed.lines, margin, costing.quote, costing.sections), 0).sellCents,
@@ -263,6 +305,101 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
     () => production.cutting.groups.reduce((sum, group) => sum + group.boards.length, 0),
     [production.cutting.groups],
   );
+
+  const liveSimulation = useMemo(() => readSimulation(chat.messages), [chat.messages]);
+  const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
+  const simulation = { ...liveSimulation, image: liveSimulation.image ?? savedSimulation };
+  const generating = simulation.pending;
+
+  // --- Smart tab landing, auto-follow from empty starter, and non-intrusive Updated dots ------
+  const currentSignals: SignalSnapshot = {
+    threadId: chat.activeId,
+    ready: chat.ready,
+    opening: chat.opening,
+    messageCount: chat.messages.length,
+    priceSig: `${costed.lines.length}:${totalCents}:${costing.sections.length}`,
+    modelSig: `${document.parts.length}:${document.walls.reduce((sum, wall) => sum + wall.bays.length, 0)}:${document.assembled ? 1 : 0}`,
+    boardsSig: `${totalBoards}:${production.cutting.groups.length}`,
+    checksSig: `${errorCount}:${production.issues.length}:${document.review ? 1 : 0}`,
+    simSig: `${simulation.image ? `${simulation.image.length}:${simulation.image.slice(0, 32)}` : ""}:${generating ? 1 : 0}`,
+    generating,
+  };
+
+  const [prevSignals, setPrevSignals] = useState<SignalSnapshot>(currentSignals);
+  const signalsChanged =
+    prevSignals.threadId !== currentSignals.threadId ||
+    prevSignals.ready !== currentSignals.ready ||
+    prevSignals.opening !== currentSignals.opening ||
+    prevSignals.messageCount !== currentSignals.messageCount ||
+    prevSignals.priceSig !== currentSignals.priceSig ||
+    prevSignals.modelSig !== currentSignals.modelSig ||
+    prevSignals.boardsSig !== currentSignals.boardsSig ||
+    prevSignals.checksSig !== currentSignals.checksSig ||
+    prevSignals.simSig !== currentSignals.simSig ||
+    prevSignals.generating !== currentSignals.generating;
+
+  if (signalsChanged) {
+    setPrevSignals(currentSignals);
+    if (currentSignals.ready && !currentSignals.opening) {
+      const threadSwitched = prevSignals.threadId !== currentSignals.threadId || !prevSignals.ready || prevSignals.opening;
+      if (threadSwitched) {
+        // Switching jobs or loading fresh keeps Chat centered and calm; the workspace rail shows all outputs ready to open.
+        setUpdatedTabs(new Set());
+        setFileError(null);
+        setActiveTab(null);
+      } else if (generating && !prevSignals.generating) {
+        setActiveTab("simulation");
+        setUpdatedTabs((current) => {
+          if (!current.has("simulation")) return current;
+          const next = new Set(current);
+          next.delete("simulation");
+          return next;
+        });
+      } else {
+        const newlyUpdated: WorkspaceTab[] = [];
+        if (currentSignals.priceSig !== prevSignals.priceSig && isPriced) newlyUpdated.push("price");
+        if (currentSignals.simSig !== prevSignals.simSig && (generating || simulation.image)) newlyUpdated.push("simulation");
+        if (currentSignals.modelSig !== prevSignals.modelSig && hasDesign) newlyUpdated.push("model");
+        if (currentSignals.boardsSig !== prevSignals.boardsSig && totalBoards > 0) newlyUpdated.push("boards");
+        if (currentSignals.checksSig !== prevSignals.checksSig && (errorCount > 0 || document.review)) newlyUpdated.push("checks");
+        const offScreen = newlyUpdated.filter((tab) => tab !== activeTab);
+        if (offScreen.length > 0) {
+          setUpdatedTabs((current) => {
+            const next = new Set(current);
+            offScreen.forEach((tab) => next.add(tab));
+            return next;
+          });
+        }
+      }
+    }
+  }
+
+  const started = chat.messages.length > 0 || activeTab !== null || isPriced || hasDesign || Boolean(simulation.image) || generating;
+  const showWorkspaceRail = started || railPinned;
+
+  function selectTab(tab: WorkspaceTab) {
+    setFileError(null);
+    setActiveTab(tab);
+    setUpdatedTabs((current) => {
+      if (!current.has(tab)) return current;
+      const next = new Set(current);
+      next.delete(tab);
+      return next;
+    });
+  }
+
+  function toggleTab(tab: WorkspaceTab) {
+    if (activeTab === tab) {
+      setActiveTab(null);
+      return;
+    }
+    selectTab(tab);
+  }
+
+  function backToChat() {
+    setActiveTab(null);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }
 
   const selectedParts = useMemo(() => document.parts.filter((part) => selection.includes(part.id)), [document.parts, selection]);
   const selectedPartIds = useMemo(() => selectedParts.map((part) => part.id), [selectedParts]);
@@ -277,42 +414,35 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
   useEffect(() => {
     actionsRef.current = {
       openPanel: (panel) => {
-        if (panel === "cost") setPane("price");
-        else if (panel === "simulation") setPane("simulation");
-        else if (panel === "checks") setPane("checks");
+        if (panel === "cost") selectTab("price");
+        else if (panel === "simulation") selectTab("simulation");
+        else if (panel === "checks") selectTab("checks");
         else {
-          setPane("model");
+          selectTab("model");
           showDrawer("edit");
         }
       },
       newChat: () => {
         setJob({ client: NO_CLIENT, margin: 20, sourceKind: "description" });
-        setPane(null);
+        setActiveTab(null);
+        setRailPinned(false);
+        setUpdatedTabs(new Set());
         setFileError(null);
       },
     };
   });
 
   function openQuote() {
-    setFileError(null);
-    if (blocked) {
-      setFileError(blockedHint);
-      return;
-    }
-    setPane("quote");
+    selectTab("quote");
   }
 
   function openDrawings() {
-    setFileError(null);
-    if (blocked) return;
     setSheet("technical");
-    setPane("drawings");
+    selectTab("drawings");
   }
 
   function openCutting() {
-    setFileError(null);
-    if (blocked) return;
-    setPane("boards");
+    selectTab("boards");
   }
 
   function usedArtwork() {
@@ -328,17 +458,24 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
     setCosting(project.costing);
     commit(project.document);
     setSelection(EMPTY_IDS);
+    setFilesOpen(false);
+    selectTab("model");
   }
 
   async function addModel(file: File) {
     const added = await addModelFile(document, file);
     commit(added.document);
     setSelection(added.ids);
+    selectTab("model");
     return added.note;
   }
 
   async function download(kind: "quote" | "pdf" | "dxf") {
     setFileError(null);
+    if (blocked) {
+      setFileError(blockedHint);
+      return;
+    }
     setFilePending(kind);
     try {
       if (kind === "quote") {
@@ -373,16 +510,16 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
 
   function showDrawer(tool: DrawerTool) {
     setDrawerTool(tool);
-    writeDrawerOpen(true);
+    drawerStore.write(true);
   }
 
   function chooseDrawer(id: DrawerTool) {
     if (drawerOpen && drawerTool === id) {
-      writeDrawerOpen(false);
+      drawerStore.write(false);
       return;
     }
     setDrawerTool(id);
-    if (!drawerOpen) writeDrawerOpen(true);
+    if (!drawerOpen) drawerStore.write(true);
   }
 
   function toggleFullscreen() {
@@ -448,12 +585,37 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
   function applyTemplateResult(result: TemplateResult, template: Template) {
     commit(result.document);
     setSelection(result.ids);
-    setPane("model");
+    selectTab("model");
     showDrawer(template.kind === "scene" ? "booth" : "edit");
   }
 
+  // Global layout shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+J or Cmd/Ctrl+L return to chat, Esc closes modal)
   useEffect(() => {
-    if (pane !== "model") return;
+    function onGlobalKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && filesOpen) {
+        event.preventDefault();
+        setFilesOpen(false);
+        return;
+      }
+      const command = event.metaKey || event.ctrlKey;
+      if (!command || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "b") {
+        event.preventDefault();
+        sidebarStore.write(!sidebarStore.read());
+      } else if (key === "j" || key === "l") {
+        event.preventDefault();
+        setActiveTab(null);
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    }
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [filesOpen]);
+
+  // 3D Editor shortcuts
+  useEffect(() => {
+    if (activeTab !== "model" || filesOpen) return;
     function onKeyDown(event: KeyboardEvent) {
       if (isTyping(event.target)) return;
       if (explode > 0) return;
@@ -521,19 +683,6 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  const liveSimulation = useMemo(() => readSimulation(chat.messages), [chat.messages]);
-  const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
-  const simulation = { ...liveSimulation, image: liveSimulation.image ?? savedSimulation };
-  const generating = simulation.pending;
-  const wasGenerating = useRef(false);
-  useEffect(() => {
-    if (generating && !wasGenerating.current) {
-      setRailOpen(true);
-      setPane("simulation");
-    }
-    wasGenerating.current = generating;
-  }, [generating]);
-
   function downloadSimulation() {
     if (!simulation.image) return;
     const link = window.document.createElement("a");
@@ -542,268 +691,313 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
     link.click();
   }
 
-  const closePane = () => setPane(null);
-
   return (
     <div className="flex h-dvh overflow-hidden bg-bg text-ink">
-      {/* Left: new chat, shortcuts, and the list of jobs, like the Cursor agent window. */}
-      <aside className={`flex shrink-0 flex-col overflow-hidden border-r border-sidebar-line bg-sidebar transition-[width] duration-200 ease-out ${sidebarOpen ? "w-60" : "w-14"}`}>
+      {/* Far Left: collapsible Jobs & Settings sidebar */}
+      <aside className={`flex shrink-0 flex-col overflow-hidden border-r border-sidebar-line bg-sidebar transition-[width] duration-200 ease-out ${sidebarOpen ? "w-56 xl:w-60" : "w-14"}`}>
         <div className={`flex h-11 shrink-0 items-center ${sidebarOpen ? "justify-between px-3" : "justify-center"}`}>
           {sidebarOpen ? (
-            <span className="flex items-center gap-2 text-[13px] font-semibold tracking-tight">
-              <span className="flex h-6 w-6 items-center justify-center rounded-md bg-ink text-bg">
-                <Layers size={14} strokeWidth={2.25} aria-hidden="true" />
-              </span>
-              ProInk
-            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab(hasDesign || isPriced || simulation.image ? activeTab : null)}
+              className="flex items-center rounded-md py-0.5 text-left"
+            >
+              <BrandLogo height={22} />
+            </button>
           ) : null}
           <button
             type="button"
-            onClick={() => setSidebarOpen((open) => !open)}
-            aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-            title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            onClick={() => sidebarStore.write(!sidebarOpen)}
+            aria-label={sidebarOpen ? "Collapse sidebar (⌘B)" : "Expand sidebar (⌘B)"}
+            title={sidebarOpen ? "Collapse sidebar (⌘B)" : "Expand sidebar (⌘B)"}
             className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-sidebar-raised hover:text-ink"
           >
             {sidebarOpen ? <PanelLeftClose size={15} strokeWidth={2} aria-hidden="true" /> : <PanelLeftOpen size={15} strokeWidth={2} aria-hidden="true" />}
           </button>
         </div>
 
-        <nav className={`flex flex-col gap-px px-2 pb-2 ${sidebarOpen ? "" : "items-center"}`}>
-          <SideItem icon={SquarePen} label="New chat" open={sidebarOpen} onClick={chat.newChat} />
-          <SideItem icon={Boxes} label="Price book" open={sidebarOpen} href="/settings/materials" />
-          <SideItem icon={Users} label="Clients" open={sidebarOpen} href="/settings/clients" />
-          <SideItem icon={Gauge} label="AI usage" open={sidebarOpen} href="/settings/usage" />
-          <SideItem icon={FileClock} label="Past quotes" open={sidebarOpen} href="/settings/past-quotes" />
-        </nav>
+        <div className={`pt-1 pb-2 ${sidebarOpen ? "pl-2.5 pr-3" : "flex justify-center px-2"}`}>
+          <button
+            type="button"
+            onClick={() => chat.newChat()}
+            title="New chat"
+            aria-label="New chat"
+            className={`flex items-center rounded-xl border border-line bg-panel text-[13px] font-medium text-ink shadow-soft transition-colors hover:border-accent-line hover:bg-accent-soft/60 hover:text-accent ${
+              sidebarOpen ? "w-full gap-2 px-3 py-2 text-left" : "h-9 w-9 justify-center"
+            }`}
+          >
+            <SquarePen size={15} strokeWidth={2} aria-hidden="true" className="shrink-0 text-accent" />
+            {sidebarOpen ? <span>New chat</span> : null}
+          </button>
+        </div>
 
-        {sidebarOpen ? (
-          <>
-            <p className="px-4 pt-3 pb-1.5 text-xs text-subtle">Jobs</p>
-            <ChatList />
-          </>
-        ) : (
-          <div className="flex-1" />
-        )}
+        {sidebarOpen ? <ChatList /> : <div className="flex-1" />}
 
-        <div className={`flex shrink-0 items-center border-t border-sidebar-line p-3 ${sidebarOpen ? "justify-between" : "flex-col gap-2"}`}>
-          {sidebarOpen ? (
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sidebar-raised text-[11px] font-semibold">P</span>
-              <span className="truncate text-[13px]">ProInk Studio</span>
-            <button
-              type="button"
-              onClick={() => {
-                void createClient().auth.signOut().then(() => {
-                  window.location.href = "/login";
-                });
-              }}
-              className="rounded-md px-1.5 py-0.5 text-[11px] text-subtle hover:bg-sidebar-raised hover:text-ink"
-            >
-              Sign out
-            </button>
-            </span>
-          ) : null}
-          <ThemeToggle />
+        <div className={`flex shrink-0 items-center border-t border-sidebar-line p-2 ${sidebarOpen ? "" : "justify-center"}`}>
+          <SideItem icon={Settings} label="Settings" open={sidebarOpen} href="/settings" />
         </div>
       </aside>
 
-      {/* Center: the chat, and whatever the user opens next to it. */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-11 shrink-0 items-center justify-between gap-3 px-4">
-          <ClientPicker value={client} onChange={setClient} />
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => {
-                setRailOpen(!railShown);
-                setRailPinned(!railShown);
-              }}
-              aria-label={railShown ? "Hide job panel" : "Show job panel"}
-              title={railShown ? "Hide job panel" : "Show job panel"}
-              aria-pressed={railShown}
-              className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-raised hover:text-ink ${railShown ? "text-ink" : "text-muted"}`}
-            >
-              <PanelRight size={15} strokeWidth={2} aria-hidden="true" />
-            </button>
+      {/* Main area: minimal top bar + focused center (Chat OR active Workspace screen) + right vertical workspace rail */}
+      <main className="flex min-w-0 flex-1 flex-col bg-bg">
+        {/* Single minimal white top bar */}
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-3.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {activeTab !== null ? (
+              <>
+                <button
+                  type="button"
+                  onClick={backToChat}
+                  title="Return to chat (⌘J)"
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg border border-accent-line bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent transition-colors hover:bg-accent hover:text-on-accent"
+                >
+                  {chat.busy ? (
+                    <BrandMark size={14} spinning />
+                  ) : (
+                    <ArrowLeft size={13} strokeWidth={2.25} aria-hidden="true" />
+                  )}
+                  <span>Back to chat</span>
+                  {chat.questionOpen ? (
+                    <span className="h-1.5 w-1.5 rounded-full bg-brand-yellow" aria-label="Question waiting in chat" />
+                  ) : null}
+                </button>
+                <span className="h-4 w-px shrink-0 bg-line" aria-hidden="true" />
+                <ClientPicker value={client} onChange={setClient} />
+              </>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isPriced ? (
+              <button
+                type="button"
+                onClick={() => toggleTab("price")}
+                title={activeTab === "price" ? "Back to chat" : "Open Price breakdown"}
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+                  activeTab === "price"
+                    ? "border-accent-line bg-accent-soft text-accent"
+                    : "border-line bg-panel text-ink hover:border-line-strong hover:bg-raised"
+                }`}
+              >
+                <span className="text-[11px] text-muted">Total</span>
+                <span className="font-mono font-semibold tabular-nums">{formatCents(totalCents)}</span>
+              </button>
+            ) : null}
+
+            {errorCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => selectTab("checks")}
+                title={blockedHint}
+                className="flex items-center gap-1 rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-1 text-xs font-medium text-danger transition-opacity hover:opacity-90"
+              >
+                <TriangleAlert size={12} strokeWidth={2.25} aria-hidden="true" />
+                {errorCount} {errorCount === 1 ? "error" : "errors"}
+              </button>
+            ) : null}
+
+            {!started ? (
+              <button
+                type="button"
+                onClick={() => setRailPinned((open) => !open)}
+                aria-pressed={showWorkspaceRail}
+                aria-label={showWorkspaceRail ? "Hide workspace menu" : "Show workspace menu"}
+                title={showWorkspaceRail ? "Hide workspace menu" : "Show workspace menu"}
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  showWorkspaceRail
+                    ? "border-accent-line bg-accent-soft text-accent"
+                    : "border-line bg-panel text-muted hover:border-line-strong hover:bg-raised hover:text-ink"
+                }`}
+              >
+                <LayoutGrid size={13} strokeWidth={2} aria-hidden="true" />
+                <span className="hidden sm:inline">Workspace</span>
+              </button>
+            ) : null}
           </div>
         </header>
 
-        <div className="flex min-h-0 flex-1">
-          <div className={`flex min-w-0 flex-1 flex-col ${pane ? "min-w-[340px]" : ""}`}>
-            <ChatConversation
-            />
+        {fileError ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft px-4 py-2 text-xs text-danger">
+            <span className="flex items-center gap-2">
+              <TriangleAlert size={14} className="shrink-0" aria-hidden="true" />
+              {fileError}
+            </span>
+            <button type="button" onClick={() => setFileError(null)} aria-label="Dismiss" className="rounded p-0.5 hover:bg-danger/10">
+              <X size={13} aria-hidden="true" />
+            </button>
           </div>
+        ) : null}
 
-          {pane ? (
-            <section className="animate-slide-in flex min-w-0 flex-[1.5] flex-col border-l border-line bg-panel">
-              {fileError ? (
-                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft px-4 py-2 text-xs text-danger">
-                  <span className="flex items-center gap-2">
-                    <TriangleAlert size={14} className="shrink-0" aria-hidden="true" />
-                    {fileError}
-                  </span>
-                  <button type="button" onClick={() => setFileError(null)} aria-label="Dismiss" className="rounded p-0.5 hover:bg-danger/10">
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              ) : null}
+        {/* Body: Focused Center (Chat OR active Workspace screen) + Right Workspace Menu Rail */}
+        <div className="flex min-h-0 flex-1">
+          {/* Center: Full focused Chat when activeTab === null; replaced by the focused Workspace view when selected */}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
+            {activeTab === null ? (
+              <ChatConversation userName={userName} composerRef={composerRef} />
+            ) : null}
 
-              {pane === "price" ? (
-                <>
-                  <PaneHeader title="Price" detail={isPriced ? `${costed.lines.length} items` : "Nothing priced yet"} onClose={closePane} />
-                  <div className="min-h-0 flex-1 overflow-auto">
-                    <div className="mx-auto max-w-3xl">
-                      <CostPanel
-                        document={document}
-                        costed={costed}
-                        costing={costing}
-                        priceBook={priceBook}
-                        marginPercent={margin}
-                        onMargin={setMargin}
-                        jobTitle={jobTitle}
-                        onPreview={openQuote}
-                        onDownload={() => void download("quote")}
-                        downloading={filePending === "quote"}
-                      />
-                    </div>
-                  </div>
-                </>
-              ) : null}
-
-              {pane === "quote" ? (
-                <QuotePreview
-                  title={jobTitle}
-                  clientName={client.name}
+            {activeTab === "price" ? (
+              <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
+                <CostPanel
                   document={document}
-                  sections={costing.sections}
-                  lines={costed.lines}
-                  quote={costing.quote}
+                  costed={costed}
+                  costing={costing}
+                  priceBook={priceBook}
                   marginPercent={margin}
-                  pending={filePending === "quote"}
+                  onMargin={setMargin}
+                  jobTitle={jobTitle}
+                  onPreview={openQuote}
                   onDownload={() => void download("quote")}
-                  onClose={closePane}
+                  downloading={filePending === "quote"}
                 />
-              ) : null}
+              </div>
+            ) : null}
 
-              {pane === "simulation" ? (
-                <SimulationPreview
-                  image={simulation.image}
-                  pending={generating}
-                  error={simulation.error}
-                  onDownload={downloadSimulation}
-                  onClose={closePane}
-                  onEdit={chat.providerReady && chat.imageReady ? chat.requestSimulationEdit : undefined}
-                  notice={chat.imageKeyMissing ? `Add ${providerById("google")?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"} to .env.local and restart to generate or edit a simulation.` : undefined}
-                />
-              ) : null}
+            {activeTab === "quote" ? (
+              <QuotePreview
+                title={jobTitle}
+                clientName={client.name}
+                document={document}
+                sections={costing.sections}
+                lines={costed.lines}
+                quote={costing.quote}
+                marginPercent={margin}
+                pending={filePending === "quote"}
+                blocked={blocked}
+                blockedHint={blockedHint}
+                onDownload={() => void download("quote")}
+                onOpenPrice={() => selectTab("price")}
+                onOpenChecks={() => selectTab("checks")}
+              />
+            ) : null}
 
-              {pane === "boards" ? <CuttingPreview plan={production.cutting} onClose={closePane} /> : null}
+            {activeTab === "simulation" ? (
+              <SimulationPreview
+                image={simulation.image}
+                pending={generating}
+                error={simulation.error}
+                onDownload={downloadSimulation}
+                onStartSimulation={() => {
+                  backToChat();
+                  requestAnimationFrame(() => composerRef.current?.startSimulation());
+                }}
+                onEdit={chat.providerReady && chat.imageReady ? chat.requestSimulationEdit : undefined}
+                notice={chat.imageKeyMissing ? `Add ${providerById("google")?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"} to .env.local and restart to generate or edit a simulation.` : undefined}
+              />
+            ) : null}
 
-              {pane === "drawings" ? (
-                <DrawingsPreview
-                  document={document}
-                  model={model}
-                  production={production}
-                  sheet={sheet}
-                  onSheet={setSheet}
-                  pending={filePending === "pdf" || filePending === "dxf" ? filePending : null}
-                  onDownload={() => void download("pdf")}
-                  onDownloadDxf={() => void download("dxf")}
-                  onOpenCutting={openCutting}
-                  onClose={closePane}
-                />
-              ) : null}
+            {activeTab === "boards" ? (
+              <CuttingPreview
+                plan={production.cutting}
+                blocked={blocked}
+                blockedHint={blockedHint}
+                onOpenChecks={() => selectTab("checks")}
+                onOpenModel={() => selectTab("model")}
+              />
+            ) : null}
 
-              {pane === "checks" ? (
-                <>
-                  <PaneHeader title="Checks" detail={errorCount > 0 ? `${errorCount} to fix before quoting` : "Nothing to fix"} onClose={closePane} />
-                  <div className="min-h-0 flex-1 overflow-auto">
-                    <CheckPanel
-                      issues={production.issues}
-                      document={document}
-                      brief={jobBrief(chat.messages)}
-                      sourceKind={job.sourceKind}
-                      modelReady={chat.providerReady}
-                      onDocument={commit}
-                      onSelect={setSelection}
-                    />
-                  </div>
-                </>
-              ) : null}
+            {activeTab === "drawings" ? (
+              <DrawingsPreview
+                document={document}
+                model={model}
+                production={production}
+                sheet={sheet}
+                onSheet={setSheet}
+                pending={filePending === "pdf" || filePending === "dxf" ? filePending : null}
+                blocked={blocked}
+                blockedHint={blockedHint}
+                onDownload={() => void download("pdf")}
+                onDownloadDxf={() => void download("dxf")}
+                onOpenCutting={openCutting}
+                onOpenModel={() => selectTab("model")}
+                onOpenChecks={() => selectTab("checks")}
+              />
+            ) : null}
 
-              {pane === "files" ? (
-                <>
-                  <PaneHeader title="Files" detail="Save the stand, open a saved one, or add a 3D file" onClose={closePane} />
-                  <div className="min-h-0 flex-1 overflow-auto">
-                    <div className="mx-auto max-w-md px-4 pb-6">
-                      <ProjectFiles document={document} model={model} costing={costing} jobTitle={jobTitle} onOpenProject={openProject} onAddModel={addModel} />
-                    </div>
-                  </div>
-                </>
-              ) : null}
+            {activeTab === "checks" ? (
+              <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
+                <div className="mx-auto max-w-3xl py-6">
+                  <CheckPanel
+                    issues={production.issues}
+                    document={document}
+                    brief={jobBrief(chat.messages)}
+                    sourceKind={job.sourceKind}
+                    modelReady={chat.providerReady}
+                    onDocument={commit}
+                    onSelect={(ids) => {
+                      setSelection(ids);
+                      if (ids.length > 0) selectTab("model");
+                    }}
+                  />
+                </div>
+              </div>
+            ) : null}
 
-              {pane === "model" ? (
-                <>
-                  <PaneHeader title="3D and draw" detail="Click a piece in the model or the list to edit it" onClose={closePane} />
-                  <div
-                    ref={viewportBox}
-                    className={`relative border-b border-line bg-raised [&:fullscreen]:h-screen [&:fullscreen]:w-screen ${fullscreen ? "h-screen w-screen" : drawerOpen ? "h-[46%] min-h-[240px] shrink-0" : "min-h-0 flex-1"}`}
-                  >
-                    <Viewport
-                      document={document}
-                      model={model}
-                      view={view}
-                      selection={selection}
-                      mode={mode}
-                      snap={snap}
-                      explode={explode}
-                      onPick={pick}
-                      onTransform={transform}
-                    />
-                    <div className="absolute top-3 left-3 flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
-                      {(["perspective", "plan", "front", "render"] as const).map((item) => {
-                        const Icon = VIEW_ICON[item];
-                        const active = view === item;
-                        return (
-                          <button
-                            key={item}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => setView(item)}
-                            className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${active ? "bg-ink text-bg" : "text-muted hover:bg-raised hover:text-ink"}`}
-                          >
-                            <Icon size={12} strokeWidth={2} aria-hidden="true" />
-                            {VIEW_LABEL[item]}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {chat.assembling ? (
-                      <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
-                        <p className="flex items-center gap-2 text-[11px] text-muted">
-                          <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                          Assembling {document.parts.length} pieces…
-                        </p>
-                        <button type="button" onClick={chat.stop} className="rounded-lg border border-line px-2.5 py-1.5 text-[11px] font-medium text-muted hover:bg-raised hover:text-ink">
-                          Stop
-                        </button>
-                      </div>
-                    ) : document.parts.length > 0 && !document.assembled ? (
-                      <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
-                        <p className="text-[11px] text-muted">{document.parts.length} pieces priced, not assembled</p>
+            {activeTab === "model" ? (
+              <div className="flex min-h-0 flex-1">
+                {/* Left: Full-height 3D Viewport */}
+                <div
+                  ref={viewportBox}
+                  className="relative min-w-0 flex-1 bg-raised [&:fullscreen]:h-screen [&:fullscreen]:w-screen"
+                >
+                  <Viewport
+                    document={document}
+                    model={model}
+                    view={view}
+                    selection={selection}
+                    mode={mode}
+                    snap={snap}
+                    explode={explode}
+                    onPick={pick}
+                    onTransform={transform}
+                  />
+
+                  <div className="absolute top-3 left-3 flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
+                    {(["perspective", "plan", "front", "render"] as const).map((item) => {
+                      const Icon = VIEW_ICON[item];
+                      const active = view === item;
+                      return (
                         <button
+                          key={item}
                           type="button"
-                          disabled={chat.busy || !chat.providerReady}
-                          onClick={() => void chat.assembleStand()}
-                          className="rounded-lg bg-ink px-2.5 py-1.5 text-[11px] font-medium text-bg disabled:opacity-40"
+                          aria-pressed={active}
+                          onClick={() => setView(item)}
+                          className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${active ? "bg-accent text-on-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
                         >
-                          Assemble stand
+                          <Icon size={12} strokeWidth={2} aria-hidden="true" />
+                          {VIEW_LABEL[item]}
                         </button>
-                      </div>
-                    ) : null}
-                    <div className="absolute top-3 right-3 flex flex-col items-end gap-1.5">
-                      <BlenderLink document={document} onDocument={commit} />
-                      <div className="flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
+                      );
+                    })}
+                  </div>
+
+                  {chat.assembling ? (
+                    <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
+                      <p className="flex items-center gap-2 text-[11px] text-muted">
+                        <BrandMark size={15} spinning />
+                        Assembling {document.parts.length} pieces…
+                      </p>
+                      <button type="button" onClick={chat.stop} className="rounded-lg border border-line px-2.5 py-1.5 text-[11px] font-medium text-muted hover:bg-raised hover:text-ink">
+                        Stop
+                      </button>
+                    </div>
+                  ) : document.parts.length > 0 && !document.assembled ? (
+                    <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
+                      <p className="text-[11px] text-muted">{document.parts.length} pieces priced, not assembled</p>
+                      <button
+                        type="button"
+                        disabled={chat.busy || !chat.providerReady}
+                        onClick={() => void chat.assembleStand()}
+                        className="rounded-lg bg-accent px-2.5 py-1.5 text-[11px] font-medium text-on-accent disabled:opacity-40"
+                      >
+                        Assemble stand
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <div className="absolute top-3 right-3 flex flex-col items-end gap-1.5">
+                    <BlenderLink document={document} onDocument={commit} />
+                    <div className="flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
                       <button
                         type="button"
                         disabled={document.parts.length === 0}
@@ -822,7 +1016,7 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
                         type="button"
                         aria-pressed={explode > 0}
                         onClick={() => setExplode(explode > 0 ? 0 : 0.7)}
-                        className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${explode > 0 ? "bg-ink text-bg" : "text-muted hover:bg-raised hover:text-ink"}`}
+                        className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${explode > 0 ? "bg-accent text-on-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
                       >
                         <Boxes size={12} strokeWidth={2} aria-hidden="true" />
                         {explode > 0 ? "Assemble" : "Explode"}
@@ -832,61 +1026,76 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
                           type="button"
                           aria-pressed={fullscreen}
                           onClick={toggleFullscreen}
-                          className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${fullscreen ? "bg-ink text-bg" : "text-muted hover:bg-raised hover:text-ink"}`}
+                          className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${fullscreen ? "bg-accent text-on-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
                         >
                           {fullscreen ? <Minimize2 size={12} strokeWidth={2} aria-hidden="true" /> : <Maximize2 size={12} strokeWidth={2} aria-hidden="true" />}
-                          {fullscreen ? "Exit full screen" : "Full screen"}
+                          <span className="hidden xl:inline">{fullscreen ? "Exit" : "Full screen"}</span>
                         </button>
                       ) : null}
-                      </div>
-                    </div>
-                    {view !== "render" ? (
-                      <EditorToolbar
-                        mode={mode}
-                        onMode={setMode}
-                        snap={snap}
-                        onSnap={setSnap}
-                        parts={selectedParts}
-                        groupName={wholeGroup && selectedParts[0].group ? (document.groups?.[selectedParts[0].group] ?? "Group") : null}
-                        disabled={selectedParts.length > 0 && editableCount === 0}
-                        onChange={(changes, key) => commit(updateParts(document, selectedPartIds, changes), key)}
-                        onRename={(name) => {
-                          const group = wholeGroup ? selectedParts[0].group : undefined;
-                          commit(group ? renameGroup(document, group, name) : updateParts(document, selectedPartIds, { name }));
-                        }}
-                        canResize={selectedParts.length === 1}
-                        canGroup={selectedPartIds.length > 1 && !wholeGroup}
-                        canUngroup={selectedParts.some((part) => part.group)}
-                        onDuplicate={duplicateSelection}
-                        onDelete={deleteSelection}
-                        onGroup={groupSelection}
-                        onUngroup={ungroupSelection}
-                      />
-                    ) : null}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1 border-b border-line px-3 py-1.5">
-                    {DRAWER_TABS.map(({ id, label, Icon }) => (
                       <button
-                        key={id}
                         type="button"
-                        onClick={() => chooseDrawer(id)}
-                        className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${drawerTool === id ? "bg-raised text-ink" : "text-muted hover:bg-raised hover:text-ink"}`}
+                        aria-pressed={drawerOpen}
+                        aria-label={drawerOpen ? "Hide inspector" : "Show inspector"}
+                        title={drawerOpen ? "Hide inspector" : "Show inspector"}
+                        onClick={() => drawerStore.write(!drawerOpen)}
+                        className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${drawerOpen ? "bg-accent-soft text-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
                       >
-                        <Icon size={13} strokeWidth={2} aria-hidden="true" />
-                        {label}
+                        {drawerOpen ? <PanelRightClose size={12} strokeWidth={2} aria-hidden="true" /> : <PanelRightOpen size={12} strokeWidth={2} aria-hidden="true" />}
+                        <span className="hidden xl:inline">Inspector</span>
                       </button>
-                    ))}
-                    <button
-                      type="button"
-                      aria-label={drawerOpen ? "Hide panel" : "Show panel"}
-                      aria-expanded={drawerOpen}
-                      onClick={() => writeDrawerOpen(!drawerOpen)}
-                      className="ml-auto flex items-center rounded-md px-2 py-1.5 text-muted transition-colors hover:bg-raised hover:text-ink"
-                    >
-                      {drawerOpen ? <ChevronDown size={14} strokeWidth={2} aria-hidden="true" /> : <ChevronUp size={14} strokeWidth={2} aria-hidden="true" />}
-                    </button>
+                    </div>
                   </div>
-                  {drawerOpen ? (
+
+                  {view !== "render" ? (
+                    <EditorToolbar
+                      mode={mode}
+                      onMode={setMode}
+                      snap={snap}
+                      onSnap={setSnap}
+                      parts={selectedParts}
+                      groupName={wholeGroup && selectedParts[0].group ? (document.groups?.[selectedParts[0].group] ?? "Group") : null}
+                      disabled={selectedParts.length > 0 && editableCount === 0}
+                      onChange={(changes, key) => commit(updateParts(document, selectedPartIds, changes), key)}
+                      onRename={(name) => {
+                        const group = wholeGroup ? selectedParts[0].group : undefined;
+                        commit(group ? renameGroup(document, group, name) : updateParts(document, selectedPartIds, { name }));
+                      }}
+                      canResize={selectedParts.length === 1}
+                      canGroup={selectedPartIds.length > 1 && !wholeGroup}
+                      canUngroup={selectedParts.some((part) => part.group)}
+                      onDuplicate={duplicateSelection}
+                      onDelete={deleteSelection}
+                      onGroup={groupSelection}
+                      onUngroup={ungroupSelection}
+                    />
+                  ) : null}
+                </div>
+
+                {/* Right: Side-by-side collapsible CAD Inspector (Elements / Templates / Frame) */}
+                {drawerOpen ? (
+                  <aside className="flex w-[300px] shrink-0 flex-col border-l border-line bg-panel xl:w-[340px]">
+                    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-2.5">
+                      {DRAWER_TABS.map(({ id, label, Icon }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => chooseDrawer(id)}
+                          className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors ${drawerTool === id ? "bg-accent-soft text-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
+                        >
+                          <Icon size={12} strokeWidth={2} aria-hidden="true" />
+                          {label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        aria-label="Hide inspector"
+                        title="Hide inspector"
+                        onClick={() => drawerStore.write(false)}
+                        className="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-ink"
+                      >
+                        <X size={13} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    </div>
                     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
                       {drawerTool === "edit" ? (
                         <EditPanel document={document} selection={selection} onDocument={commit} onSelect={setSelection} onOpenTemplates={() => showDrawer("templates")} />
@@ -899,85 +1108,226 @@ function Workspace({ actionsRef }: { actionsRef: RefObject<Actions> }) {
                         </div>
                       ) : null}
                     </div>
-                  ) : null}
-                </>
-              ) : null}
-            </section>
-          ) : null}
+                  </aside>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
 
-          {/* Right: this job at a glance. Quotation and board sheets show up once there is a price. */}
-          {railShown ? (
-            <aside className="animate-slide-in flex w-60 shrink-0 flex-col overflow-auto border-l border-line bg-bg">
-              <div className="px-4 pt-3 pb-4">
-                <p className={`truncate text-[13px] font-medium ${client.name ? "" : "text-muted"}`}>{client.name || "No client yet"}</p>
-                {isPriced ? (
-                  <p className="mt-1 font-mono text-[22px] leading-tight font-medium tracking-tight">{formatCents(totalCents)}</p>
-                ) : (
-                  <p className="mt-1 text-xs text-muted">Not priced yet. Describe the job in the chat.</p>
-                )}
+          {/* Right: Slim vertical Workspace menu (once job has started or user toggles Workspace) */}
+          {showWorkspaceRail ? (
+            <nav
+              aria-label="Workspace views"
+              className="animate-slide-in flex w-12 shrink-0 flex-col border-l border-line bg-panel py-2.5 lg:w-[172px]"
+            >
+              <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-1.5 lg:px-2">
+                <div className="space-y-0.5">
+                  <RailTabButton
+                    icon={MessageSquare}
+                    brandSpin={chat.busy && activeTab !== null}
+                    label="Chat"
+                    badge={activeTab !== null && chat.questionOpen ? "!" : undefined}
+                    active={activeTab === null}
+                    onClick={backToChat}
+                  />
+                </div>
+
+                <div className="space-y-0.5">
+                  <p className="hidden items-center gap-1.5 px-2 pb-1 text-[10px] font-semibold tracking-wider text-subtle uppercase lg:flex">
+                    <span className="h-1.5 w-1.5 rounded-full bg-brand-blue" aria-hidden="true" />
+                    Client quote
+                  </p>
+                  <RailTabButton
+                    icon={Receipt}
+                    label="Price"
+                    badge={isPriced ? String(costed.lines.length) : undefined}
+                    active={activeTab === "price"}
+                    updated={updatedTabs.has("price")}
+                    onClick={() => toggleTab("price")}
+                  />
+                  <RailTabButton
+                    icon={filePending === "quote" ? Loader2 : FileText}
+                    spin={filePending === "quote"}
+                    label="Quotation"
+                    tone={blocked ? "danger" : undefined}
+                    badge={blocked ? "!" : undefined}
+                    title={blocked ? blockedHint : undefined}
+                    active={activeTab === "quote"}
+                    updated={updatedTabs.has("quote")}
+                    onClick={() => (activeTab === "quote" ? backToChat() : openQuote())}
+                  />
+                  <RailTabButton
+                    icon={Aperture}
+                    brandSpin={generating}
+                    label="Simulation"
+                    badge={generating ? "…" : simulation.image ? "Ready" : undefined}
+                    active={activeTab === "simulation"}
+                    updated={updatedTabs.has("simulation")}
+                    onClick={() => toggleTab("simulation")}
+                  />
+                </div>
+
+                <div className="space-y-0.5">
+                  <p className="hidden items-center gap-1.5 px-2 pb-1 text-[10px] font-semibold tracking-wider text-subtle uppercase lg:flex">
+                    <span className="h-1.5 w-1.5 rounded-full bg-brand-yellow" aria-hidden="true" />
+                    Workshop
+                  </p>
+                  <RailTabButton
+                    icon={Box}
+                    label="3D & Edit"
+                    badge={document.parts.length > 0 ? String(document.parts.length) : undefined}
+                    active={activeTab === "model"}
+                    updated={updatedTabs.has("model")}
+                    onClick={() => toggleTab("model")}
+                  />
+                  <RailTabButton
+                    icon={Scissors}
+                    label="Board Sheets"
+                    badge={blocked ? "!" : totalBoards > 0 ? String(totalBoards) : undefined}
+                    tone={blocked ? "danger" : undefined}
+                    title={blocked ? blockedHint : undefined}
+                    active={activeTab === "boards"}
+                    updated={updatedTabs.has("boards")}
+                    onClick={() => (activeTab === "boards" ? backToChat() : openCutting())}
+                  />
+                  <RailTabButton
+                    icon={Ruler}
+                    label="Technical"
+                    badge={blocked ? "!" : undefined}
+                    tone={blocked ? "danger" : undefined}
+                    title={blocked ? blockedHint : "Technical sheets"}
+                    active={activeTab === "drawings"}
+                    updated={updatedTabs.has("drawings")}
+                    onClick={() => (activeTab === "drawings" ? backToChat() : openDrawings())}
+                  />
+                  <RailTabButton
+                    icon={ListChecks}
+                    label="Checks"
+                    badge={errorCount > 0 ? String(errorCount) : undefined}
+                    tone={errorCount > 0 ? "danger" : undefined}
+                    active={activeTab === "checks"}
+                    updated={updatedTabs.has("checks")}
+                    onClick={() => toggleTab("checks")}
+                  />
+                </div>
               </div>
 
-              <RailGroup title="Price and files">
-                <RailRow icon={Receipt} label="Price" value={isPriced ? `${costed.lines.length} lines` : undefined} active={pane === "price"} onClick={() => setPane("price")} />
-                {isPriced ? (
-                  <>
-                    <RailRow
-                      icon={filePending === "quote" ? Loader2 : FileText}
-                      spin={filePending === "quote"}
-                      label="Quotation"
-                      value={blocked ? "Fix errors" : "PDF"}
-                      active={pane === "quote"}
-                      disabled={blocked}
-                      title={blocked ? blockedHint : undefined}
-                      onClick={() => void openQuote()}
-                    />
-                    <RailRow
-                      icon={Scissors}
-                      label="Board sheets"
-                      value={blocked ? "Fix errors" : `${totalBoards} ${totalBoards === 1 ? "board" : "boards"}`}
-                      active={pane === "boards"}
-                      disabled={blocked}
-                      title={blocked ? blockedHint : undefined}
-                      onClick={openCutting}
-                    />
-                    <RailRow icon={Ruler} label="Technical sheets" active={pane === "drawings"} disabled={blocked} title={blocked ? blockedHint : undefined} onClick={openDrawings} />
-                  </>
-                ) : null}
-                <RailRow icon={FolderOpen} label="Files" active={pane === "files"} onClick={() => setPane("files")} />
-              </RailGroup>
-
-              <RailGroup title="Design">
-                {simulation.image || simulation.pending || simulation.error ? (
-                  <RailRow
-                    icon={generating ? Loader2 : Aperture}
-                    spin={generating}
-                    label="Simulation"
-                    value={generating ? "Generating" : simulation.image ? "Ready" : undefined}
-                    active={pane === "simulation"}
-                    onClick={() => setPane("simulation")}
-                  />
-                ) : null}
-                <RailRow
-                  icon={Box}
-                  label="3D and draw"
-                  value={document.parts.length > 0 ? `${document.parts.length} ${document.parts.length === 1 ? "piece" : "pieces"}` : undefined}
-                  active={pane === "model"}
-                  onClick={() => setPane("model")}
+              <div className="mt-2 border-t border-line px-1.5 pt-2 lg:px-2">
+                <RailTabButton
+                  icon={FolderOpen}
+                  label="Files"
+                  title="Save stand (.zip), open a saved project, or import 3D file"
+                  active={filesOpen}
+                  onClick={() => setFilesOpen(true)}
                 />
-                <RailRow
-                  icon={ListChecks}
-                  label="Checks"
-                  value={errorCount > 0 ? `${errorCount} to fix` : undefined}
-                  tone={errorCount > 0 ? "danger" : undefined}
-                  active={pane === "checks"}
-                  onClick={() => setPane("checks")}
-                />
-              </RailGroup>
-            </aside>
+              </div>
+            </nav>
           ) : null}
         </div>
-      </div>
+      </main>
+
+      {/* Files modal dialog (Save .zip, open saved project, import 3D file) */}
+      {filesOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="files-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setFilesOpen(false);
+          }}
+        >
+          <div className="animate-pop w-full max-w-md overflow-hidden rounded-2xl border border-line bg-panel shadow-pop">
+            <div className="flex items-center justify-between border-b border-line px-4 py-3">
+              <div>
+                <h2 id="files-modal-title" className="text-sm font-semibold tracking-tight text-ink">Project files</h2>
+                <p className="mt-0.5 text-[11px] text-muted">Save the stand, open a saved one, or import a 3D model</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFilesOpen(false)}
+                aria-label="Close files dialog"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-ink"
+              >
+                <X size={15} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="px-4 pb-5">
+              <ProjectFiles document={document} model={model} costing={costing} jobTitle={jobTitle} onOpenProject={openProject} onAddModel={addModel} />
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function RailTabButton({
+  icon: Icon,
+  label,
+  badge,
+  active,
+  updated = false,
+  spin = false,
+  brandSpin = false,
+  tone,
+  title,
+  onClick,
+}: {
+  icon: LucideIcon;
+  label: string;
+  badge?: string;
+  active: boolean;
+  updated?: boolean;
+  spin?: boolean;
+  brandSpin?: boolean;
+  tone?: "danger";
+  title?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-current={active ? "page" : undefined}
+      aria-label={label}
+      title={title ?? label}
+      className={`relative flex w-full items-center justify-center gap-2 rounded-lg px-2 py-2 text-[12.5px] font-medium transition-colors lg:justify-start lg:px-2.5 lg:py-1.5 ${
+        active
+          ? "bg-accent-soft text-accent"
+          : "text-muted hover:bg-raised hover:text-ink"
+      }`}
+    >
+      {active ? (
+        <span className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-r-full bg-accent" aria-hidden="true" />
+      ) : null}
+      {brandSpin ? (
+        <BrandMark size={15} spinning />
+      ) : (
+        <Icon size={15} strokeWidth={1.9} aria-hidden="true" className={`shrink-0 ${spin ? "animate-spin" : ""} ${active ? "text-accent" : "text-muted"}`} />
+      )}
+      <span className="hidden min-w-0 flex-1 truncate text-left lg:inline">{label}</span>
+      {badge ? (
+        <span
+          className={`hidden shrink-0 rounded-full px-1.5 py-px font-mono text-[10px] leading-tight font-semibold lg:inline ${
+            tone === "danger"
+              ? "bg-danger-soft text-danger"
+              : active
+                ? "bg-panel text-accent"
+                : "bg-raised text-muted"
+          }`}
+        >
+          {badge}
+        </span>
+      ) : null}
+      {updated && !active ? (
+        <span
+          aria-label="Updated"
+          title="Updated by AI"
+          className="absolute top-1.5 right-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-brand-blue lg:static"
+        />
+      ) : null}
+    </button>
   );
 }
 
@@ -1012,69 +1362,6 @@ function SideItem({
     <button type="button" onClick={onClick} title={label} aria-label={label} className={`${className} text-left`}>
       {content}
     </button>
-  );
-}
-
-function RailGroup({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="px-2 pb-3">
-      <p className="px-2 pb-1 text-xs text-subtle">{title}</p>
-      <div className="flex flex-col gap-px">{children}</div>
-    </section>
-  );
-}
-
-function RailRow({
-  icon: Icon,
-  label,
-  value,
-  active = false,
-  disabled = false,
-  spin = false,
-  tone,
-  title,
-  onClick,
-}: {
-  icon: LucideIcon;
-  label: string;
-  value?: string;
-  active?: boolean;
-  disabled?: boolean;
-  spin?: boolean;
-  tone?: "danger";
-  title?: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      aria-pressed={active}
-      title={title}
-      className={`flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${active ? "bg-raised text-ink" : "text-ink hover:bg-raised"}`}
-    >
-      <Icon size={15} strokeWidth={1.9} aria-hidden="true" className={`shrink-0 text-muted ${spin ? "animate-spin" : ""}`} />
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {value ? <span className={`shrink-0 text-xs ${tone === "danger" ? "text-danger" : "text-muted"}`}>{value}</span> : null}
-    </button>
-  );
-}
-
-function PaneHeader({ title, detail, onClose, children }: { title: string; detail?: string; onClose: () => void; children?: ReactNode }) {
-  return (
-    <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
-      <div className="min-w-0">
-        <p className="text-sm leading-none font-semibold tracking-tight">{title}</p>
-        {detail ? <p className="mt-1 truncate text-[11px] leading-none text-muted">{detail}</p> : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {children}
-        <button type="button" onClick={onClose} aria-label={`Close ${title}`} className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-ink">
-          <X size={15} strokeWidth={2} aria-hidden="true" />
-        </button>
-      </div>
-    </div>
   );
 }
 
