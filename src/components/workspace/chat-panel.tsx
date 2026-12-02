@@ -4,6 +4,7 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, getToolName, isToolUIPart, lastAssistantMessageIsCompleteWithToolCalls, type UIMessage } from "ai";
 import {
   AlertCircle,
+  ArrowRight,
   ArrowUp,
   Box,
   Brain,
@@ -15,17 +16,19 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { providerById, type ProviderId } from "@/lib/ai/models";
+import { SKILLS, defaultSkillForJob, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
 import { ASK_USER_CHAT_NOTE, QuestionCard, openAskUserCallIds, type AskUserOutput } from "@/components/workspace/question-card";
 import { Menu, useCloseMenu } from "@/components/workspace/menu";
 import { EffortControl, ModelPicker } from "@/components/workspace/model-picker";
 import { describeAssets, getAssets } from "@/lib/studio/assets";
 import { formatCents } from "@/lib/format";
-import { getCosting, setCosting } from "@/lib/studio/costing";
+import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
 import { sectionSchema } from "@/lib/systems/sections";
 import {
   attachmentPaths,
@@ -50,11 +53,11 @@ import {
 } from "@/lib/studio/cloud";
 import { getJob, setJob } from "@/lib/studio/job";
 import { NO_CLIENT } from "@/components/workspace/client-picker";
-import { setSimulation } from "@/lib/studio/simulation";
+import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { inspectionLine, withDuration } from "@/lib/ai/chat-timing";
 import { findingIdsToAccept } from "@/lib/ai/kept-findings";
-import { isContinuingMessage, shouldAutoContinue } from "@/lib/ai/turn-continuation";
+import { shouldAutoContinue } from "@/lib/ai/turn-continuation";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
 import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
@@ -90,31 +93,36 @@ type ToolOutput = {
   ms?: number;
 };
 
-type Thread = { id: string; projectId: string; title: string; mode: ChatMode };
+type Thread = { id: string; projectId: string; title: string; skill: SkillId };
 
-/**
- * Stored chat mode. "quote" is Pricing. "design" is Engineering.
- * "image" is an old stored value. The UI treats it as Engineering and never sets it.
- */
+/** Stored chat mode in Supabase (kept compatible with the DB check constraint). */
 export type ChatMode = "design" | "quote" | "image";
 
-/** The mode the composer shows. A stored "image" thread is Engineering. */
-function threadMode(mode: ChatMode): "quote" | "design" {
-  return mode === "quote" ? "quote" : "design";
+/** Legacy mode string sent alongside `skill` for backward compatibility. */
+function sentLegacyMode(skill: SkillId): "price" | "quote" | "image" {
+  if (skill === "pricing") return "price";
+  if (skill === "simulation") return "image";
+  return "quote";
 }
 
-/** What the server receives. Pricing sends "price". Engineering keeps today's "quote". */
-function sentMode(mode: "quote" | "design"): "price" | "quote" {
-  return mode === "design" ? "quote" : "price";
+/** Default prompt when a user attaches files without typing text, matched to the active skill. */
+function defaultAttachmentPrompt(skill: SkillId): string {
+  switch (skill) {
+    case "pricing":
+      return "Read the attached file and price the job. Ask if a size or a material is missing.";
+    case "cut_list":
+      return "Read the attached file. List the workshop elements with their exact millimeter sizes and materials, and update the job costs.";
+    case "assemble":
+      return ASSEMBLE_MESSAGE;
+    case "check":
+      return "Run the production check on the stand and ask me about any findings to decide.";
+    case "simulation":
+      return "Generate a photoreal stand simulation based on the attached reference.";
+  }
 }
 
-/** A stored Pricing chat that already has drawn pieces is Engineering. The next meta save writes "design". */
-function drawnWork(document: DesignDocument) {
-  return document.parts.length > 0 || document.walls.some((wall) => wall.bays.length > 0);
-}
-
-/** Latest request mode for automatic resends. Never "image": an edit overrides one request only. */
-let requestMode: "price" | "quote" = "price";
+/** Latest active skill for automatic resends (askUser answers and time-checkpoint continuations). */
+let requestSkill: SkillId = "pricing";
 
 function lastAssistantStep(messages: UIMessage[]) {
   const last = messages.at(-1);
@@ -175,8 +183,10 @@ type ChatContextValue = {
   messages: UIMessage[];
   text: string;
   setText: (value: string) => void;
-  mode: ChatMode;
-  setMode: (mode: ChatMode) => void;
+  skill: SkillId;
+  setSkill: (skill: SkillId) => void;
+  /** Switch to a skill in the current chat and immediately send a prompt under that skill. */
+  runSkill: (skill: SkillId, prompt: string) => Promise<void>;
   attachments: Attachment[];
   attachError: string | null;
   addFiles: (files: File[]) => void;
@@ -278,7 +288,6 @@ export function ChatProvider({
   const [ready, setReady] = useState(false);
   const [opening, setOpening] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [assembling, setAssembling] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const savedError = useSyncExternalStore(subscribeCloudError, getCloudError, () => null);
   const applied = useRef(new Set<string>());
@@ -287,9 +296,9 @@ export function ChatProvider({
   /** Set while the tab lets go of a reply to open another chat, so that is not shown as a stop. */
   const detaching = useRef(false);
   const readyRef = useRef(false);
-  const modeRef = useRef<"quote" | "design">("quote");
+  const skillRef = useRef<SkillId>("pricing");
   const { provider, model } = settings;
-  const mode = threadMode(threads.find((thread) => thread.id === activeId)?.mode ?? "quote");
+  const skill: SkillId = threads.find((thread) => thread.id === activeId)?.skill ?? "pricing";
 
   const transport = useMemo(
     () =>
@@ -324,11 +333,9 @@ export function ChatProvider({
             provider: current.provider,
             model: current.model,
             effort: getModelEffort(current.provider, current.model),
-            // Sent on Build requests too. The server uses it when the user asks for a simulation.
             imageModel: current.imageModel,
-            // Pricing sends "price". Engineering sends "quote", which is what Build sent.
-            // An image edit sends "image" for that one request and does not write this.
-            mode: requestMode,
+            skill: requestSkill,
+            mode: sentLegacyMode(requestSkill),
           };
         },
       }),
@@ -356,6 +363,7 @@ export function ChatProvider({
             const output = part.output as ToolOutput;
             if (typeof output.image === "string" && output.image.startsWith("data:")) {
               setSimulation(output.image);
+              onOpenPanelRef.current("simulation");
             }
             recordSpend(output);
             continue;
@@ -396,8 +404,14 @@ export function ChatProvider({
             next = opened.document;
             const edits = costEditSchema.array().safeParse(output.edits);
             if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
-            if (name === "inspect" || name === "assemble") recordSpend(output);
-            else if (name === "addJobMaterial" || (modeRef.current === "design" && name !== "arrangeParts" && name !== "assemble")) repriced = true;
+            if (name === "inspect") {
+              recordSpend(output);
+              onOpenPanelRef.current("checks");
+            } else if (name === "assemble") {
+              recordSpend(output);
+            } else if (name === "addJobMaterial" || (skillRef.current === "cut_list" && name !== "arrangeParts" && name !== "assemble")) {
+              repriced = true;
+            }
           }
         }
       }
@@ -422,21 +436,19 @@ export function ChatProvider({
       (lastAssistantMessageIsCompleteWithToolCalls({ messages: history }) && lastStepResolvedAskUser(history) && !userRepliedInChat(history)) ||
       shouldAutoContinue(history),
     // The server stores the turn as it streams, so nothing is saved from here.
-    onFinish: ({ message, messages: history, isAbort, isError }) => {
+    onFinish: ({ message, messages: history, isAbort }) => {
       // Apply finished tool outputs synchronously before any automatic continuation reads getBooth()/getCosting().
       applyToolOutputs(history);
       recordSpend(message.metadata);
-      const continuing = !isAbort && !isError && !detaching.current && isContinuingMessage(message);
-      if (!continuing) setAssembling(false);
       if (isAbort && !detaching.current) setStopped(true);
       detaching.current = false;
     },
   });
   useLayoutEffect(() => {
     readyRef.current = ready;
-    // An image edit does not write requestMode, so the next resend stays on the open mode.
-    modeRef.current = mode;
-    requestMode = sentMode(mode);
+    // An image edit from the Simulation pane does not overwrite requestSkill, so resends stay on the open skill.
+    skillRef.current = skill;
+    requestSkill = skill;
   });
 
   function markApplied(history: UIMessage[]) {
@@ -552,8 +564,8 @@ export function ChatProvider({
   const activeTitle = activeThread?.title;
   useEffect(() => {
     if (!ready || !activeId || !activeTitle) return;
-    scheduleChatMeta(activeId, { title: activeTitle, mode });
-  }, [ready, activeId, activeTitle, mode]);
+    scheduleChatMeta(activeId, { title: activeTitle, mode: storedModeForSkill(skill) });
+  }, [ready, activeId, activeTitle, skill]);
 
   useEffect(() => {
     applyToolOutputs(messages);
@@ -561,7 +573,9 @@ export function ChatProvider({
 
   function rememberCurrent() {
     jobs.current = jobs.current.map((job) =>
-      job.chatId === activeId ? { ...job, messages, document: getBooth(), costing: getCosting(), title: threads.find((thread) => thread.id === activeId)?.title ?? job.title, mode } : job,
+      job.chatId === activeId
+        ? { ...job, messages, document: getBooth(), costing: getCosting(), title: threads.find((thread) => thread.id === activeId)?.title ?? job.title, mode: storedModeForSkill(skill) }
+        : job,
     );
   }
 
@@ -781,11 +795,11 @@ export function ChatProvider({
     }
     await send(
       {
-        text: trimmed || (modeRef.current === "design" ? "Read the attached file. List the elements with their sizes and materials, and price the job." : "Read the attached file and price the job. Ask if a size or a material is missing."),
+        text: trimmed || defaultAttachmentPrompt(skillRef.current),
         files,
         ...(mentions.length > 0 ? { metadata: { mentions } } : {}),
       },
-      { body: { mode: requestMode } },
+      { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
     );
     setText("");
     setAttachments([]);
@@ -847,19 +861,27 @@ export function ChatProvider({
         files,
         metadata: { simulationEdit: { region: edit.region } },
       },
-      { body: { mode: "image" } },
+      { body: { skill: "simulation", mode: "image" } },
     );
   }
 
-  async function assembleStand() {
-    if (busy || !providerReady || getBooth().parts.length === 0) return;
+  function setSkill(next: SkillId) {
+    skillRef.current = next;
+    requestSkill = next;
+    setThreads((current) => current.map((thread) => (thread.id === activeId ? { ...thread, skill: next } : thread)));
+  }
+
+  async function runSkill(next: SkillId, prompt: string) {
+    if (busy || !providerReady) return;
+    if (next === "simulation" && !imageReady) return;
+    if ((next === "assemble" || next === "check") && getBooth().parts.length === 0) return;
     clearError();
-    setAssembling(true);
-    try {
-      await send({ text: ASSEMBLE_MESSAGE }, { body: { mode: "quote", assemble: true } });
-    } finally {
-      setAssembling(false);
-    }
+    setSkill(next);
+    await send({ text: prompt }, { body: { skill: next, mode: sentLegacyMode(next) } });
+  }
+
+  async function assembleStand() {
+    await runSkill("assemble", ASSEMBLE_MESSAGE);
   }
 
   async function answerQuestion(toolCallId: string, output: AskUserOutput) {
@@ -877,7 +899,7 @@ export function ChatProvider({
       tool: "askUser",
       toolCallId,
       output,
-      options: { body: { mode: requestMode } },
+      options: { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
     });
   }
 
@@ -900,11 +922,9 @@ export function ChatProvider({
     messages,
     text,
     setText,
-    mode,
-    setMode: (next) => {
-      if (next === "image") return;
-      setThreads((current) => current.map((thread) => (thread.id === activeId ? { ...thread, mode: next } : thread)));
-    },
+    skill,
+    setSkill,
+    runSkill,
     attachments,
     attachError,
     addFiles,
@@ -916,7 +936,7 @@ export function ChatProvider({
     busy,
     stop: stopReply,
     stopped,
-    assembling,
+    assembling: busy && skill === "assemble",
     questionOpen: openAskUserCallIds(messages).length > 0,
     replying: status === "submitted" || status === "streaming",
     ready,
@@ -1015,57 +1035,91 @@ const STARTERS: { id: string; label: string; hint: string; Icon: typeof FileText
   },
 ];
 
-function ModeChoices({ mode, onChange }: { mode: "quote" | "design"; onChange: (mode: "quote" | "design") => void }) {
+function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
   const close = useCloseMenu();
-  const options = [
-    { id: "quote" as const, label: "Pricing", detail: "Price the job. No drawing." },
-    { id: "design" as const, label: "Engineering", detail: "Draw the stand and check it." },
-  ];
+  const pipeline = SKILLS.filter((item) => item.step !== undefined);
+  const anytime = SKILLS.filter((item) => item.step === undefined);
+  const renderOption = (option: (typeof SKILLS)[number]) => {
+    const selected = skill === option.id;
+    const isSimMissing = option.id === "simulation" && imageKeyMissing;
+    return (
+      <button
+        key={option.id}
+        type="button"
+        onClick={() => {
+          onChange(option.id);
+          close();
+        }}
+        className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${selected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"}`}
+      >
+        <span
+          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${
+            selected ? "bg-accent text-white" : "bg-raised text-muted"
+          }`}
+          aria-hidden="true"
+        >
+          {option.step ?? <Sparkles size={10} strokeWidth={2.25} />}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block">{option.label}</span>
+          <span className="block text-[10px] font-normal text-muted">
+            {isSimMissing ? "Needs Google image key in .env.local." : option.detail}
+          </span>
+        </span>
+        {selected ? <Check size={14} strokeWidth={2.5} className="mt-0.5 shrink-0" aria-hidden="true" /> : null}
+      </button>
+    );
+  };
   return (
     <div className="p-1.5">
-      {options.map((option) => {
-        const selected = mode === option.id;
-        return (
-          <button
-            key={option.id}
-            type="button"
-            onClick={() => {
-              onChange(option.id);
-              close();
-            }}
-            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${selected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"}`}
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block">{option.label}</span>
-              <span className="block text-[10px] font-normal text-muted">{option.detail}</span>
-            </span>
-            {selected ? <Check size={14} strokeWidth={2.5} aria-hidden="true" /> : null}
-          </button>
-        );
-      })}
+      <p className="eyebrow px-2.5 pt-1 pb-1">Workflow steps</p>
+      <div className="space-y-0.5">{pipeline.map(renderOption)}</div>
+      <div className="my-1.5 border-t border-line" />
+      <p className="eyebrow px-2.5 pt-0.5 pb-1">Anytime</p>
+      <div className="space-y-0.5">{anytime.map(renderOption)}</div>
     </div>
   );
 }
 
-function ModeMenu({ mode, onChange }: { mode: "quote" | "design"; onChange: (mode: "quote" | "design") => void }) {
+function SkillMenu({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
+  const info = skillById(skill) ?? SKILLS[0];
   return (
-    <Menu label={<span className="text-xs font-medium">{mode === "design" ? "Engineering" : "Pricing"}</span>} side="top" align="left" width="w-56" variant="outline">
-      <ModeChoices mode={mode} onChange={onChange} />
+    <Menu
+      label={
+        <span className="flex items-center gap-1.5 text-xs font-medium">
+          {info.step ? (
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-raised text-[10px] font-semibold text-muted" aria-hidden="true">
+              {info.step}
+            </span>
+          ) : (
+            <Sparkles size={12} strokeWidth={2.25} className="text-muted" aria-hidden="true" />
+          )}
+          {info.shortLabel}
+        </span>
+      }
+      side="top"
+      align="left"
+      width="w-72"
+      variant="outline"
+    >
+      <SkillChoices skill={skill} onChange={onChange} imageKeyMissing={imageKeyMissing} />
     </Menu>
   );
 }
 
 function threadFrom(job: SavedJob): Thread {
-  const stored = threadMode(job.mode);
-  // Old chats were Build but most are stored as quote. Drawn work means this one is Engineering.
-  const mode = stored === "quote" && drawnWork(job.document) ? "design" : stored;
-  return { id: job.chatId, projectId: job.projectId, title: job.title, mode };
+  return {
+    id: job.chatId,
+    projectId: job.projectId,
+    title: job.title,
+    skill: defaultSkillForJob({ mode: job.mode, document: job.document }),
+  };
 }
 
-function PromptStarters({ onPick }: { onPick: (id: string, prompt: string) => void }) {
+function PromptStarters({ onPick, onStartSimulation }: { onPick: (id: string, prompt: string) => void; onStartSimulation: () => void }) {
   return (
-    <div className="mb-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Start from a file type">
-      <span className="mr-0.5 text-xs text-subtle">Price from a</span>
+    <div className="mb-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Start from a file type or simulation">
+      <span className="mr-0.5 text-xs text-subtle">Start from</span>
       {STARTERS.map(({ id, label, hint, Icon, prompt }) => (
         <button
           key={id}
@@ -1078,6 +1132,15 @@ function PromptStarters({ onPick }: { onPick: (id: string, prompt: string) => vo
           {label}
         </button>
       ))}
+      <button
+        type="button"
+        title="Generate a photoreal stand render first, then price and engineer it"
+        onClick={onStartSimulation}
+        className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-ink"
+      >
+        <Sparkles size={12} strokeWidth={2} aria-hidden="true" />
+        New simulation
+      </button>
     </div>
   );
 }
@@ -1097,10 +1160,27 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
   }, [chat.messages, chat.busy]);
   const design = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const selection = useSyncExternalStore(subscribeSelection, getSelection, getServerSelection);
+  const costing = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
+  const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [active, setActive] = useState(0);
+
+  const skillInfo = skillById(chat.skill) ?? SKILLS[0];
+  const liveSimulation = useMemo(() => readSimulation(chat.messages), [chat.messages]);
+  const hasPricedCosts = costing.extras.length > 0 || Object.keys(costing.overrides).length > 0 || design.parts.length > 0;
+  const nextAction =
+    !empty && !chat.busy && !chat.questionOpen && !chat.stopped && !chat.error && chat.providerReady
+      ? nextSkillAction({
+          skill: chat.skill,
+          hasSimulation: Boolean(liveSimulation.image || savedSimulation),
+          hasPricedCosts,
+          partCount: design.parts.length,
+          assembled: Boolean(design.assembled),
+          hasReview: Boolean(design.review),
+        })
+      : null;
 
   const mentions = useMemo(() => describeSelection(design, selection), [design, selection]);
 
@@ -1160,7 +1240,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
 
   // Put the ready-made message in the box (above anything already typed), switch to pricing, and ask for the file if none is attached yet.
   function useStarter(id: string, prompt: string) {
-    chat.setMode("quote");
+    chat.setSkill("pricing");
     setJob({ sourceKind: id === "3d" ? "3d_file" : id === "simulation" || id === "technical" ? id : "description" });
     const current = chat.text.trim();
     const alreadyThere = STARTERS.some((item) => current.startsWith(item.prompt.slice(0, 40)));
@@ -1173,6 +1253,14 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
         field.scrollTop = field.scrollHeight;
       }
       if (chat.attachments.length === 0) fileInputRef.current?.click();
+    });
+  }
+
+  function startSimulation() {
+    chat.setSkill("simulation");
+    setJob({ sourceKind: "description" });
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
     });
   }
 
@@ -1242,15 +1330,19 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           onKeyDown={onComposerKeyDown}
           rows={empty ? (chat.text.length > 160 ? 7 : 3) : 2}
           placeholder={
-            chat.mode === "quote"
-              ? empty
-                ? "Describe the job or attach a file, and Pricing will ask what is missing."
-                : "Add a detail, or say what to change in the price."
+            mentions.length > 0
+              ? "Say what to change on the selected piece"
               : empty
-                ? "Describe the job, attach a sheet, or ask for a simulation picture. @ to mention a piece"
-                : mentions.length > 0
-                  ? "Say what to change on the selected piece"
-                  : "Ask for a change, a simulation picture, or more details"
+                ? skillInfo.placeholder
+                : chat.skill === "pricing"
+                  ? "Add a detail, or say what to change in the price."
+                  : chat.skill === "simulation"
+                    ? "Describe a new simulation or what to change in the render."
+                    : chat.skill === "assemble"
+                      ? "Say how to adjust how pieces sit in 3D, or re-run assembly."
+                      : chat.skill === "check"
+                        ? "Ask the foreman to re-check or focus on a detail."
+                        : "Add or adjust elements, sizes, materials, or costs. @ to mention a piece"
           }
           aria-describedby="composer-hint"
           className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[15px] leading-6 text-ink outline-none placeholder:text-subtle"
@@ -1275,7 +1367,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
                 }}
               />
             </label>
-            <ModeMenu mode={chat.mode === "design" ? "design" : "quote"} onChange={chat.setMode} />
+            <SkillMenu skill={chat.skill} onChange={chat.setSkill} imageKeyMissing={chat.imageKeyMissing} />
           </div>
           <div className="flex max-w-full flex-wrap items-center justify-end gap-1">
             <EffortControl />
@@ -1315,7 +1407,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
       {!chat.providerReady ? (
         <p className="mt-2 px-1 text-xs text-muted">The selected model has no key yet. Pick another model, or add its key to .env.local.</p>
       ) : null}
-      {chat.imageKeyMissing && chat.mode !== "quote" ? (
+      {chat.imageKeyMissing && chat.skill === "simulation" ? (
         <p className="mt-2 px-1 text-xs text-muted">
           Add <span className="font-mono">{providerById("google")?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"}</span> to .env.local and restart to generate or edit a simulation picture.
         </p>
@@ -1338,7 +1430,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6">
           <div className="w-full max-w-[640px]">
             {above ? <div className="mb-2.5 flex flex-wrap items-center gap-1.5">{above}</div> : null}
-            <PromptStarters onPick={useStarter} />
+            <PromptStarters onPick={useStarter} onStartSimulation={startSimulation} />
             {composer}
             {chat.error ? (
               <p className="mt-3 flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3 py-2.5 text-sm text-danger">
@@ -1348,11 +1440,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
             ) : null}
           </div>
         </div>
-        <p className="shrink-0 px-6 pb-6 text-center text-xs text-subtle">
-          {chat.mode === "quote"
-            ? "Pricing reads the file or the chat, asks what is missing, and builds the quotation."
-            : "Engineering prices the job, draws the stand, assembles it, and runs the production check."}
-        </p>
+        <p className="shrink-0 px-6 pb-6 text-center text-xs text-subtle">{skillInfo.emptyHint}</p>
       </section>
     );
   }
@@ -1381,7 +1469,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
                 })}
               </article>
             ) : (
-              <AssistantMessage key={message.id} message={message} live={chat.busy && !chat.questionOpen && message === chat.messages.at(-1)} openPanel={chat.openPanel} onAnswer={chat.answerQuestion} pricing={chat.mode === "quote"} />
+              <AssistantMessage key={message.id} message={message} live={chat.busy && !chat.questionOpen && message === chat.messages.at(-1)} openPanel={chat.openPanel} onAnswer={chat.answerQuestion} />
             ),
           )}
           {chat.busy && !chat.questionOpen ? (
@@ -1391,6 +1479,21 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
               <CircleSlash size={13} className="shrink-0" aria-hidden="true" />
               Stopped. Changes made before you stopped are kept.
             </p>
+          ) : nextAction ? (
+            <div className="animate-rise flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5 shadow-soft">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-ink">Next step · {skillById(nextAction.skill)?.label}</p>
+                <p className="text-xs text-muted">{nextAction.hint}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void chat.runSkill(nextAction.skill, nextAction.prompt)}
+                className="flex shrink-0 items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-85"
+              >
+                {nextAction.label}
+                <ArrowRight size={13} strokeWidth={2.25} aria-hidden="true" />
+              </button>
+            </div>
           ) : null}
           {chat.error ? (
             <p className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3 py-2.5 text-sm text-danger">
@@ -1437,7 +1540,7 @@ function plural(count: number, one: string, many = `${one}s`) {
 }
 
 /** One finished or running tool call, as a line the user can read. */
-function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatPanel) => void, pricing = false): Step | null {
+function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatPanel) => void): Step | null {
   if (!isToolUIPart(part)) return null;
   const name = getToolName(part);
   if (name === "askUser" || name in QUIET_TOOLS) return null;
@@ -1451,7 +1554,7 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
   if (output.deferred) return null;
   const viewPrice = { label: "View price", onClick: () => openPanel("cost") };
 
-  if (name === "generateStandImage") return { label: "Simulation ready", state: "done", ...(pricing ? {} : { action: { label: "View simulation", onClick: () => openPanel("simulation") } }) };
+  if (name === "generateStandImage") return { label: "Simulation ready", state: "done", action: { label: "View simulation", onClick: () => openPanel("simulation") } };
   if (name === "priceBoards") {
     return { label: `Boards priced · ${formatCents(output.totalCents ?? 0)}`, state: "done", action: viewPrice };
   }
@@ -1478,11 +1581,11 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
     const placed = output.placed ?? 0;
     const notes = [`${plural(placed, "piece")} placed`, rejected ? `${rejected} not placed` : "", problems ? `${plural(problems, "fix", "fixes")} needed` : ""].filter(Boolean);
     const label = `${placed > 0 ? "Stand assembled" : "Nothing placed"} · ${notes.join(" · ")}`;
-    return { label: name === "assemble" ? withDuration(label, output.ms) : label, state: placed > 0 ? "done" : "failed" };
+    return { label: name === "assemble" ? withDuration(label, output.ms) : label, state: placed > 0 ? "done" : "failed", action: placed > 0 ? { label: "View 3D", onClick: () => openPanel("edit") } : undefined };
   }
   if (name === "inspect") {
     const findings = output.inspection?.findings?.length ?? 0;
-    return { label: inspectionLine(findings, output.ms), state: "done", ...(pricing ? {} : { action: { label: "View checks", onClick: () => openPanel("checks") } }) };
+    return { label: inspectionLine(findings, output.ms), state: "done", action: { label: "View checks", onClick: () => openPanel("checks") } };
   }
   if (name === "addJobMaterial") {
     const input = part.input as { name?: unknown } | undefined;
@@ -1516,13 +1619,11 @@ function AssistantMessage({
   live,
   openPanel,
   onAnswer,
-  pricing,
 }: {
   message: UIMessage;
   live: boolean;
   openPanel: (panel: ChatPanel) => void;
   onAnswer: (toolCallId: string, output: AskUserOutput) => Promise<void>;
-  pricing: boolean;
 }) {
   const segments: Segment[] = [];
   message.parts.forEach((part, index) => {
@@ -1538,7 +1639,7 @@ function AssistantMessage({
       segments.push({ kind: "question", key: part.toolCallId, part });
       return;
     }
-    const step = describeStep(part, live, openPanel, pricing);
+    const step = describeStep(part, live, openPanel);
     if (!step) return;
     const last = segments.at(-1);
     if (last?.kind === "steps") last.steps.push(step);

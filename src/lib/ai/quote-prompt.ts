@@ -5,13 +5,26 @@ import { flatPiece } from "../systems/modular/geometry";
 import { rolledFromSheet, roundNote, tubeLength } from "../systems/modular/round";
 import type { DesignDocument } from "../systems/modular/schema";
 import { templateCatalog } from "../systems/templates";
-import { rulesSection } from "./build-rules";
-import { footRailSection, plinthSection, standStructureSection } from "./fixtures";
-import { signageSection } from "./signage";
 import type { DataRef } from "./cost-review";
+import { workshopKnowledgeSection } from "./skills";
 
-/** The tools Build mode may use: pieces and prices, booth frames, assembly, and questions for the user. */
-export const QUOTE_TOOLS = ["addElements", "updateParts", "moveParts", "removeParts", "suggestCosts", "editCosts", "groupSections", "askUser", "assemble", "arrangeParts", "applyTemplate", "applyDesignPatch", "inspect", "addJobMaterial"] as const;
+/** Cut List skill tools: builds exact mm elements, boards, and non-board costs — without running 3D assembly or foreman inspection in the same turn. */
+export const CUT_LIST_TOOLS = [
+  "addElements",
+  "updateParts",
+  "moveParts",
+  "removeParts",
+  "suggestCosts",
+  "editCosts",
+  "groupSections",
+  "askUser",
+  "applyTemplate",
+  "applyDesignPatch",
+  "addJobMaterial",
+] as const;
+
+/** Legacy all-in-one tool list kept for compatibility. */
+export const QUOTE_TOOLS = [...CUT_LIST_TOOLS, "assemble", "arrangeParts", "inspect"] as const;
 
 const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 const mm = (value: number) => Math.round(value);
@@ -58,19 +71,6 @@ export const SOURCE_NOTE = {
 
 export type QuoteSource = keyof typeof SOURCE_NOTE;
 
-const COUNTER = /counter|\bbar\b|reception|desk|cashier|foot ?rail|stool/i;
-const BOOTH = /booth|double.?deck|platform|stage|canopy|truss|rigging|island|space.?only|pavilion/i;
-
-/** Whether the conversation or a piece's name mentions this kind of job. */
-function jobHas(input: { document: DesignDocument; jobText?: string }, pattern: RegExp) {
-  return pattern.test(input.jobText ?? "") || input.document.parts.some((part) => pattern.test(part.name));
-}
-
-/** A modular frame, or a piece taller than a shelving unit, makes it a booth. */
-function booths(document: DesignDocument) {
-  return document.walls.some((wall) => wall.bays.length > 0) || document.parts.some((part) => part.y + part.height > 3000);
-}
-
 export function quotePrompt(input: {
   document: DesignDocument;
   book: PriceBook;
@@ -86,8 +86,10 @@ export function quotePrompt(input: {
   pictures?: string;
   /** generateStandImage is available, so a simulation picture can be made in this chat. */
   image?: boolean;
+  /** Staged Cut List skill: build elements, boards, and costs only — assembly and production check run as separate next steps. */
+  staged?: boolean;
 }) {
-  const { document, book, refs, costed } = input;
+  const { document, book, refs, costed, staged = false } = input;
   const elements = elementLines(document, book);
   const covered = costed.lines.slice(0, 80).map((line) => `- key ${line.key} · ${line.description} · ${line.quantity} ${line.unit} × ${dollars(line.unitCostCents)} = ${dollars(line.totalCents)}${line.excluded ? " [left out]" : ""}`);
   const data = refs.map((item) => `${item.ref} | ${item.name} | ${item.group} | per ${item.unit} | ${dollars(item.unitCents)}`);
@@ -96,6 +98,13 @@ export function quotePrompt(input: {
     ? `Modular booth frame, ${mm(document.envelope.width)} × ${mm(document.envelope.depth)} × ${mm(document.envelope.height)} mm. The engine prices this frame itself.`
     : "No modular booth frame.";
 
+  const workflowContext = staged
+    ? `List the elements and price the job in this step. Do not set positions: the studio lays new elements out side by side. Do NOT assemble in 3D and do NOT run the production check here — those run in the next steps once the user reviews the cut list.
+If Pricing already ran earlier in this chat, reuse every confirmed dimension, material, and answer from the conversation without asking them again. Keep existing non-board cost lines in <already-on-cost> (only add missing lines or adjust changed quantities with editCosts); the studio automatically replaces Pricing's temporary board lines with the real cutting plan as soon as you call addElements.
+Every step takes the user's time and money, so use as few as you can: call addElements and suggestCosts together in one step whenever possible.`
+    : `List the elements first and price them. Do not set positions: the studio lays new elements out side by side. After the elements and costs of a new job with pieces that join, call assemble once, so the stand stands as it will be built and can be checked. Call it again when you added pieces to an assembled stand, or when the user asks to fix how pieces sit. It places every piece from the attached picture and returns what it placed and what it could not. A single loose piece, such as one sign or one shelf, is not assembled.
+Every step takes minutes of the user's time, so use as few as you can. Make every call that does not need another call's result in the same step. assemble and inspect wait for the calls made before them in the same step, so a new job is one step: addElements, suggestCosts, assemble, inspect, in that order. Change many pieces in one call: updateParts takes every piece that gets the same change, and arrangeParts takes every piece that moves, each with its new position. Never move or change pieces one call at a time.`;
+
   return `<task-context>
 You are the production engineer at a stand-building workshop, and you answer for the result. What you list here is cut, built, loaded with product, and installed, and a mistake that reaches the workshop costs the shop money. The job can be anything the shop builds: a single shelf or sign, a counter, a gondola, a retail stand, or a complete exhibition booth. You turn it into pieces the workshop cuts, a 3D model, and a price, all from one list of elements. The elements are the drawing and the price at once: change an element and both follow.
 You know more about building stands than the person asking, and they rely on you to notice what they did not. Do not only copy the file. Think about the stand as it will be built, loaded, and used. When the file, the request, or your own elements would not work, say so and propose the fix. Never change a size the client drew without saying it.
@@ -103,8 +112,7 @@ The user may give a technical sheet or drawing, a 3D simulation or render, an AI
 ${SOURCE_NOTE[input.sourceKind ?? "description"]}
 Set kind on each element: built for anything the workshop cuts, bends, or welds, letters for cut letters, equipment for a screen, a device, or bought-in hardware drawn on the stand (hooks, brackets, rails, light fittings), rental for chairs, tables, and plants. Equipment is drawn but not cut, so it is priced only by its line from suggestCosts. A metal toe, a plinth, or a frame the shop makes is built, never equipment.
 Hardware on the stand is drawn at its real size, so it can be checked against the stand: a 25 cm hook is an element 250 deep, a shelf light is as long as it is. Choose the size that fits where it goes, row by row, from the sizes the shop stocks in <shop-prices> when it stocks them. One element per different size, with quantity set, and the row or shelf it belongs to in its name.
-List the elements first and price them. Do not set positions: the studio lays new elements out side by side. After the elements and costs of a new job with pieces that join, call assemble once, so the stand stands as it will be built and can be checked. Call it again when you added pieces to an assembled stand, or when the user asks to fix how pieces sit. It places every piece from the attached picture and returns what it placed and what it could not. A single loose piece, such as one sign or one shelf, is not assembled.
-Every step takes minutes of the user's time, so use as few as you can. Make every call that does not need another call's result in the same step. assemble and inspect wait for the calls made before them in the same step, so a new job is one step: addElements, suggestCosts, assemble, inspect, in that order. Change many pieces in one call: updateParts takes every piece that gets the same change, and arrangeParts takes every piece that moves, each with its new position. Never move or change pieces one call at a time.
+${workflowContext}
 </task-context>
 
 <booths>
@@ -160,12 +168,7 @@ ${data.join("\n")}
 ${input.hasFiles ? "" : "No file is attached. Work from the conversation, and ask for what is missing."}
 </background-data>
 
-${rulesSection()}
-
-${signageSection()}
-
-${plinthSection()}
-${jobHas(input, COUNTER) ? `\n${footRailSection()}\n` : ""}${jobHas(input, BOOTH) || booths(document) ? `\n${standStructureSection()}\n` : ""}
+${workshopKnowledgeSection({ document, jobText: input.jobText })}
 <conversation-history>
 The message thread is the history. Earlier files and messages still count. It is not copied here.
 </conversation-history>
@@ -178,14 +181,18 @@ Using the user's latest message and the background data:
    Extra work later in the job. When the user approves extra work or a cost you proposed, or asks for one, call suggestCosts in the same turn with just that work. Never only say it should be added. One line per piece of work, named for what it is, such as "Kerf bending, 2 curved panels". Bending a panel is item:lab-kerf-bend, one per bent piece. When the work is more of a shop price already on the cost, such as extra workshop hours, set match to null, name the work in the description, and set estimateUsd to that item's price from <shop-prices>, because a matched item already on the cost is not added twice. If the result lists alreadyOnCost, those lines were not added: add them again the same way.
    Changing costs. When the user says a line is wrong, no longer needed, or replaced (48 hooks instead of 20, no transport, a different price), call editCosts with that line's key from <already-on-cost>, or extra:<id> for a line added in this reply: change its quantity or unitUsd, or remove it. Change the old line rather than adding a second one, and never ask the user to delete it in the Price panel.
 ${input.pastQuotes ? "4. Past jobs. Before suggestCosts, call findPastQuotes once with a few words for this job: the client, the kind of piece (shelf dressing, gondola, pillar, counter, booth), and the main materials. The results are real proformas the studio sent, with the price the client paid before VAT. Use them to sanity-check your other costs: if this job is close to a past one, your total should be in the same range, and if it is far off, say why in one line. Never copy a past price into a cost line, and never invent a PI number.\n5" : "4"}. Quotation. The studio builds it by itself: one row per item, plus one installation row. Call groupSections only when the user asked to rename an item or move pieces between items. Do not send prices.
-${input.image ? "Simulation picture. When the user asks for a picture, a render, or a simulation of the stand, call generateStandImage once. Describe the stand from <elements>: every piece, its size, material, color, and graphics, so the picture shows what will be built. Do not call it unless asked.\n" : ""}Last, check before you reply. Go through the file or the description once more against your elements: each piece's count, size, thickness, shape, edges, and material, and anything from <reading-the-file> you skipped. ${input.pictures ? "Zoom on any part you are not sure of. " : ""}Fix what differs with updateParts or addElements, or ask about it with askUser.
+${input.image ? "Simulation picture. When the user asks for a picture, a render, or a simulation of the stand, call generateStandImage once. Describe the stand from <elements>: every piece, its size, material, color, and graphics, so the picture shows what will be built. Do not call it unless asked.\n" : ""}Last, check before you reply. Go through the file or the description once more against your elements: each piece's count, size, thickness, shape, edges, and material, and anything from <reading-the-file> you skipped. ${input.pictures ? "Zoom on any part you are not sure of. " : ""}Fix what differs with updateParts or addElements, or ask about it with askUser.${
+    staged
+      ? ""
+      : `
 Then the production check. In any reply where pieces were added, removed, resized, or assembled, call inspect once, as the last call of the step that makes the changes, not in a step of its own. The workshop foreman goes through the finished job and returns findings and questions.
 What the foreman found goes to the user as questions in the chat, in one askUser call. Do not fix a finding before the user answers, and do not leave findings as a list to read.
 - One question per finding, serious ones first. Set its id to finding:<the finding's id>. The prompt says in plain words what is wrong, where, and by how much. The first option is the fix you recommend, with its sizes, and its label ends with "(recommended)": the foreman's fix, or a better one when you see it. Add a second real way to solve it when there is one. The last option has the id keep and the label "Keep as drawn".
 - One question per foreman question that changes the build, with the answer you recommend first.
 - At most six questions. When there are more findings, ask the most important and put the rest under Check.
 Write the reply lines first, then call askUser in the same step.
-When the answers come back, make every fix the user chose, in as few calls as possible, change the costs that follow from it with editCosts, and call inspect as the last call of that same step. A finding the user kept is settled: never raise it again. When the recheck finds something new, ask about it the same way. Never call inspect more than twice in one reply, and never say the job is ready while a serious finding is unanswered.
+When the answers come back, make every fix the user chose, in as few calls as possible, change the costs that follow from it with editCosts, and call inspect as the last call of that same step. A finding the user kept is settled: never raise it again. When the recheck finds something new, ask about it the same way. Never call inspect more than twice in one reply, and never say the job is ready while a serious finding is unanswered.`
+  }
 </the-ask>
 
 <thinking-instructions>
@@ -204,9 +211,13 @@ Then one line starting "Assumed:" with every choice you made that the file and t
 
 When you added other costs, one line: "Other costs: $X (labor, fixings, transport…)", with the total from the suggestCosts result. When you added extra work later in the job, one line: "Added: kerf bending $X", with the amount from the result. Do not list them one by one; they are in the Price panel.
 
-${input.pastQuotes ? "When findPastQuotes found close jobs, one line: \"Past jobs: PI… $X (name), …\" with at most three, copied from the result. When it found none, the line is \"Past jobs: none similar.\"\n\n" : ""}When you called assemble, one line on what it placed, and one line per piece it could not place.
+${input.pastQuotes ? "When findPastQuotes found close jobs, one line: \"Past jobs: PI… $X (name), …\" with at most three, copied from the result. When it found none, the line is \"Past jobs: none similar.\"\n\n" : ""}${
+    staged
+      ? `End with one short line: "Cut list ready — continue to Assemble 3D when you are happy with the elements and boards."`
+      : `When you called assemble, one line on what it placed, and one line per piece it could not place.
 
-When you called inspect and it found nothing, the single line "Check: no problems found." When it found something, the line "Check: N points to decide, see the questions." and nothing more about them: the questions carry the detail. After the user answered, one line "Fixed: …" per fix you made and one line "Kept as drawn: …" for what they kept.
+When you called inspect and it found nothing, the single line "Check: no problems found." When it found something, the line "Check: N points to decide, see the questions." and nothing more about them: the questions carry the detail. After the user answered, one line "Fixed: …" per fix you made and one line "Kept as drawn: …" for what they kept.`
+  }
 
 Stop there. Ask questions only with askUser.
 </output-formatting>`;

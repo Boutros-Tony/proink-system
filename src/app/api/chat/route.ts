@@ -17,28 +17,30 @@ import { enableDevtools } from "@/lib/ai/devtools";
 import { dataRefs, equipmentSuggestions, resolveSuggestions } from "@/lib/ai/cost-review";
 import { editFromMessages } from "@/lib/ai/image-edit";
 import { generateStandSimulation, resolveImageModel } from "@/lib/ai/generate-stand-image";
-import { IMAGE_TOOLS, imagePrompt } from "@/lib/ai/image-prompt";
+import { IMAGE_TOOLS, imagePrompt, SIMULATION_TOOLS } from "@/lib/ai/image-prompt";
 import { briefInspection } from "@/lib/ai/brief-inspection";
+import { CHECK_TOOLS, checkPrompt } from "@/lib/ai/check-prompt";
 import { createChatLog, readStepCount } from "@/lib/ai/chat-timing";
 import { inspectionFiles, jobBrief } from "@/lib/ai/job-brief";
 import { inspectStand } from "@/lib/ai/inspect";
 import { createToolGate, runGated, type GateMode } from "@/lib/ai/tool-gate";
 import { briefPriceBoards, priceBoardPieces, rememberItem } from "@/lib/ai/price-boards";
 import { PRICE_TOOLS, pricePrompt } from "@/lib/ai/price-prompt";
-import { QUOTE_TOOLS, quotePrompt, type QuoteSource } from "@/lib/ai/quote-prompt";
+import { CUT_LIST_TOOLS, quotePrompt, type QuoteSource } from "@/lib/ai/quote-prompt";
+import { isSkillId, type SkillId } from "@/lib/ai/skills";
 import { pastQuotesAvailable, searchPastJobs } from "@/lib/archive/past-quotes";
 import { EFFORTS, resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { addExtras, applyCostEdits, applyCosting, dropCutExtras, extraKey, isCutExtraKey, readCosting, replaceCutExtras, type CostEdit, type ExtraLine } from "@/lib/systems/costing";
 import { applyPriceBook } from "@/lib/systems/materials";
-import { chatRun, expandStoredFiles, loadShopPriceBook, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
+import { chatRun, expandStoredFiles, loadProjectSimulation, loadShopPriceBook, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
 import { changeReport, describePart } from "@/lib/systems/modular/change-report";
 import { elementDraftSchema, placeElements, resolveItemId } from "@/lib/systems/modular/elements";
 import { bookForJob, addJobMaterial } from "@/lib/systems/modular/job-materials";
 import { addParts, editableIds, moveParts, partIds, removeParts, updateParts } from "@/lib/systems/modular/ops";
 import { applyDesignPatch } from "@/lib/systems/modular/patch";
 import { arrangeParts, checkAssembly, placementSchema } from "@/lib/systems/modular/assemble";
-import { ASSEMBLE_TOOLS, assemblePrompt, assemblyBatchPlan, nextAssemblyBatch } from "@/lib/ai/assemble-prompt";
+import { ASSEMBLE_ONLY_TOOLS, assemblePrompt, assemblyBatchPlan, nextAssemblyBatch } from "@/lib/ai/assemble-prompt";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import { setReview } from "@/lib/systems/modular/review";
 import { applyItemEdits, buildSections } from "@/lib/systems/sections";
@@ -315,11 +317,13 @@ export async function POST(request: Request) {
     costing?: unknown;
     marginPercent?: number;
     projectId?: string;
-    /** simulation, technical, 3d_file, or description. Quote mode prices each one differently. */
+    /** simulation, technical, 3d_file, or description. Pricing and Cut List treat each one differently. */
     sourceKind?: string;
-    /** `quote` is Build: prices, draws, and can make a simulation. `image` only edits a simulation. */
+    /** Explicit skill: pricing, cut_list, assemble, check, or simulation. */
+    skill?: string;
+    /** Legacy mode field, kept for backward compatibility when `skill` is omitted. */
     mode?: string;
-    /** Put the priced pieces together into the stand. Nothing is added, removed, or resized. */
+    /** Legacy assemble flag, kept for backward compatibility when `skill` is omitted. */
     assemble?: boolean;
     provider?: string;
     model?: string;
@@ -385,26 +389,64 @@ export async function POST(request: Request) {
     }
   }
 
-  // Pricing (`price`) asks and prices, and does not draw. Engineering (`quote`) is today's Build.
-  // mode "image" only edits a simulation. Assemble only moves pieces.
-  const assembleMode = body.assemble === true;
-  const imageMode = !assembleMode && body.mode === "image";
-  const priceMode = !assembleMode && !imageMode && body.mode === "price";
-  const buildMode = !assembleMode && !imageMode && !priceMode;
-  // Same check as resolveImageModel and /api/providers: GOOGLE_GENERATIVE_AI_API_KEY is set.
-  const standImage = buildMode && !("error" in resolveImageModel(body.imageModel ?? ""));
+  const skill: SkillId = isSkillId(body.skill)
+    ? body.skill
+    : body.assemble === true
+      ? "assemble"
+      : body.mode === "image"
+        ? "simulation"
+        : body.mode === "price"
+          ? "pricing"
+          : "cut_list";
+  const assembleMode = skill === "assemble";
+  const imageMode = skill === "simulation";
+  const priceMode = skill === "pricing";
+  const checkMode = skill === "check";
+  const buildMode = skill === "cut_list";
+  // Simulation skill (or image edits) needs the Google image key.
+  const imageReady = !("error" in resolveImageModel(body.imageModel ?? ""));
   const pastQuotes = (buildMode || priceMode) && pastQuotesAvailable();
   // Links are read back here. The chat row keeps the slim sb:// messages in originalMessages.
   const stored = await expandStoredFiles(body.messages ?? [], gate);
   if (stored.failed.length > 0) return storedFileError(stored.failed, stored.status ?? 400);
-  const messages = stored.messages;
+  // If the job started in Simulation (no newer client upload), attach the generated simulation in memory
+  // so Pricing, Cut List, Assemble 3D, and Production Check can actually see it.
+  let messages = stored.messages;
+  if (!imageMode) {
+    const lastUserFileIdx = messages.reduce((last, message, index) => (message.role === "user" && message.parts.some((part) => part.type === "file") ? index : last), -1);
+    const lastGenIdx = messages.reduce(
+      (last, message, index) =>
+        message.role === "assistant" &&
+        message.parts.some((part) => isToolUIPart(part) && part.type === "tool-generateStandImage" && part.state === "output-available")
+          ? index
+          : last,
+      -1,
+    );
+    if (lastGenIdx !== -1 && lastGenIdx > lastUserFileIdx) {
+      const simUrl = await loadProjectSimulation(gate, body.projectId);
+      if (simUrl) {
+        const lastUserIdx = messages.findLastIndex((message) => message.role === "user");
+        if (lastUserIdx !== -1) {
+          const mediaType = simUrl.match(/^data:(image\/[a-z0-9.+-]+);/i)?.[1] ?? "image/png";
+          messages = messages.map((message, index) =>
+            index === lastUserIdx
+              ? {
+                  ...message,
+                  parts: [{ type: "file" as const, mediaType, filename: "generated-simulation.png", url: simUrl }, ...message.parts],
+                }
+              : message,
+          );
+        }
+      }
+    }
+  }
   const startedAt = Date.now();
   const continuationCount = readContinuationCount(messages);
   const canContinue = continuationCount < MAX_CONTINUATIONS;
   let continueTurn = false;
   const budgetReached = () => canContinue && Date.now() - startedAt >= SOFT_LIMIT_MS;
   const heavyBudgetReached = () => canContinue && Date.now() - startedAt >= HEAVY_TOOL_LIMIT_MS;
-  const pictures = buildMode || priceMode ? await attachedPictures(messages) : [];
+  const pictures = buildMode || priceMode || checkMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
   const costing = readCosting(body.costing);
   /** The costs as this reply changes them. Stored with the drawing after every step. */
@@ -419,14 +461,30 @@ export async function POST(request: Request) {
   // Lines already waiting in the cost panel. Lines suggested during this request are added as they come.
   const pending: ExtraLine[] = [...(costing.review?.suggestions ?? [])];
 
-  function quoteSystem() {
-    const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costing);
-    const hasFiles = messages.some((message) => message.parts.some((part) => part.type === "file"));
-    const jobText = messages
+  function userJobText() {
+    return messages
       .filter((message) => message.role === "user")
       .flatMap((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))
       .join("\n");
-    const prompt = quotePrompt({ document: current, book: jobBook(), refs: jobRefs(), costed, hasFiles, sourceKind, pastQuotes, selection, jobText, pictures: pictureList(pictures), image: standImage });
+  }
+
+  function quoteSystem() {
+    const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costingNow);
+    const hasFiles = messages.some((message) => message.parts.some((part) => part.type === "file"));
+    const prompt = quotePrompt({
+      document: current,
+      book: jobBook(),
+      refs: jobRefs(),
+      costed,
+      hasFiles,
+      sourceKind,
+      pastQuotes,
+      selection,
+      jobText: userJobText(),
+      pictures: pictureList(pictures),
+      image: false,
+      staged: true,
+    });
     return blenderMode ? `${prompt}\n\n${BLENDER_SECTION}` : prompt;
   }
 
@@ -434,7 +492,29 @@ export async function POST(request: Request) {
     // The lines already stored on this job, including earlier board prices, so the model does not add them again.
     const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costingNow);
     const hasFiles = messages.some((message) => message.parts.some((part) => part.type === "file"));
-    return pricePrompt({ document: current, book: jobBook(), refs: jobRefs(), costed, hasFiles, sourceKind, pastQuotes, pictures: pictureList(pictures) });
+    return pricePrompt({
+      document: current,
+      book: jobBook(),
+      refs: jobRefs(),
+      costed,
+      hasFiles,
+      sourceKind,
+      pastQuotes,
+      jobText: userJobText(),
+      pictures: pictureList(pictures),
+    });
+  }
+
+  function checkSystem() {
+    const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costingNow);
+    return checkPrompt({
+      document: current,
+      book: jobBook(),
+      refs: jobRefs(),
+      costed,
+      sourceKind,
+      pictures: pictureList(pictures),
+    });
   }
 
   /** Once pieces exist, priced board lines would be counted again by the cutting plan. */
@@ -445,7 +525,7 @@ export async function POST(request: Request) {
     return dropped.edits;
   }
 
-  const blenderMode = !imageMode && !priceMode && body.blender === true && blenderAllowed();
+  const blenderMode = buildMode && body.blender === true && blenderAllowed();
   /** Screenshots for the model in this reply only. The stored chat keeps a note, not the pictures. */
   const blenderShots = new Map<string, LookReply["images"]>();
   /** Show Blender the stand as it is now. Says what went wrong, or nothing. */
@@ -604,7 +684,7 @@ export async function POST(request: Request) {
         execute: async ({ items }) =>
           attempt(() => {
             const groupsBefore = current.groups;
-            const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costing);
+            const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costingNow);
             // A TV always needs its mount, cable, and player, so those are added without relying on the model.
             const known = new Set(pending.flatMap((line) => [line.description.toLowerCase(), ...(line.ref ? [line.ref] : [])]));
             const equipment = equipmentSuggestions(current, jobRefs(), costed).filter((line) => !known.has(line.description.toLowerCase()) && !(line.ref && known.has(line.ref)));
@@ -727,14 +807,14 @@ export async function POST(request: Request) {
         }),
         execute: async ({ items }) => {
           if (items && items.length > 0) current = applyItemEdits(current, items);
-          const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costing);
+          const costed = applyCosting(produceDesign(current, seedCatalog(), priceBook).lines, costingNow);
           const margin = typeof body.marginPercent === "number" ? body.marginPercent : 20;
           // A rename lands on the item itself, so an older typed name must not win over it.
-          const previous = costing.sections.map((section) => {
+          const previous = costingNow.sections.map((section) => {
             const edit = items?.find((item) => resolveItemId(current, item.itemId) === section.itemId);
             return edit?.title ? { ...section, title: edit.title, titleEdited: false } : section;
           });
-          const grouped = buildSections(current, costed.lines, margin, costing.quote, previous);
+          const grouped = buildSections(current, costed.lines, margin, costingNow.quote, previous);
           costingNow = { ...costingNow, sections: grouped };
           return { sections: grouped, count: grouped.length, ...(items && items.length > 0 ? { document: current } : {}) };
         },
@@ -1166,11 +1246,11 @@ export async function POST(request: Request) {
   const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
   const rawOutgoing = assembleMode
     ? assemblyHistory(messages, { keepContinuation: true, batched: assemblePlan?.batched === true })
-    : buildMode || priceMode
+    : buildMode || priceMode || checkMode
       ? slimQuoteHistory(withMentions(messages))
       : withMentions(messages);
   const outgoing = sanitizeDanglingToolCalls(rawOutgoing);
-  if (buildMode) {
+  if (buildMode || checkMode) {
     const brief = ({ output }: { output: unknown }) => ({ type: "text" as const, value: briefQuoteResult(output) });
     for (const name of ["getDesign", "addElements", "updateParts", "moveParts", "removeParts", "applyTemplate", "applyDesignPatch", "blenderPython", "addJobMaterial"] as const) tools[name].toModelOutput = brief;
   }
@@ -1198,8 +1278,7 @@ export async function POST(request: Request) {
 
   // Calls in one step start together. These three wait for the ones that started before them.
   const toolGate = createToolGate();
-  const logMode = priceMode ? "price" : imageMode ? "image" : assembleMode ? "assemble" : "quote";
-  const timing = createChatLog(Date.now, logMode);
+  const timing = createChatLog(Date.now, skill);
   const guarded = tools as unknown as Record<string, { execute?: (input: never, options: never) => Promise<unknown> }>;
   for (const name of Object.keys(guarded)) {
     const original = guarded[name]?.execute;
@@ -1237,7 +1316,7 @@ export async function POST(request: Request) {
     return {
       batch,
       instructions: assemblePrompt(current, {
-        inspect: true,
+        inspect: false,
         placedIds: assembled.placed,
         skipIds,
         issuePartIds: assembled.issuePartIds,
@@ -1253,9 +1332,11 @@ export async function POST(request: Request) {
       ? initialAssemble.instructions
       : imageMode
         ? imagePrompt(current)
-        : priceMode
-          ? priceSystem()
-          : quoteSystem(),
+        : checkMode
+          ? checkSystem()
+          : priceMode
+            ? priceSystem()
+            : quoteSystem(),
     ...providerOptions(),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
@@ -1265,14 +1346,13 @@ export async function POST(request: Request) {
             const next = currentAssemblePrompt();
             return {
               instructions: next.instructions,
-              // Lock out inspect while batches are still unplaced so each step stays focused on one arrangeParts call.
-              activeTools: next.batch ? ["arrangeParts"] : [...ASSEMBLE_TOOLS],
+              activeTools: [...ASSEMBLE_ONLY_TOOLS],
             };
           },
         }
       : {}),
     stopWhen: [
-      stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : priceMode ? 8 : 20),
+      stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : checkMode ? 8 : priceMode ? 8 : 12),
       ({ steps }) => {
         if (continueTurn || budgetReached()) {
           if (canContinue) continueTurn = true;
@@ -1293,12 +1373,16 @@ export async function POST(request: Request) {
       },
     ],
     activeTools: assembleMode
-      ? [...ASSEMBLE_TOOLS]
+      ? [...ASSEMBLE_ONLY_TOOLS]
       : imageMode
-        ? [...IMAGE_TOOLS]
-        : priceMode
-          ? [...PRICE_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(pictures.length ? ["zoomFile" as const] : [])]
-          : [...QUOTE_TOOLS, ...(standImage ? ["generateStandImage" as const] : []), ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(blenderMode ? BLENDER_TOOLS : []), ...(pictures.length ? ["zoomFile" as const] : [])],
+        ? imageReady
+          ? [...SIMULATION_TOOLS]
+          : [...IMAGE_TOOLS]
+        : checkMode
+          ? [...CHECK_TOOLS, ...(pictures.length ? ["zoomFile" as const] : [])]
+          : priceMode
+            ? [...PRICE_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(pictures.length ? ["zoomFile" as const] : [])]
+            : [...CUT_LIST_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(blenderMode ? BLENDER_TOOLS : []), ...(pictures.length ? ["zoomFile" as const] : [])],
     // A reload or a closed tab does not end the reply. Only Stop does, through the chat's stop flag, or the time limit.
     abortSignal: AbortSignal.any([run ? stopper.signal : request.signal, deadline]),
     ...(process.env.NODE_ENV === "development" ? { include: { requestBody: true } } : {}),

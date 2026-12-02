@@ -217,3 +217,22 @@ export async function expandStoredFiles(
   );
   return { messages: expanded, failed, status };
 }
+
+/**
+ * Load the project's latest generated simulation as a data URL so Pricing, Cut List, Assemble 3D,
+ * and Production Check can see a stand that started in the Simulation skill.
+ */
+export async function loadProjectSimulation(gate: StudioGate, projectId: string): Promise<string | null> {
+  const { data: row } = await gate.supabase.from("studio_projects").select("simulation_path").eq("id", projectId).maybeSingle();
+  const storagePath = typeof row?.simulation_path === "string" && row.simulation_path ? row.simulation_path : null;
+  if (!storagePath) return null;
+  try {
+    const { data, error } = await gate.supabase.storage.from("studio-simulations").download(storagePath);
+    if (error || !data || data.size === 0 || data.size > 12 * 1024 * 1024) return null;
+    const bytes = Buffer.from(await data.arrayBuffer());
+    const media = data.type?.startsWith("image/") ? data.type : "image/png";
+    return `data:${media};base64,${bytes.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}

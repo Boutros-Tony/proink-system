@@ -2,7 +2,9 @@ import { bendProfile, partBounds, unionBounds } from "../systems/modular/geometr
 import { roundNote } from "../systems/modular/round";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
 
-/** Assembly only moves and turns priced pieces, so it is the only tool the model gets. */
+/** Assembly-only tools (used by Step 3: Assemble 3D skill). */
+export const ASSEMBLE_ONLY_TOOLS = ["arrangeParts"] as const;
+/** Assembly + inspect tools (kept for backward compatibility). */
 export const ASSEMBLE_TOOLS = ["arrangeParts", "inspect"] as const;
 
 /** Above this many movable pieces, feed one small batch at a time via prepareStep to prevent thinking loops. */

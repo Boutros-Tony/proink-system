@@ -3,8 +3,9 @@ import type { DesignDocument } from "../systems/modular/schema";
 import { rulesSection } from "./build-rules";
 import { regionLine, type ImageRegion } from "./image-edit";
 
-/** The only tool image mode may use. It does not price the job and it does not edit the 3D model. */
+/** The tools the Simulation skill may use. It creates or edits photoreal renders without pricing or editing 3D geometry. */
 export const IMAGE_TOOLS = ["generateStandImage"] as const;
+export const SIMULATION_TOOLS = ["generateStandImage", "askUser"] as const;
 
 /**
  * Camera, light, and hall that the studio Render view uses.

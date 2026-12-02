@@ -4,6 +4,7 @@ import type { PriceBook } from "../systems/materials";
 import type { DesignDocument } from "../systems/modular/schema";
 import type { DataRef } from "./cost-review";
 import { SOURCE_NOTE, materialLines, sheetLines, type QuoteSource } from "./quote-prompt";
+import { workshopKnowledgeSection } from "./skills";
 
 /**
  * Pricing mode: a price and a quotation from a file or a description, with no drawing, no assembly, and no
@@ -21,6 +22,8 @@ export function pricePrompt(input: {
   hasFiles: boolean;
   sourceKind?: QuoteSource;
   pastQuotes?: boolean;
+  /** What the user wrote in this chat, to load relevant workshop trade rules. */
+  jobText?: string;
   /** The attached pictures, one numbered line each, when zoomFile can look at them. */
   pictures?: string;
 }) {
@@ -88,6 +91,8 @@ ${data.join("\n")}
 </shop-prices>
 ${input.hasFiles ? "" : "No file is attached. Work from the conversation, and ask for what is missing."}
 </background-data>
+
+${workshopKnowledgeSection({ document, jobText: input.jobText })}
 
 <the-ask>
 Every step takes the user's time and money, so use as few as you can: one step to ask, then one step that makes every pricing call together, then the reply.
