@@ -32,6 +32,14 @@ export async function slimTranscript(messages: UIMessage[], files: Record<string
               return { ...part, output: { ...output, image: path ? `sb://studio-simulations/${path}` : "" } };
             }
           }
+          // Strip full DesignDocument snapshots from stored tool outputs — studio_projects.document holds the live drawing.
+          if (isToolUIPart(part) && part.state === "output-available" && part.output && typeof part.output === "object" && !Array.isArray(part.output) && "document" in part.output) {
+            const rest: Record<string, unknown> = {};
+            for (const [key, value] of Object.entries(part.output as Record<string, unknown>)) {
+              if (key !== "document") rest[key] = value;
+            }
+            return { ...part, output: rest } as typeof part;
+          }
           return part;
         }),
       ),

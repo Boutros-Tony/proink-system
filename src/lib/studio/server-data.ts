@@ -68,8 +68,8 @@ export async function loadShopPriceBook(): Promise<PriceBook> {
 }
 
 /** Keep the job's design and its own price edits. Returns false when the job is not one this user can write. */
-export async function saveProjectWork(projectId: string, document: unknown, costing: unknown) {
-  const gate = await requireStudio();
+export async function saveProjectWork(projectId: string, document: unknown, costing: unknown, existingGate?: StudioGate) {
+  const gate = existingGate ?? (await requireStudio());
   if (!gate) return false;
   const { data, error } = await gate.supabase
     .from("studio_projects")

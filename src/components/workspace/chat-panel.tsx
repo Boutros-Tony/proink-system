@@ -162,6 +162,7 @@ const DOCUMENT_TOOLS: Record<string, { working: string; done: string; panel?: Ch
   updateParts: { working: "Updating pieces…", done: "Pieces updated" },
   moveParts: { working: "Moving pieces…", done: "Pieces moved" },
   arrangeParts: { working: "Assembling the stand…", done: "Stand assembled" },
+  assembleSections: { working: "Assembling sections in parallel…", done: "Stand assembled" },
   assemble: { working: "Assembling the stand…", done: "Stand assembled" },
   removeParts: { working: "Removing pieces…", done: "Pieces removed" },
   applyTemplate: { working: "Applying template…", done: "Template applied" },
@@ -407,9 +408,9 @@ export function ChatProvider({
             if (name === "inspect") {
               recordSpend(output);
               onOpenPanelRef.current("checks");
-            } else if (name === "assemble") {
+            } else if (name === "assemble" || name === "assembleSections") {
               recordSpend(output);
-            } else if (name === "addJobMaterial" || (skillRef.current === "cut_list" && name !== "arrangeParts" && name !== "assemble")) {
+            } else if (name === "addJobMaterial" || (skillRef.current === "cut_list" && name !== "arrangeParts" && name !== "assemble" && name !== "assembleSections")) {
               repriced = true;
             }
           }
@@ -528,7 +529,8 @@ export function ChatProvider({
       })
       .catch((error: unknown) => {
         if (!cancel) {
-          setCloudError(error instanceof Error ? error.message : "The jobs could not be loaded.");
+          const raw = error instanceof Error ? error.message : "The jobs could not be loaded.";
+          setCloudError(raw.length > 300 || raw.trimStart().startsWith("[{") ? "The jobs could not be loaded (response was interrupted). Refresh to try again." : raw);
           setReady(true);
         }
       });
@@ -686,12 +688,16 @@ export function ChatProvider({
     }
     setThreads(remaining);
     if (id === activeId) {
-      const next = jobs.current.find((job) => job.chatId === remaining[0].id) ?? jobs.current[0];
+      const candidate = jobs.current.find((job) => job.chatId === remaining[0].id) ?? jobs.current[0];
+      const state = await loadChatState(candidate.chatId);
+      const next = state ? { ...candidate, messages: state.messages, running: state.running } : candidate;
+      jobs.current = jobs.current.map((job) => (job.chatId === next.chatId ? next : job));
       markApplied(next.messages);
       loadedFor.current = next.chatId;
       setActiveId(next.chatId);
       showJob(next);
       setMessages(next.messages);
+      setBackground(next.running);
     }
   }
 
@@ -1037,8 +1043,8 @@ const STARTERS: { id: string; label: string; hint: string; Icon: typeof FileText
 
 function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
   const close = useCloseMenu();
-  const pipeline = SKILLS.filter((item) => item.step !== undefined);
-  const anytime = SKILLS.filter((item) => item.step === undefined);
+  const quotePhase = SKILLS.filter((item) => item.phase === "quote");
+  const engineeringPhase = SKILLS.filter((item) => item.phase === "engineering");
   const renderOption = (option: (typeof SKILLS)[number]) => {
     const selected = skill === option.id;
     const isSimMissing = option.id === "simulation" && imageKeyMissing;
@@ -1058,7 +1064,7 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
           }`}
           aria-hidden="true"
         >
-          {option.step ?? <Sparkles size={10} strokeWidth={2.25} />}
+          {option.step ?? (option.id === "simulation" ? <Sparkles size={10} strokeWidth={2.25} /> : "$")}
         </span>
         <span className="min-w-0 flex-1">
           <span className="block">{option.label}</span>
@@ -1072,11 +1078,11 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
   };
   return (
     <div className="p-1.5">
-      <p className="eyebrow px-2.5 pt-1 pb-1">Workflow steps</p>
-      <div className="space-y-0.5">{pipeline.map(renderOption)}</div>
+      <p className="eyebrow px-2.5 pt-1 pb-1">Client quote</p>
+      <div className="space-y-0.5">{quotePhase.map(renderOption)}</div>
       <div className="my-1.5 border-t border-line" />
-      <p className="eyebrow px-2.5 pt-0.5 pb-1">Anytime</p>
-      <div className="space-y-0.5">{anytime.map(renderOption)}</div>
+      <p className="eyebrow px-2.5 pt-0.5 pb-1">Workshop engineering</p>
+      <div className="space-y-0.5">{engineeringPhase.map(renderOption)}</div>
     </div>
   );
 }
@@ -1091,9 +1097,9 @@ function SkillMenu({ skill, onChange, imageKeyMissing }: { skill: SkillId; onCha
             <span className="flex h-4 w-4 items-center justify-center rounded-full bg-raised text-[10px] font-semibold text-muted" aria-hidden="true">
               {info.step}
             </span>
-          ) : (
+          ) : info.id === "simulation" ? (
             <Sparkles size={12} strokeWidth={2.25} className="text-muted" aria-hidden="true" />
-          )}
+          ) : null}
           {info.shortLabel}
         </span>
       }
@@ -1169,6 +1175,10 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
 
   const skillInfo = skillById(chat.skill) ?? SKILLS[0];
   const liveSimulation = useMemo(() => readSimulation(chat.messages), [chat.messages]);
+  const hasReferenceFile = useMemo(
+    () => chat.messages.some((message) => message.role === "user" && message.parts.some((part) => part.type === "file")),
+    [chat.messages],
+  );
   const hasPricedCosts = costing.extras.length > 0 || Object.keys(costing.overrides).length > 0 || design.parts.length > 0;
   const nextAction =
     !empty && !chat.busy && !chat.questionOpen && !chat.stopped && !chat.error && chat.providerReady
@@ -1179,6 +1189,7 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
           partCount: design.parts.length,
           assembled: Boolean(design.assembled),
           hasReview: Boolean(design.review),
+          hasReferenceFile,
         })
       : null;
 
@@ -1481,18 +1492,30 @@ export function ChatConversation({ above }: { above?: ReactNode }) {
             </p>
           ) : nextAction ? (
             <div className="animate-rise flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5 shadow-soft">
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className="text-xs font-medium text-ink">Next step · {skillById(nextAction.skill)?.label}</p>
                 <p className="text-xs text-muted">{nextAction.hint}</p>
               </div>
-              <button
-                type="button"
-                onClick={() => void chat.runSkill(nextAction.skill, nextAction.prompt)}
-                className="flex shrink-0 items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-85"
-              >
-                {nextAction.label}
-                <ArrowRight size={13} strokeWidth={2.25} aria-hidden="true" />
-              </button>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {nextAction.secondary && chat.imageReady ? (
+                  <button
+                    type="button"
+                    onClick={() => void chat.runSkill(nextAction.secondary!.skill, nextAction.secondary!.prompt)}
+                    className="flex items-center gap-1.5 rounded-lg border border-line-strong bg-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-panel"
+                  >
+                    <Sparkles size={12} strokeWidth={2.25} aria-hidden="true" />
+                    {nextAction.secondary.label}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void chat.runSkill(nextAction.skill, nextAction.prompt)}
+                  className="flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-85"
+                >
+                  {nextAction.label}
+                  <ArrowRight size={13} strokeWidth={2.25} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           ) : null}
           {chat.error ? (
@@ -1575,13 +1598,17 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
     const rows = Array.isArray(output.sections) ? output.sections.length : 0;
     return { label: `Quotation built · ${plural(rows, "row")}`, state: "done", action: viewPrice };
   }
-  if (name === "arrangeParts" || name === "assemble") {
+  if (name === "arrangeParts" || name === "assemble" || name === "assembleSections") {
     const problems = (output.check?.overlaps?.length ?? 0) + (output.check?.floating?.length ?? 0);
     const rejected = output.rejected?.length ?? 0;
     const placed = output.placed ?? 0;
     const notes = [`${plural(placed, "piece")} placed`, rejected ? `${rejected} not placed` : "", problems ? `${plural(problems, "fix", "fixes")} needed` : ""].filter(Boolean);
     const label = `${placed > 0 ? "Stand assembled" : "Nothing placed"} · ${notes.join(" · ")}`;
-    return { label: name === "assemble" ? withDuration(label, output.ms) : label, state: placed > 0 ? "done" : "failed", action: placed > 0 ? { label: "View 3D", onClick: () => openPanel("edit") } : undefined };
+    return {
+      label: name === "assemble" || name === "assembleSections" ? withDuration(label, output.ms) : label,
+      state: placed > 0 ? "done" : "failed",
+      action: placed > 0 ? { label: "View 3D", onClick: () => openPanel("edit") } : undefined,
+    };
   }
   if (name === "inspect") {
     const findings = output.inspection?.findings?.length ?? 0;

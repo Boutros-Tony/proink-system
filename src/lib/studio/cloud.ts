@@ -173,13 +173,23 @@ export async function loadStudio(): Promise<SavedJob[]> {
   const supabase = client();
   await loadShop();
   void pullLibrary();
+  // Fetch chat metadata + projects WITHOUT the heavy `messages` column for every historical chat.
+  // Only the active chat's messages are fetched below (and openThread fetches others on demand).
   const { data, error } = await supabase
     .from("studio_chats")
-    .select("id, title, mode, messages, run_started_at, studio_projects(id, title, client_id, client_name, source_kind, margin_percent, document, costing, simulation_path, updated_at)")
+    .select("id, title, mode, run_started_at, studio_projects(id, title, client_id, client_name, source_kind, margin_percent, document, costing, simulation_path, updated_at)")
     .order("updated_at", { ascending: false });
   if (error) throw new Error(error.message);
   const jobs = (data ?? []).flatMap((row) => readJob(row as unknown as ChatRow));
-  if (jobs.length > 0) return jobs;
+  if (jobs.length > 0) {
+    const first = jobs[0];
+    const state = await loadChatState(first.chatId);
+    if (state) {
+      first.messages = state.messages;
+      first.running = state.running;
+    }
+    return jobs;
+  }
   return [await createJob({ title: "New chat", mode: "quote", document: getBooth(), costing: getCosting() })];
 }
 
@@ -543,7 +553,7 @@ type ChatRow = {
   id: string;
   title: string;
   mode: ChatMode;
-  messages: unknown;
+  messages?: unknown;
   run_started_at: string | null;
   studio_projects: {
     id: string;

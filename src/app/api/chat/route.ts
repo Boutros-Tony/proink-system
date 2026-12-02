@@ -39,8 +39,18 @@ import { elementDraftSchema, placeElements, resolveItemId } from "@/lib/systems/
 import { bookForJob, addJobMaterial } from "@/lib/systems/modular/job-materials";
 import { addParts, editableIds, moveParts, partIds, removeParts, updateParts } from "@/lib/systems/modular/ops";
 import { applyDesignPatch } from "@/lib/systems/modular/patch";
-import { arrangeParts, checkAssembly, placementSchema } from "@/lib/systems/modular/assemble";
-import { ASSEMBLE_ONLY_TOOLS, assemblePrompt, assemblyBatchPlan, nextAssemblyBatch } from "@/lib/ai/assemble-prompt";
+import { arrangeParts, checkAssembly, placementSchema, type Placement } from "@/lib/systems/modular/assemble";
+import {
+  ASSEMBLE_ONLY_TOOLS,
+  ASSEMBLE_PARALLEL_TOOLS,
+  assemblePrompt,
+  assemblyBatchPlan,
+  buildAssemblySections,
+  masterLayoutPrompt,
+  MAX_BATCH_PIECES,
+  nextAssemblyBatch,
+  sectionWorkerPrompt,
+} from "@/lib/ai/assemble-prompt";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import { setReview } from "@/lib/systems/modular/review";
 import { applyItemEdits, buildSections } from "@/lib/systems/sections";
@@ -74,6 +84,8 @@ import {
   sanitizeDanglingToolCalls,
   SOFT_LIMIT_MS_LOCAL,
   SOFT_LIMIT_MS_PROD,
+  WORKER_BUDGET_MS_LOCAL,
+  WORKER_BUDGET_MS_PROD,
 } from "@/lib/ai/turn-continuation";
 
 export const maxDuration = 300;
@@ -86,6 +98,77 @@ const RUN_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const ASSEMBLE_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const SOFT_LIMIT_MS = LOCAL ? SOFT_LIMIT_MS_LOCAL : SOFT_LIMIT_MS_PROD;
 const HEAVY_TOOL_LIMIT_MS = LOCAL ? HEAVY_TOOL_LIMIT_MS_LOCAL : HEAVY_TOOL_LIMIT_MS_PROD;
+const WORKER_BUDGET_MS = LOCAL ? WORKER_BUDGET_MS_LOCAL : WORKER_BUDGET_MS_PROD;
+const WORKER_CALL_TIMEOUT_MS = 90_000;
+const PARALLEL_SECTION_CONCURRENCY = 6;
+
+/** Hard timeout race with a real AbortController (avoids Node 20 AbortSignal.any socket-hang bugs). */
+async function withCallTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error("Aborted"));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      throw new Error("Aborted");
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s`);
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([run(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Unconstrained tool input schemas for Gemini serving: avoids array min/max and numeric bounds
+ * that cause Gemini's constrained-decoding compiler to reject or stall ("too many states for serving").
+ * Exact numeric/corner validation still runs in TypeScript via placementSchema inside execute().
+ */
+const workerArrangeSchema = z.object({
+  pieces: z.array(
+    z.object({
+      id: z.string(),
+      x: z.number(),
+      y: z.number(),
+      z: z.number(),
+      width: z.number(),
+      height: z.number(),
+      depth: z.number(),
+      rotation: z.number().optional(),
+      tilt: z.number().optional(),
+      corner: z.string().optional(),
+    }),
+  ),
+});
+
+const assembleZonesSchema = z.object({
+  zones: z.array(
+    z.object({
+      sectionId: z.string(),
+      x: z.number(),
+      y: z.number(),
+      z: z.number(),
+      width: z.number(),
+      height: z.number(),
+      depth: z.number(),
+      note: z.string().optional(),
+    }),
+  ),
+});
 const SIDE_FACE =
   "On the side face the left edge is the front, toward the viewer, and the right edge is the back: topLeft is the top front corner, topRight the top back, bottomLeft the bottom front, bottomRight the bottom back. A chamfer's x and a hole's x run from the front edge toward the back.";
 const OUTLINE =
@@ -446,6 +529,7 @@ export async function POST(request: Request) {
   let continueTurn = false;
   const budgetReached = () => canContinue && Date.now() - startedAt >= SOFT_LIMIT_MS;
   const heavyBudgetReached = () => canContinue && Date.now() - startedAt >= HEAVY_TOOL_LIMIT_MS;
+  const workerBudgetReached = () => canContinue && Date.now() - startedAt >= WORKER_BUDGET_MS;
   const pictures = buildMode || priceMode || checkMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
   const costing = readCosting(body.costing);
@@ -902,6 +986,226 @@ export async function POST(request: Request) {
           }),
       }),
       arrangeParts: arrangeTool,
+      assembleSections: tool({
+        description:
+          "Parallel assembly for large stands. Assign each sectionId from <booth-sections> its exact non-overlapping millimeter zone (x, y, z, width, height, depth). All sections are then assembled in parallel inside their zones and checked together.",
+        inputSchema: assembleZonesSchema,
+        execute: async ({ zones }, { abortSignal }) => {
+          if (current.parts.length === 0) return { error: "There are no pieces to assemble yet." };
+          if (zones.length === 0) return { error: "Send at least one section zone." };
+          if (heavyBudgetReached()) {
+            continueTurn = true;
+            return { deferred: true, note: DEFERRED_TOOL_NOTE };
+          }
+          const sections = buildAssemblySections(current);
+          const skip = skippedAssemblyIds();
+          const zoneById = new Map(zones.map((zone) => [zone.sectionId, zone]));
+          const workItems = sections
+            .map((section) => {
+              const zone = zoneById.get(section.id);
+              const pendingParts = section.parts.filter((part) => !assembled.placed.has(part.id) && !skip.has(part.id));
+              return zone && pendingParts.length > 0 ? { section, zone, pendingParts } : null;
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          if (workItems.length === 0) {
+            return { error: "No unplaced section matched the sectionIds sent. Use the exact sectionId values from <booth-sections>." };
+          }
+          // Always use the exact model chosen in the chat. Step 1 already read the photos at the user's
+          // chosen effort and planned exact millimeter zones, so parallel workers run text-only at low
+          // effort on the same model for fast coordinate placement.
+          const workerModelId = body.model ?? "";
+          const workerResolved = resolveLanguageModel(body.provider ?? "", workerModelId, "low");
+          const workerModel = "error" in workerResolved ? resolved.model : workerResolved.model;
+          const workerOptions =
+            "error" in workerResolved
+              ? "providerOptions" in resolved
+                ? { providerOptions: resolved.providerOptions }
+                : {}
+              : "providerOptions" in workerResolved
+                ? { providerOptions: workerResolved.providerOptions }
+                : {};
+          const briefText = messages
+            .filter((message) => message.role === "user")
+            .flatMap((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])))
+            .filter((text) => text && !/^assemble the stand/i.test(text))
+            .slice(0, 4)
+            .join("\n")
+            .slice(0, 1500);
+          const workerMessages = [
+            {
+              role: "user" as const,
+              content: [
+                briefText ? `Job brief:\n${briefText}` : "",
+                "Place EVERY piece listed in <place-now> inside <your-zone> by calling arrangeParts once right now. Include every single piece id from <place-now>.",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+            },
+          ];
+          const projectId = body.projectId;
+          const workerErrors: string[] = [];
+          let totalInputTokens = 0;
+          let totalOutputTokens = 0;
+          let sectionsDone = 0;
+          let nextIndex = 0;
+          const parallelStart = Date.now();
+          console.info(
+            `[assembleSections] start ${workItems.length} sections (${workItems.reduce((s, w) => s + w.pendingParts.length, 0)} pieces, model ${body.provider}/${workerModelId} low-effort, concurrency ${Math.min(PARALLEL_SECTION_CONCURRENCY, workItems.length)})`,
+          );
+
+          function commitBatchPlacements(pieces: Placement[]) {
+            if (pieces.length === 0) return;
+            const arranged = arrangeParts(current, pieces);
+            current = arranged.document;
+            for (const id of arranged.placed) {
+              assembled.placed.add(id);
+              assembled.rejected.delete(id);
+              assembled.rejectCounts.delete(id);
+            }
+            for (const item of arranged.rejected) {
+              assembled.rejected.set(item.id, item.reason);
+              assembled.rejectCounts.set(item.id, (assembled.rejectCounts.get(item.id) ?? 0) + 1);
+            }
+            if (projectId) void saveProjectWork(projectId, current, costingNow, gate ?? undefined);
+          }
+
+          async function runWorker() {
+            while (true) {
+              const index = nextIndex;
+              if (index >= workItems.length) return;
+              nextIndex += 1;
+              if (abortSignal?.aborted || workerBudgetReached()) return;
+              const { section, zone, pendingParts } = workItems[index];
+              let sectionDoc = current;
+              const localPlacedIds = new Set<string>(
+                section.parts.filter((part) => assembled.placed.has(part.id)).map((part) => part.id),
+              );
+              const totalBatches = Math.ceil(pendingParts.length / MAX_BATCH_PIECES);
+              let finishedAllBatches = true;
+
+              for (let batchIndex = 0; batchIndex < totalBatches; batchIndex += 1) {
+                if (abortSignal?.aborted || workerBudgetReached()) {
+                  finishedAllBatches = false;
+                  break;
+                }
+                const batchStart = Date.now();
+                const batchParts = pendingParts.slice(batchIndex * MAX_BATCH_PIECES, (batchIndex + 1) * MAX_BATCH_PIECES);
+                const placedInSection = sectionDoc.parts.filter((part) => localPlacedIds.has(part.id));
+                const batchAllowed = new Set(batchParts.map((part) => part.id));
+                const batchValid: Placement[] = [];
+                let batchRejected = 0;
+                try {
+                  const sub = await withCallTimeout(
+                    (signal) =>
+                      generateText({
+                        model: workerModel,
+                        system: sectionWorkerPrompt(sectionDoc, section, zone, zones, {
+                          batchParts,
+                          batchIndex: batchIndex + 1,
+                          totalBatches,
+                          placedInSection,
+                          placedIds: localPlacedIds,
+                        }),
+                        ...workerOptions,
+                        messages: workerMessages,
+                        tools: {
+                          arrangeParts: tool({
+                            description: arrangeTool.description,
+                            inputSchema: workerArrangeSchema,
+                            execute: async ({ pieces }) => {
+                              const parsed: Placement[] = [];
+                              for (const raw of pieces) {
+                                const valid = placementSchema.safeParse(raw);
+                                if (valid.success && (batchAllowed.has(valid.data.id) || localPlacedIds.has(valid.data.id))) {
+                                  parsed.push(valid.data);
+                                }
+                              }
+                              const arranged = arrangeParts(sectionDoc, parsed);
+                              sectionDoc = arranged.document;
+                              batchRejected += arranged.rejected.length;
+                              const rejectedIds = new Set(arranged.rejected.map((item) => item.id));
+                              for (const piece of parsed) {
+                                if (!rejectedIds.has(piece.id)) batchValid.push(piece);
+                              }
+                              for (const id of arranged.placed) localPlacedIds.add(id);
+                              return { placed: arranged.placed.length, rejected: arranged.rejected };
+                            },
+                            toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
+                          }),
+                        },
+                        temperature: 0,
+                        maxRetries: 0,
+                        stopWhen: stepCountIs(1),
+                        abortSignal: signal,
+                      }),
+                    WORKER_CALL_TIMEOUT_MS,
+                    abortSignal,
+                  );
+                  totalInputTokens += sub.usage.inputTokens ?? 0;
+                  totalOutputTokens += sub.usage.outputTokens ?? 0;
+                  commitBatchPlacements(batchValid);
+                  console.info(
+                    `[assembleSections] ${section.id} batch ${batchIndex + 1}/${totalBatches}: placed ${batchValid.length}/${batchParts.length}${batchRejected ? ` (${batchRejected} rejected)` : ""} in ${((Date.now() - batchStart) / 1000).toFixed(1)}s`,
+                  );
+                } catch (error) {
+                  commitBatchPlacements(batchValid);
+                  finishedAllBatches = false;
+                  const reason = error instanceof Error ? error.message : "worker failed";
+                  console.warn(`[assembleSections] ${section.id} batch ${batchIndex + 1}/${totalBatches} failed: ${reason}`);
+                  workerErrors.push(`${section.title}: ${reason}`);
+                  break;
+                }
+              }
+              if (finishedAllBatches) sectionsDone += 1;
+            }
+          }
+
+          await Promise.all(
+            Array.from({ length: Math.min(PARALLEL_SECTION_CONCURRENCY, workItems.length) }, () => runWorker()),
+          );
+
+          if (blenderMode && assembled.placed.size > 0) await mirror();
+          console.info(
+            `[assembleSections] done ${assembled.placed.size}/${current.parts.filter((p) => !p.locked).length} pieces (${sectionsDone}/${workItems.length} sections) in ${((Date.now() - parallelStart) / 1000).toFixed(1)}s`,
+          );
+
+          const skipAfter = skippedAssemblyIds();
+          const waiting = current.parts
+            .filter((part) => !part.locked && !assembled.placed.has(part.id) && !skipAfter.has(part.id))
+            .map((part) => part.id);
+          if (waiting.length > 0 && workerBudgetReached()) continueTurn = true;
+          const toCheck =
+            waiting.length > 0
+              ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
+              : current.parts;
+          const check = checkAssembly(toCheck);
+          noteAssemblyIssues(check);
+          const spend = spendFor(body.provider ?? "", workerModelId, {
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
+          });
+          const note = [
+            `Assembled ${sectionsDone} of ${workItems.length} sections in parallel.`,
+            workerErrors.length ? `Worker notes: ${workerErrors.join("; ")}` : "",
+            sectionsDone === 0 && assembled.placed.size === 0 && workerErrors.length > 0
+              ? "All section workers failed; stop and report the error to the user instead of retrying immediately."
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return {
+            document: current,
+            placed: assembled.placed.size,
+            placedIds: [...assembled.placed],
+            rejected: [...assembled.rejected].map(([id, reason]) => ({ id, reason })),
+            waiting,
+            check,
+            note,
+            ...(spend ? { spend } : {}),
+          };
+        },
+        toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
+      }),
       assemble: tool({
         description:
           "Put the pieces together into the stand, from the attached picture and the conversation. Nothing is added, removed, or resized. Call it when the user asks to assemble, to see the stand built, or to fix how pieces sit, after the pieces exist. Send request only to say what to fix when the user's message does not say it, such as which pieces still float.",
@@ -1283,7 +1587,7 @@ export async function POST(request: Request) {
   for (const name of Object.keys(guarded)) {
     const original = guarded[name]?.execute;
     if (!original) continue;
-    const mode: GateMode = name === "assemble" || name === "inspect" ? "block" : name === "arrangeParts" ? "wait" : "plain";
+    const mode: GateMode = name === "assemble" || name === "assembleSections" || name === "inspect" ? "block" : name === "arrangeParts" ? "wait" : "plain";
     guarded[name].execute = async (input, options) => {
       const slot = timing.toolStart(name);
       let time = { waitMs: 0, runMs: 0 };
@@ -1298,7 +1602,9 @@ export async function POST(request: Request) {
         });
         const steps = readStepCount(output);
         slot.finish({ ...time, ...(steps != null ? { steps } : {}) });
-        if ((name === "assemble" || name === "inspect") && output && typeof output === "object") (output as { ms?: number }).ms = time.runMs;
+        if ((name === "assemble" || name === "assembleSections" || name === "inspect") && output && typeof output === "object") {
+          (output as { ms?: number }).ms = time.runMs;
+        }
         return output;
       } catch (error) {
         slot.finish(time);
@@ -1307,24 +1613,41 @@ export async function POST(request: Request) {
     };
   }
 
-  const assembleMaxSteps = assemblePlan?.batched ? Math.min(24, Math.max(8, assemblePlan.totalBatches + 6)) : 6;
-  function currentAssemblePrompt() {
+  const assembleSections = assembleMode && assemblePlan?.batched ? buildAssemblySections(current) : null;
+  function currentAssembleStep() {
     const skipIds = skippedAssemblyIds();
-    const batch = assemblePlan?.batched ? nextAssemblyBatch(current, assembled.placed, skipIds) : null;
-    const check = assemblePlan?.batched && !batch ? checkAssembly(current.parts) : undefined;
-    if (check) noteAssemblyIssues(check);
+    if (assembleSections) {
+      const hasUnplaced = current.parts.some((part) => !part.locked && !assembled.placed.has(part.id) && !skipIds.has(part.id));
+      if (hasUnplaced) {
+        return {
+          instructions: masterLayoutPrompt(current, assembleSections, { placedIds: assembled.placed }),
+          activeTools: ["assembleSections" as const],
+        };
+      }
+      const check = checkAssembly(current.parts);
+      noteAssemblyIssues(check);
+      return {
+        instructions: assemblePrompt(current, {
+          inspect: false,
+          placedIds: assembled.placed,
+          skipIds,
+          issuePartIds: assembled.issuePartIds,
+          check,
+        }),
+        activeTools: [...ASSEMBLE_ONLY_TOOLS],
+      };
+    }
     return {
-      batch,
       instructions: assemblePrompt(current, {
         inspect: false,
         placedIds: assembled.placed,
         skipIds,
         issuePartIds: assembled.issuePartIds,
-        ...(check ? { check } : {}),
       }),
+      activeTools: [...ASSEMBLE_ONLY_TOOLS],
     };
   }
-  const initialAssemble = assembleMode ? currentAssemblePrompt() : null;
+  const initialAssemble = assembleMode ? currentAssembleStep() : null;
   const modelLabel = [body.provider, body.model].filter(Boolean).join("/") || "unknown";
   const stream = streamText({
     model: resolved.model,
@@ -1342,38 +1665,23 @@ export async function POST(request: Request) {
     temperature: imageMode ? undefined : 0,
     ...(assembleMode && assemblePlan?.batched
       ? {
-          prepareStep: () => {
-            const next = currentAssemblePrompt();
-            return {
-              instructions: next.instructions,
-              activeTools: [...ASSEMBLE_ONLY_TOOLS],
-            };
-          },
+          prepareStep: () => currentAssembleStep(),
         }
       : {}),
     stopWhen: [
-      stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : checkMode ? 8 : priceMode ? 8 : 12),
-      ({ steps }) => {
+      stepCountIs(imageMode ? 4 : assembleMode ? 6 : checkMode ? 8 : priceMode ? 8 : 12),
+      () => {
         if (continueTurn || budgetReached()) {
           if (canContinue) continueTurn = true;
-          return true;
-        }
-        // On Vercel Hobby, hand off after each batched arrangeParts step so every 10-piece batch gets a full 300s window.
-        if (
-          !LOCAL &&
-          canContinue &&
-          assembleMode &&
-          assemblePlan?.batched &&
-          steps.at(-1)?.toolCalls.some((call) => call.toolName === "arrangeParts")
-        ) {
-          continueTurn = true;
           return true;
         }
         return false;
       },
     ],
     activeTools: assembleMode
-      ? [...ASSEMBLE_ONLY_TOOLS]
+      ? assemblePlan?.batched
+        ? [...ASSEMBLE_PARALLEL_TOOLS]
+        : [...ASSEMBLE_ONLY_TOOLS]
       : imageMode
         ? imageReady
           ? [...SIMULATION_TOOLS]
@@ -1385,7 +1693,7 @@ export async function POST(request: Request) {
             : [...CUT_LIST_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(blenderMode ? BLENDER_TOOLS : []), ...(pictures.length ? ["zoomFile" as const] : [])],
     // A reload or a closed tab does not end the reply. Only Stop does, through the chat's stop flag, or the time limit.
     abortSignal: AbortSignal.any([run ? stopper.signal : request.signal, deadline]),
-    ...(process.env.NODE_ENV === "development" ? { include: { requestBody: true } } : {}),
+    ...(process.env.NODE_ENV === "development" && process.env.AI_DEVTOOLS === "1" ? { include: { requestBody: true } } : {}),
     tools,
     onStepStart: () => {
       toolGate.reset();

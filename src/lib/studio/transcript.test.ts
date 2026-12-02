@@ -46,6 +46,29 @@ describe("chat transcript", () => {
     expect((slim[1].parts[0] as { output: { image: string } }).output.image).toBe("sb://studio-simulations/p1/sim.png");
   });
 
+  it("drops full document snapshots from stored tool outputs while keeping summaries", async () => {
+    const messages: UIMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-arrangeParts",
+            toolCallId: "t1",
+            state: "output-available",
+            input: {},
+            output: { document: { parts: [{ id: "p1" }] }, placed: 10, check: { overlaps: [], floating: [] } },
+          },
+        ],
+      },
+    ];
+    const slim = await slimTranscript(messages, {}, async () => null);
+    expect((slim[0].parts[0] as { output: Record<string, unknown> }).output).toEqual({
+      placed: 10,
+      check: { overlaps: [], floating: [] },
+    });
+  });
+
   it("sends storage links for inline files and leaves links already stored", () => {
     const messages: UIMessage[] = [
       {

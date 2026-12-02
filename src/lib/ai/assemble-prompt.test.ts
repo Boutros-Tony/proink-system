@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { createEmptyDesign } from "../systems/modular/patch";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
-import { assemblePrompt, assemblyBatchPlan, nextAssemblyBatch } from "./assemble-prompt";
+import {
+  assemblePrompt,
+  assemblyBatchPlan,
+  buildAssemblySections,
+  masterLayoutPrompt,
+  nextAssemblyBatch,
+  sectionWorkerPrompt,
+} from "./assemble-prompt";
 
 function box(id: string, name: string, group?: string, x = 0, y = 0, z = 0): ScenePart {
   return { id, name, shape: "box", x, y, z, width: 500, height: 100, depth: 500, material: "mdf", ...(group ? { group } : {}) };
@@ -12,7 +19,7 @@ function bigBooth(): DesignDocument {
   const parts: ScenePart[] = [
     ...Array.from({ length: 12 }, (_, i) => box(`rc-${i}`, `Counter part ${i}`, "item-counter")),
     ...Array.from({ length: 10 }, (_, i) => box(`pl-${i}`, `Platform panel ${i}`, "item-platform")),
-    ...Array.from({ length: 14 }, (_, i) => box(`wl-${i}`, `Back wall ${i}`, "item-back-wall")),
+    ...Array.from({ length: 24 }, (_, i) => box(`wl-${i}`, `Back wall ${i}`, "item-back-wall")),
   ];
   return {
     ...base,
@@ -25,7 +32,7 @@ function bigBooth(): DesignDocument {
   };
 }
 
-describe("assemble-prompt batching", () => {
+describe("assemble-prompt batching & parallel sections", () => {
   it("keeps small stands (<= 25 pieces) single-shot", () => {
     const doc = { ...createEmptyDesign(), parts: [box("p1", "Shelf"), box("p2", "Side")] };
     expect(assemblyBatchPlan(doc).batched).toBe(false);
@@ -33,10 +40,10 @@ describe("assemble-prompt batching", () => {
     expect(assemblePrompt(doc)).toContain("Call arrangeParts once with every piece.");
   });
 
-  it("orders platform -> walls -> counters, splits >10 piece groups, and shows only one batch in <place-now>", () => {
+  it("orders platform -> walls -> counters, splits >20 piece groups, and caps already-placed lines", () => {
     const doc = bigBooth();
-    // 10 platform (1 batch) + 14 back wall (2 slices: 10 + 4) + 12 counter (2 slices: 10 + 2) = 5 batches
-    expect(assemblyBatchPlan(doc)).toMatchObject({ batched: true, totalBatches: 5, movableCount: 36 });
+    // 10 platform (1 batch) + 24 back wall (2 slices: 20 + 4) + 12 counter (1 batch) = 4 batches
+    expect(assemblyBatchPlan(doc)).toMatchObject({ batched: true, totalBatches: 4, movableCount: 46 });
 
     const first = nextAssemblyBatch(doc, new Set());
     expect(first?.title).toBe("Platform");
@@ -44,8 +51,7 @@ describe("assemble-prompt batching", () => {
     expect(first?.remainingTitles).toEqual([
       "Back Wall (part 1 of 2)",
       "Back Wall (part 2 of 2)",
-      "Reception Counter (part 1 of 2)",
-      "Reception Counter (part 2 of 2)",
+      "Reception Counter",
     ]);
 
     const prompt1 = assemblePrompt(doc, { placedIds: new Set() });
@@ -53,28 +59,68 @@ describe("assemble-prompt batching", () => {
     expect(prompt1).not.toContain("rc-0");
     expect(prompt1).not.toContain("wl-0");
 
-    // Once Platform is placed, step 2 shows Back Wall (part 1 of 2, 10 pieces) and summarizes Platform bounds.
+    // Once Platform is placed, step 2 shows Back Wall (part 1 of 2, 20 pieces) and summarizes Platform bounds.
     const placed1 = new Set(first!.parts.map((p) => p.id));
     const prompt2 = assemblePrompt(doc, { placedIds: placed1 });
     expect(prompt2).toContain("<already-placed>");
     expect(prompt2).toContain("Platform (10 pieces)");
     expect(prompt2).toContain("wl-0");
-    expect(prompt2).not.toContain("wl-10");
-    expect(prompt2).not.toContain("rc-0");
+    expect(prompt2).not.toContain("wl-20");
 
-    // When placing Back Wall (part 2 of 2), part 1's exact placed pieces are shown under Back Wall so part 2 snaps to them.
+    // When placing Back Wall (part 2 of 2), part 1's 20 placed pieces are summarized compactly (last 12 anchors, not all 20).
     const second = nextAssemblyBatch(doc, placed1);
     const placed2 = new Set([...placed1, ...second!.parts.map((p) => p.id)]);
     const prompt3 = assemblePrompt(doc, { placedIds: placed2 });
-    expect(prompt3).toContain("wl-0");
-    expect(prompt3).toContain("already placed at");
-    expect(prompt3).toContain("wl-10");
+    expect(prompt3).toContain("Back wall (×20)");
+    expect(prompt3).toContain("Recent placed anchors (last 12):");
+    expect(prompt3).toContain("wl-20");
+    expect(prompt3).not.toContain("wl-0 ·");
 
     // Once all pieces are placed, enters final polish/inspect prompt.
     const allPlaced = new Set(doc.parts.map((p) => p.id));
     expect(nextAssemblyBatch(doc, allPlaced)).toBeNull();
     const finalPrompt = assemblePrompt(doc, { inspect: true, placedIds: allPlaced });
-    expect(finalPrompt).toContain("All 36 pieces have been placed");
+    expect(finalPrompt).toContain("All 46 pieces have been placed");
     expect(finalPrompt).toContain("Call inspect once");
+  });
+
+  it("auto-subclusters giant single-group booths into parallel sections for masterLayoutPrompt and sectionWorkerPrompt", () => {
+    const base = createEmptyDesign();
+    const parts: ScenePart[] = [
+      ...Array.from({ length: 30 }, (_, i) => box(`wb-${i}`, `Wide bay shelf ${i + 1}`, "item-display")),
+      ...Array.from({ length: 16 }, (_, i) => box(`ct-${i}`, `Center tower panel ${i + 1}`, "item-display")),
+      ...Array.from({ length: 10 }, (_, i) => box(`ec-${i}`, `End-cap trim ${i + 1}`, "item-display")),
+      box("logo-1", "Lit logo 1", "item-display"),
+    ];
+    const doc: DesignDocument = { ...base, parts, groups: { "item-display": "Display Stand" } };
+    const sections = buildAssemblySections(doc);
+    expect(sections.map((s) => s.title)).toEqual(["Wide bay", "Center tower", "End-cap", "Display Stand details"]);
+
+    const master = masterLayoutPrompt(doc, sections);
+    expect(master).toContain("assembleSections");
+    expect(master).toContain('sectionId "wide-bay"');
+    expect(master).toContain('sectionId "center-tower"');
+
+    const zones = sections.map((section, idx) => ({
+      sectionId: section.id,
+      x: idx * 1000,
+      y: 0,
+      z: 0,
+      width: 1000,
+      height: 2400,
+      depth: 900,
+    }));
+    const worker = sectionWorkerPrompt(doc, sections[0], zones[0], zones, {
+      batchParts: sections[0].parts.slice(0, 20),
+      batchIndex: 1,
+      totalBatches: 2,
+      placedInSection: [],
+      placedIds: new Set(),
+    });
+    expect(worker).toContain("<your-zone>");
+    expect(worker).toContain("Sub-batch 1 of 2");
+    expect(worker).toContain("wb-0");
+    expect(worker).not.toContain("wb-20");
+    expect(worker).not.toContain("ct-0");
   });
 });

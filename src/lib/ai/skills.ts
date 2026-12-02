@@ -6,61 +6,68 @@ import { signageSection } from "./signage";
 export const SKILL_IDS = ["pricing", "cut_list", "assemble", "check", "simulation"] as const;
 export type SkillId = (typeof SKILL_IDS)[number];
 
+export type SkillPhase = "quote" | "engineering";
+
 export type SkillInfo = {
   id: SkillId;
+  phase: SkillPhase;
   label: string;
   shortLabel: string;
   detail: string;
   placeholder: string;
   emptyHint: string;
-  /** Pipeline step number (1–4) for the main workflow; undefined for anytime skills like Simulation. */
+  /** Step number inside Workshop Engineering (1–3); undefined for Client Quote skills (Pricing / Simulation). */
   step?: number;
 };
 
 export const SKILLS: readonly SkillInfo[] = [
   {
     id: "pricing",
+    phase: "quote",
     label: "Pricing",
     shortLabel: "Pricing",
-    detail: "Fast quote & proforma — asks what is missing, no 3D drawing.",
+    detail: "Fast quote & proforma from sizes, simulation, PDF, or 3D file.",
     placeholder: "Describe the job or attach a file, and Pricing will ask what is missing.",
-    emptyHint: "Step 1 · Pricing estimates boards, fittings, labor, and builds the client quotation.",
-    step: 1,
-  },
-  {
-    id: "cut_list",
-    label: "Cut List",
-    shortLabel: "Cut List",
-    detail: "Exact mm elements, real board cutting plan, and updated costs.",
-    placeholder: "Describe the stand or attach a technical sheet to build the workshop cut list.",
-    emptyHint: "Step 2 · Cut List turns the job into exact millimeter pieces and real board sheets.",
-    step: 2,
-  },
-  {
-    id: "assemble",
-    label: "Assemble 3D",
-    shortLabel: "Assemble 3D",
-    detail: "Places verified pieces into the 3D stand (batched for large booths).",
-    placeholder: "Ask to assemble the stand or adjust how pieces sit in 3D.",
-    emptyHint: "Step 3 · Assemble 3D places your verified cut-list pieces into the 3D model.",
-    step: 3,
-  },
-  {
-    id: "check",
-    label: "Production Check",
-    shortLabel: "Check",
-    detail: "Foreman inspects the stand, asks decisions, and applies chosen fixes.",
-    placeholder: "Ask the foreman to check the stand, or focus on a specific detail.",
-    emptyHint: "Step 4 · Production Check inspects the assembled stand before Technical PDF & DXF export.",
-    step: 4,
+    emptyHint: "Client Quote · Pricing estimates boards, fittings, labor, and builds the client quotation.",
   },
   {
     id: "simulation",
+    phase: "quote",
     label: "Simulation",
     shortLabel: "Simulation",
-    detail: "Generate or edit a photoreal stand render at any stage.",
+    detail: "Generate or edit a photoreal stand render to send with the quote.",
     placeholder: "Describe the booth or stand to visualize, or ask for a change to the simulation.",
-    emptyHint: "Anytime · Simulation creates a photoreal render you can price and engineer right after.",
+    emptyHint: "Client Quote · Simulation creates a photoreal render you can price and engineer right after.",
+  },
+  {
+    id: "cut_list",
+    phase: "engineering",
+    label: "Cut List",
+    shortLabel: "Cut List",
+    detail: "Exact mm elements, real board cutting sheets, and updated costs.",
+    placeholder: "Describe the stand or attach a technical sheet to build the workshop cut list.",
+    emptyHint: "Engineering 1 · Cut List turns the approved job into exact millimeter panels and CNC board sheets.",
+    step: 1,
+  },
+  {
+    id: "assemble",
+    phase: "engineering",
+    label: "Assemble 3D",
+    shortLabel: "Assemble 3D",
+    detail: "Places all cut-list pieces into 3D (parallel fast assembly for big booths).",
+    placeholder: "Ask to assemble the stand or adjust how pieces sit in 3D.",
+    emptyHint: "Engineering 2 · Assemble 3D places every verified cut-list piece into the 3D stand.",
+    step: 2,
+  },
+  {
+    id: "check",
+    phase: "engineering",
+    label: "Production Check",
+    shortLabel: "Check",
+    detail: "Foreman inspects the stand, asks decisions, and unlocks PDF & DXF.",
+    placeholder: "Ask the foreman to check the stand, or focus on a specific detail.",
+    emptyHint: "Engineering 3 · Production Check inspects the assembled stand before Technical PDF & DXF export.",
+    step: 3,
   },
 ] as const;
 
@@ -98,10 +105,13 @@ export type NextSkillAction = {
   label: string;
   hint: string;
   prompt: string;
+  /** Optional parallel/pre-approval alternative (e.g. Generate simulation alongside Build Cut List after Pricing). */
+  secondary?: Omit<NextSkillAction, "secondary">;
 };
 
 /**
  * Suggest the natural next workshop step after a turn finishes.
+ * Supports all 3 entry paths (brief/sizes only, client simulation, or technical/3D file).
  * Users can always ignore it or pick any skill directly from the composer dropdown.
  */
 export function nextSkillAction(input: {
@@ -111,6 +121,8 @@ export function nextSkillAction(input: {
   partCount: number;
   assembled: boolean;
   hasReview: boolean;
+  /** True when the user attached a reference image/PDF/3D file, so a new simulation is optional. */
+  hasReferenceFile?: boolean;
 }): NextSkillAction | null {
   if (input.skill === "simulation" && input.hasSimulation && !input.hasPricedCosts && input.partCount === 0) {
     return {
@@ -121,12 +133,25 @@ export function nextSkillAction(input: {
     };
   }
   if (input.skill === "pricing" && input.hasPricedCosts && input.partCount === 0) {
+    const offerSimulation = !input.hasSimulation && !input.hasReferenceFile;
     return {
       skill: "cut_list",
-      label: "Continue to Cut List",
-      hint: "Turn this priced job into exact millimeter elements and board layouts",
+      label: "Client approved · Cut List",
+      hint: offerSimulation
+        ? "Generate a simulation photo for the client, or start workshop engineering once approved"
+        : "Turn this approved quote into exact millimeter panels and CNC board sheets",
       prompt:
         "Turn this priced job into the workshop cut list with exact millimeter elements, boards, and any missing costs. Keep the confirmed details and existing costs from earlier in this chat.",
+      ...(offerSimulation
+        ? {
+            secondary: {
+              skill: "simulation" as const,
+              label: "Generate simulation",
+              hint: "Create a photoreal render to send with the quote",
+              prompt: "Generate a photoreal exhibition-stand simulation matching the job sizes, layout, materials, and finishes priced above.",
+            },
+          }
+        : {}),
     };
   }
   if (input.skill === "cut_list" && input.partCount > 0 && !input.assembled) {

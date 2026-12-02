@@ -20,9 +20,13 @@ export const SOFT_LIMIT_MS_PROD = 120_000;
  */
 export const HEAVY_TOOL_LIMIT_MS_PROD = 60_000;
 
+/** Soft checkpoint for parallel assembly workers inside one Vercel request (~180s leaves >100s headroom before 285s). */
+export const WORKER_BUDGET_MS_PROD = 180_000;
+
 export const RUN_LIMIT_MS_LOCAL = 20 * 60_000;
 export const SOFT_LIMIT_MS_LOCAL = 18 * 60_000;
 export const HEAVY_TOOL_LIMIT_MS_LOCAL = 18 * 60_000;
+export const WORKER_BUDGET_MS_LOCAL = 180_000;
 
 export const DEFERRED_TOOL_NOTE =
   "This request reached its time checkpoint before running this tool. The next request is starting automatically — call this tool immediately to continue.";
@@ -123,7 +127,7 @@ export function placedIdsFromTrailingAssembly(messages: UIMessage[]): Set<string
       for (const piece of input?.pieces ?? []) {
         if (typeof piece?.id === "string" && !rejected.has(piece.id)) placed.add(piece.id);
       }
-    } else if (name === "assemble") {
+    } else if (name === "assemble" || name === "assembleSections") {
       const output = part.output as { placedIds?: unknown } | undefined;
       if (Array.isArray(output?.placedIds)) {
         for (const id of output.placedIds) {

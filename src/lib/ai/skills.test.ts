@@ -15,16 +15,29 @@ describe("skills workflow", () => {
       })?.skill,
     ).toBe("pricing");
 
-    expect(
-      nextSkillAction({
-        skill: "pricing",
-        hasSimulation: false,
-        hasPricedCosts: true,
-        partCount: 0,
-        assembled: false,
-        hasReview: false,
-      })?.skill,
-    ).toBe("cut_list");
+    const afterPricingNoFile = nextSkillAction({
+      skill: "pricing",
+      hasSimulation: false,
+      hasPricedCosts: true,
+      partCount: 0,
+      assembled: false,
+      hasReview: false,
+      hasReferenceFile: false,
+    });
+    expect(afterPricingNoFile?.skill).toBe("cut_list");
+    expect(afterPricingNoFile?.secondary?.skill).toBe("simulation");
+
+    const afterPricingWithFile = nextSkillAction({
+      skill: "pricing",
+      hasSimulation: false,
+      hasPricedCosts: true,
+      partCount: 0,
+      assembled: false,
+      hasReview: false,
+      hasReferenceFile: true,
+    });
+    expect(afterPricingWithFile?.skill).toBe("cut_list");
+    expect(afterPricingWithFile?.secondary).toBeUndefined();
 
     expect(
       nextSkillAction({

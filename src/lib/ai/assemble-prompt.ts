@@ -2,15 +2,21 @@ import { bendProfile, partBounds, unionBounds } from "../systems/modular/geometr
 import { roundNote } from "../systems/modular/round";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
 
-/** Assembly-only tools (used by Step 3: Assemble 3D skill). */
+/** Assembly-only tools for small stands (≤ 25 pieces, single-shot). */
 export const ASSEMBLE_ONLY_TOOLS = ["arrangeParts"] as const;
+/** Assembly tools for large stands (> 25 pieces): parallel zone assembly + targeted clash fixes. */
+export const ASSEMBLE_PARALLEL_TOOLS = ["assembleSections", "arrangeParts"] as const;
 /** Assembly + inspect tools (kept for backward compatibility). */
 export const ASSEMBLE_TOOLS = ["arrangeParts", "inspect"] as const;
 
-/** Above this many movable pieces, feed one small batch at a time via prepareStep to prevent thinking loops. */
+/** Above this many movable pieces, use parallel section assembly to keep large booths under ~2 minutes. */
 export const BATCHED_ASSEMBLY_THRESHOLD = 25;
-/** Split any group into slices of at most this many pieces (~60–100s per batch on high effort). */
-const MAX_BATCH_PIECES = 10;
+/** Max pieces per single arrangeParts call inside a section worker (fast ~25–45s per call). */
+export const MAX_BATCH_PIECES = 20;
+/** Any single group larger than this is auto-subclustered by piece name prefix so workers stay fast and parallel. */
+const SUBCLUSTER_THRESHOLD = 35;
+/** Cap exact already-placed piece lines inside a group so prompts never bloat to 100+ lines. */
+const MAX_EXACT_PLACED_LINES = 12;
 
 const mm = (value: number) => Math.round(value);
 
@@ -133,7 +139,156 @@ export function nextAssemblyBatch(
   return null;
 }
 
-/** Compact bounding-box summary of already-placed item groups, plus exact placed pieces from the current group if it was split. */
+export type AssemblySection = {
+  id: string;
+  title: string;
+  parts: ScenePart[];
+  /** Compact summary of piece types inside this section (for the master layout planner). */
+  summary: string;
+};
+
+export type SectionZone = {
+  sectionId: string;
+  x: number;
+  y: number;
+  z: number;
+  width: number;
+  height: number;
+  depth: number;
+  note?: string;
+};
+
+function basePieceName(name: string): string {
+  return name.replace(/\s*#?\d+\s*$/, "").trim() || name;
+}
+
+function sectionPrefix(name: string): string {
+  const clean = basePieceName(name).replace(/\([^)]*\)/g, "").trim();
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "General";
+  if (words[0].includes("-") || words.length === 1) return words[0];
+  return `${words[0]} ${words[1]}`;
+}
+
+function summarizeParts(parts: ScenePart[]): string {
+  const counts = new Map<string, { label: string; count: number; size: string }>();
+  for (const part of parts) {
+    const label = basePieceName(part.name);
+    const key = label.toLowerCase();
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      const depth = part.shape === "cylinder" ? part.width : part.depth;
+      counts.set(key, {
+        label,
+        count: 1,
+        size: `${mm(part.width)}×${mm(part.height)}×${mm(depth)}`,
+      });
+    }
+  }
+  const top = [...counts.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8)
+    .map((item) => `${item.label} ×${item.count} (${item.size})`);
+  const extra = counts.size > 8 ? ` + ${counts.size - 8} more types` : "";
+  return top.join("; ") + extra;
+}
+
+function slugId(text: string, used: Set<string>): string {
+  const base =
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "section";
+  let id = base;
+  let n = 2;
+  while (used.has(id)) {
+    id = `${base}-${n}`;
+    n += 1;
+  }
+  used.add(id);
+  return id;
+}
+
+/**
+ * Partition movable pieces into logical sub-assembly sections so large booths can be assembled in parallel.
+ * Groups with > 35 pieces are automatically sub-clustered by name prefix (e.g. "Wide bay", "Center tower", "End-cap").
+ */
+export function buildAssemblySections(document: DesignDocument): AssemblySection[] {
+  const movable = document.parts.filter((part) => !part.locked);
+  const byGroup = new Map<string, { title: string; order: number; parts: ScenePart[] }>();
+  let order = 0;
+  for (const part of movable) {
+    const key = part.group ?? "";
+    const existing = byGroup.get(key);
+    if (existing) {
+      existing.parts.push(part);
+    } else {
+      const title = part.group ? (document.groups?.[part.group] ?? part.group) : "Stand";
+      byGroup.set(key, { title, order: order++, parts: [part] });
+    }
+  }
+  const orderedGroups = [...byGroup.values()].sort((a, b) => groupPriority(a.title) - groupPriority(b.title) || a.order - b.order);
+  const usedIds = new Set<string>();
+  const sections: AssemblySection[] = [];
+
+  for (const group of orderedGroups) {
+    if (group.parts.length <= SUBCLUSTER_THRESHOLD) {
+      sections.push({
+        id: slugId(group.title, usedIds),
+        title: group.title,
+        parts: group.parts,
+        summary: summarizeParts(group.parts),
+      });
+      continue;
+    }
+    const clusters = new Map<string, { title: string; parts: ScenePart[] }>();
+    for (const part of group.parts) {
+      const prefix = sectionPrefix(part.name);
+      const key = prefix.toLowerCase();
+      const existing = clusters.get(key);
+      if (existing) existing.parts.push(part);
+      else clusters.set(key, { title: prefix, parts: [part] });
+    }
+    const major: { title: string; parts: ScenePart[] }[] = [];
+    const leftover: ScenePart[] = [];
+    for (const cluster of clusters.values()) {
+      if (cluster.parts.length >= 4) major.push(cluster);
+      else leftover.push(...cluster.parts);
+    }
+    if (major.length <= 1) {
+      sections.push({
+        id: slugId(group.title, usedIds),
+        title: group.title,
+        parts: group.parts,
+        summary: summarizeParts(group.parts),
+      });
+      continue;
+    }
+    major.sort((a, b) => groupPriority(a.title) - groupPriority(b.title) || b.parts.length - a.parts.length);
+    for (const cluster of major) {
+      sections.push({
+        id: slugId(cluster.title, usedIds),
+        title: cluster.title,
+        parts: cluster.parts,
+        summary: summarizeParts(cluster.parts),
+      });
+    }
+    if (leftover.length > 0) {
+      const title = `${group.title} details`;
+      sections.push({
+        id: slugId(title, usedIds),
+        title,
+        parts: leftover,
+        summary: summarizeParts(leftover),
+      });
+    }
+  }
+  return sections;
+}
+
+/** Compact cluster + recent-piece summary of already-placed parts. Never dumps 100+ raw piece coordinates. */
 function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<string>, activeGroup?: string): string[] {
   const placedParts = document.parts.filter((part) => part.locked || placedIds.has(part.id));
   if (placedParts.length === 0) return [];
@@ -152,30 +307,39 @@ function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<str
       `- ${group.title} (${group.parts.length} pieces): X ${mm(box.minX)}..${mm(box.maxX)}, Y ${mm(box.minY)}..${mm(box.maxY)}, Z ${mm(box.minZ)}..${mm(box.maxZ)}`,
     );
     if (activeGroup !== undefined && group.key === activeGroup) {
-      for (const part of group.parts) {
-        lines.push(`  ${pieceLine(part, document, placedIds)}`);
+      if (group.parts.length <= MAX_EXACT_PLACED_LINES) {
+        for (const part of group.parts) {
+          lines.push(`  ${pieceLine(part, document, placedIds)}`);
+        }
+      } else {
+        // Summarize by piece family + show only the last few pieces so the prompt stays compact at 100+ pieces.
+        const families = new Map<string, { name: string; parts: ScenePart[] }>();
+        for (const part of group.parts) {
+          const name = basePieceName(part.name);
+          const key = name.toLowerCase();
+          const existing = families.get(key);
+          if (existing) existing.parts.push(part);
+          else families.set(key, { name, parts: [part] });
+        }
+        for (const family of families.values()) {
+          const fbox = unionBounds(family.parts);
+          if (!fbox) continue;
+          lines.push(
+            `  · ${family.name} (×${family.parts.length}): X ${mm(fbox.minX)}..${mm(fbox.maxX)}, Y ${mm(fbox.minY)}..${mm(fbox.maxY)}, Z ${mm(fbox.minZ)}..${mm(fbox.maxZ)}`,
+          );
+        }
+        const recent = group.parts.slice(-MAX_EXACT_PLACED_LINES);
+        lines.push(`  Recent placed anchors (last ${recent.length}):`);
+        for (const part of recent) {
+          lines.push(`  ${pieceLine(part, document, placedIds)}`);
+        }
       }
     }
   }
   return lines;
 }
 
-/** `inspect` adds the production check after the pieces are placed, for the Assemble button. */
-export function assemblePrompt(
-  document: DesignDocument,
-  options: {
-    inspect?: boolean;
-    placedIds?: ReadonlySet<string>;
-    skipIds?: ReadonlySet<string>;
-    issuePartIds?: ReadonlySet<string>;
-    check?: { overlaps: string[]; floating: string[] };
-  } = {},
-) {
-  const placedIds = options.placedIds ?? new Set<string>();
-  const plan = assemblyBatchPlan(document);
-  const batch = plan.batched ? nextAssemblyBatch(document, placedIds, options.skipIds) : null;
-
-  const sharedRules = `You assemble a stand from pieces that are already cut and priced. You decide where each piece goes and which way it faces. You never add, remove, or resize a piece, and you never mention a price.
+const SHARED_ASSEMBLY_RULES = `You assemble a stand from pieces that are already cut and priced. You decide where each piece goes and which way it faces. You never add, remove, or resize a piece, and you never mention a price.
 
 <axes>
 Millimeters. The origin is the back-left floor corner. +X is to the right, +Y is up, +Z is toward the viewer. x, y, z is the piece's minimum corner. width runs along X, height along Y, depth along Z.
@@ -201,6 +365,128 @@ To turn a box, send its same three sizes in a different order. The board it is c
 - When the pieces belong to different items that are separate units, stand them side by side with a 500 mm gap. When the items belong to one booth or stand (platform, walls, counters, fixtures), put them together as one booth according to the picture.
 </how-a-display-goes-together>`;
 
+/**
+ * Step 1 prompt for large stands (> 25 pieces): assigns exact non-overlapping millimeter zones
+ * so all sections assemble in parallel via assembleSections.
+ */
+export function masterLayoutPrompt(
+  document: DesignDocument,
+  sections: AssemblySection[],
+  options: { placedIds?: ReadonlySet<string> } = {},
+) {
+  const placedIds = options.placedIds ?? new Set<string>();
+  const remaining = sections
+    .map((section) => ({
+      ...section,
+      pendingCount: section.parts.filter((part) => !placedIds.has(part.id)).length,
+    }))
+    .filter((section) => section.pendingCount > 0);
+  const already = placedSummaryLines(document, placedIds);
+  const hasFrame = document.walls.some((wall) => wall.bays.length > 0);
+  const frameLine = hasFrame
+    ? `Modular booth frame: ${mm(document.envelope.width)} wide (X) × ${mm(document.envelope.depth)} deep (Z) × ${mm(document.envelope.height)} high (Y).\n`
+    : "";
+  const sectionLines = remaining.map(
+    (section) => `- sectionId "${section.id}" · ${section.title} (${section.pendingCount} pieces): ${section.summary}`,
+  );
+  return `${SHARED_ASSEMBLY_RULES}
+
+<booth-sections>
+${frameLine}This stand has ${remaining.reduce((sum, s) => sum + s.pendingCount, 0)} pieces to place across ${remaining.length} sections. They will be assembled in parallel inside the exact zones you assign:
+${sectionLines.join("\n")}
+</booth-sections>
+${already.length ? `\n<already-placed>\n${already.join("\n")}\n</already-placed>\n` : ""}
+<the-ask>
+1. Look at the photo and the user's messages to work out the exact millimeter bounding box (x, y, z, width, height, depth) for EVERY section in <booth-sections>.
+2. Adjacent sections that join flush must share exact boundary coordinates (e.g. section A ends at x + width = 1650 and section B starts at x = 1650) with zero overlap. Floor/platform sits at y = 0, and sections standing on a platform start at y = platform height.
+3. Keep your thinking short and focused only on the zone coordinates. Call assembleSections ONCE right now with one zone entry for every sectionId listed above. Include a brief note per zone explaining how it faces and how repeated bays/parts split across the zone.
+</the-ask>`;
+}
+
+/**
+ * Focused prompt for one parallel section worker placing its own pieces inside its assigned millimeter zone.
+ */
+export function sectionWorkerPrompt(
+  document: DesignDocument,
+  section: AssemblySection,
+  zone: SectionZone,
+  allZones: SectionZone[],
+  options: {
+    batchParts: ScenePart[];
+    batchIndex: number;
+    totalBatches: number;
+    placedInSection: ScenePart[];
+    placedIds: ReadonlySet<string>;
+  },
+) {
+  const otherZones = allZones
+    .filter((item) => item.sectionId !== zone.sectionId)
+    .map(
+      (item) =>
+        `- ${item.sectionId}: X ${mm(item.x)}..${mm(item.x + item.width)}, Y ${mm(item.y)}..${mm(item.y + item.height)}, Z ${mm(item.z)}..${mm(item.z + item.depth)}${item.note ? ` (${item.note})` : ""}`,
+    );
+  const placedLines: string[] = [];
+  if (options.placedInSection.length > 0) {
+    if (options.placedInSection.length <= MAX_EXACT_PLACED_LINES) {
+      for (const part of options.placedInSection) placedLines.push(pieceLine(part, document, options.placedIds));
+    } else {
+      const families = new Map<string, { name: string; parts: ScenePart[] }>();
+      for (const part of options.placedInSection) {
+        const name = basePieceName(part.name);
+        const key = name.toLowerCase();
+        const existing = families.get(key);
+        if (existing) existing.parts.push(part);
+        else families.set(key, { name, parts: [part] });
+      }
+      for (const family of families.values()) {
+        const box = unionBounds(family.parts);
+        if (!box) continue;
+        placedLines.push(
+          `- ${family.name} (×${family.parts.length}): X ${mm(box.minX)}..${mm(box.maxX)}, Y ${mm(box.minY)}..${mm(box.maxY)}, Z ${mm(box.minZ)}..${mm(box.maxZ)}`,
+        );
+      }
+      const recent = options.placedInSection.slice(-MAX_EXACT_PLACED_LINES);
+      placedLines.push(`Recent placed anchors (last ${recent.length}):`);
+      for (const part of recent) placedLines.push(pieceLine(part, document, options.placedIds));
+    }
+  }
+  const batchHeader =
+    options.totalBatches > 1
+      ? `Sub-batch ${options.batchIndex} of ${options.totalBatches} inside "${section.title}" (${options.batchParts.length} pieces now).`
+      : `Section "${section.title}" (${options.batchParts.length} pieces).`;
+  return `${SHARED_ASSEMBLY_RULES}
+
+<your-zone>
+${batchHeader}
+Assigned millimeter zone: X ${mm(zone.x)}..${mm(zone.x + zone.width)} (width ${mm(zone.width)}), Y ${mm(zone.y)}..${mm(zone.y + zone.height)} (height ${mm(zone.height)}), Z ${mm(zone.z)}..${mm(zone.z + zone.depth)} (depth ${mm(zone.depth)}).
+${zone.note ? `Layout note: ${zone.note}` : ""}
+Keep every piece inside this zone so it meets neighboring sections cleanly with zero overlap.
+</your-zone>
+${otherZones.length ? `\n<neighboring-zones>\n${otherZones.join("\n")}\n</neighboring-zones>\n` : ""}${placedLines.length ? `\n<already-placed-in-section>\n${placedLines.join("\n")}\n</already-placed-in-section>\n` : ""}
+<place-now>
+${pieceLines(options.batchParts, document).join("\n")}
+</place-now>
+
+<the-ask>
+Call arrangeParts ONCE right now with EVERY SINGLE ONE of the ${options.batchParts.length} piece ids listed in <place-now> (do not skip any id). Position every piece cleanly inside <your-zone> with zero overlaps and nothing floating.
+</the-ask>`;
+}
+
+/** `inspect` adds the production check after the pieces are placed, for the Assemble button. */
+export function assemblePrompt(
+  document: DesignDocument,
+  options: {
+    inspect?: boolean;
+    placedIds?: ReadonlySet<string>;
+    skipIds?: ReadonlySet<string>;
+    issuePartIds?: ReadonlySet<string>;
+    check?: { overlaps: string[]; floating: string[] };
+  } = {},
+) {
+  const placedIds = options.placedIds ?? new Set<string>();
+  const plan = assemblyBatchPlan(document);
+  const batch = plan.batched ? nextAssemblyBatch(document, placedIds, options.skipIds) : null;
+
   // Batched mode — placing ONE focused item batch right now so the model never loops over 100+ pieces at once.
   if (batch) {
     const activeGroup = batch.parts[0]?.group ?? "";
@@ -213,7 +499,7 @@ To turn a box, send its same three sizes in a different order. The board it is c
       batch.remainingTitles.length > 0
         ? `Upcoming batches after this step: ${batch.remainingTitles.join(", ")}. They will be given one by one in later steps — do NOT plan them now.`
         : "This is the final batch of pieces.";
-    return `${sharedRules}
+    return `${SHARED_ASSEMBLY_RULES}
 
 <booth-context>
 ${frameLine}Batch ${batch.index} of ${batch.totalBatches}: "${batch.title}" (${batch.parts.length} pieces to place in this step).
@@ -245,7 +531,7 @@ ${pieceLines(batch.parts, document).join("\n")}
     const checkBlock = options.check
       ? `\n<assembly-check>\n${problems.length ? problems.map((line) => `- ${line}`).join("\n") : "No piece passes through another and nothing floats."}\n</assembly-check>\n`
       : "";
-    return `${sharedRules}
+    return `${SHARED_ASSEMBLY_RULES}
 
 <already-placed>
 All ${plan.movableCount} pieces have been placed:
@@ -264,7 +550,7 @@ ${
   }
 
   // Small stand (≤ 25 pieces) — single-shot assembly, unchanged.
-  return `${sharedRules}
+  return `${SHARED_ASSEMBLY_RULES}
 
 <pieces>
 ${pieceLines(document.parts, document, placedIds).join("\n")}
