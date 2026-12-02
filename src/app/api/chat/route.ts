@@ -222,21 +222,52 @@ function briefAssembly(output: unknown) {
 /**
  * Assembly reads what the user wrote and the latest sheet they attached, nothing else.
  * Earlier replies and tool results are left out: the pieces are in the system prompt.
- * When continuing a standalone Assemble run across requests, keep the trailing assistant step so it picks up where it left off.
+ * When continuing a standalone Assemble run across requests:
+ * - For batched stands, drop old reasoning and prior arrangeParts batches (the system prompt's
+ *   <already-placed> and <assembly-check> already carry exact positions), keeping only a finished
+ *   inspect output if present so the final summary does not re-run inspect.
+ * - For small stands, keep the slimmed trailing assistant step.
  */
-function assemblyHistory(messages: UIMessage[], keepContinuation = false): UIMessage[] {
+function assemblyHistory(messages: UIMessage[], options: { keepContinuation?: boolean; batched?: boolean } = {}): UIMessage[] {
   const users = messages.filter((message) => message.role === "user");
   const withFile = users.findLast((message) => message.parts.some((part) => part.type === "file"));
-  const base = users.map((message) => ({
-    ...message,
-    parts: message.parts.filter((part) => part.type === "text" || (part.type === "file" && message === withFile)),
-  }));
-  if (!keepContinuation) return base;
-  const last = messages.at(-1);
-  if (last?.role === "assistant" && last.parts.some((part) => isToolUIPart(part) && part.state === "output-available")) {
-    return [...base, slimQuoteHistory([last])[0]];
+  // Deduplicate repeated "Assemble the stand..." retries so older failed attempts do not clutter context.
+  let seenAssembleText = false;
+  const dedupedUsers: UIMessage[] = [];
+  for (let index = users.length - 1; index >= 0; index -= 1) {
+    const message = users[index];
+    const isPlainAssemble =
+      message !== withFile &&
+      message.parts.every((part) => part.type === "text") &&
+      message.parts.map((part) => (part.type === "text" ? part.text.trim() : "")).join("") === "Assemble the stand from the priced pieces.";
+    if (isPlainAssemble) {
+      if (seenAssembleText) continue;
+      seenAssembleText = true;
+    }
+    dedupedUsers.unshift({
+      ...message,
+      parts: message.parts.filter((part) => part.type === "text" || (part.type === "file" && message === withFile)),
+    });
   }
-  return base;
+  if (!options.keepContinuation) return dedupedUsers;
+  const last = messages.at(-1);
+  if (last?.role !== "assistant") return dedupedUsers;
+  if (options.batched) {
+    // Keep only a completed inspect result so a continuation right after inspect writes the summary instead of re-running it.
+    const inspectParts = last.parts.filter(
+      (part) =>
+        isToolUIPart(part) &&
+        part.state === "output-available" &&
+        part.type === "tool-inspect" &&
+        !(part.output && typeof part.output === "object" && (part.output as { deferred?: unknown }).deferred === true),
+    );
+    if (inspectParts.length === 0) return dedupedUsers;
+    return [...dedupedUsers, slimQuoteHistory([{ ...last, parts: inspectParts }])[0]];
+  }
+  if (last.parts.some((part) => isToolUIPart(part) && part.state === "output-available")) {
+    return [...dedupedUsers, slimQuoteHistory([last])[0]];
+  }
+  return dedupedUsers;
 }
 
 /** Drop designs already stored in the chat before a quote request. The saved chat is not changed. */
@@ -829,20 +860,32 @@ export async function POST(request: Request) {
               },
               ...(plan.batched
                 ? {
-                    prepareStep: () => ({
-                      instructions: assemblePrompt(current, {
-                        placedIds: assembled.placed,
-                        skipIds: skippedAssemblyIds(),
-                        issuePartIds: assembled.issuePartIds,
-                      }),
-                    }),
+                    prepareStep: () => {
+                      const skipIds = skippedAssemblyIds();
+                      const batch = nextAssemblyBatch(current, assembled.placed, skipIds);
+                      const check = !batch ? checkAssembly(current.parts) : undefined;
+                      if (check) noteAssemblyIssues(check);
+                      return {
+                        instructions: assemblePrompt(current, {
+                          placedIds: assembled.placed,
+                          skipIds,
+                          issuePartIds: assembled.issuePartIds,
+                          ...(check ? { check } : {}),
+                        }),
+                      };
+                    },
                   }
                 : {}),
               temperature: 0,
               stopWhen: [
-                stepCountIs(plan.batched ? Math.min(18, Math.max(6, plan.totalBatches + 4)) : 4),
-                () => {
+                stepCountIs(plan.batched ? Math.min(24, Math.max(6, plan.totalBatches + 4)) : 4),
+                ({ steps }) => {
                   if (budgetReached()) {
+                    continueTurn = true;
+                    return true;
+                  }
+                  // On Vercel Hobby, give every large-stand batch its own fresh 300s request instead of stacking batches.
+                  if (!LOCAL && canContinue && plan.batched && steps.length >= 1) {
                     continueTurn = true;
                     return true;
                   }
@@ -1120,7 +1163,12 @@ export async function POST(request: Request) {
   }
   arrangeForAssembly = tools.arrangeParts.execute as never;
 
-  const rawOutgoing = assembleMode ? assemblyHistory(messages, true) : buildMode || priceMode ? slimQuoteHistory(withMentions(messages)) : withMentions(messages);
+  const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
+  const rawOutgoing = assembleMode
+    ? assemblyHistory(messages, { keepContinuation: true, batched: assemblePlan?.batched === true })
+    : buildMode || priceMode
+      ? slimQuoteHistory(withMentions(messages))
+      : withMentions(messages);
   const outgoing = sanitizeDanglingToolCalls(rawOutgoing);
   if (buildMode) {
     const brief = ({ output }: { output: unknown }) => ({ type: "text" as const, value: briefQuoteResult(output) });
@@ -1180,13 +1228,29 @@ export async function POST(request: Request) {
     };
   }
 
-  const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
   const assembleMaxSteps = assemblePlan?.batched ? Math.min(24, Math.max(8, assemblePlan.totalBatches + 6)) : 6;
+  function currentAssemblePrompt() {
+    const skipIds = skippedAssemblyIds();
+    const batch = assemblePlan?.batched ? nextAssemblyBatch(current, assembled.placed, skipIds) : null;
+    const check = assemblePlan?.batched && !batch ? checkAssembly(current.parts) : undefined;
+    if (check) noteAssemblyIssues(check);
+    return {
+      batch,
+      instructions: assemblePrompt(current, {
+        inspect: true,
+        placedIds: assembled.placed,
+        skipIds,
+        issuePartIds: assembled.issuePartIds,
+        ...(check ? { check } : {}),
+      }),
+    };
+  }
+  const initialAssemble = assembleMode ? currentAssemblePrompt() : null;
   const modelLabel = [body.provider, body.model].filter(Boolean).join("/") || "unknown";
   const stream = streamText({
     model: resolved.model,
-    system: assembleMode
-      ? assemblePrompt(current, { inspect: true, placedIds: assembled.placed, skipIds: skippedAssemblyIds(), issuePartIds: assembled.issuePartIds })
+    system: initialAssemble
+      ? initialAssemble.instructions
       : imageMode
         ? imagePrompt(current)
         : priceMode
@@ -1198,26 +1262,31 @@ export async function POST(request: Request) {
     ...(assembleMode && assemblePlan?.batched
       ? {
           prepareStep: () => {
-            const skipIds = skippedAssemblyIds();
-            const batch = nextAssemblyBatch(current, assembled.placed, skipIds);
+            const next = currentAssemblePrompt();
             return {
-              instructions: assemblePrompt(current, {
-                inspect: true,
-                placedIds: assembled.placed,
-                skipIds,
-                issuePartIds: assembled.issuePartIds,
-              }),
+              instructions: next.instructions,
               // Lock out inspect while batches are still unplaced so each step stays focused on one arrangeParts call.
-              activeTools: batch ? ["arrangeParts"] : [...ASSEMBLE_TOOLS],
+              activeTools: next.batch ? ["arrangeParts"] : [...ASSEMBLE_TOOLS],
             };
           },
         }
       : {}),
     stopWhen: [
       stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : priceMode ? 8 : 20),
-      () => {
+      ({ steps }) => {
         if (continueTurn || budgetReached()) {
           if (canContinue) continueTurn = true;
+          return true;
+        }
+        // On Vercel Hobby, hand off after each batched arrangeParts step so every 10-piece batch gets a full 300s window.
+        if (
+          !LOCAL &&
+          canContinue &&
+          assembleMode &&
+          assemblePlan?.batched &&
+          steps.at(-1)?.toolCalls.some((call) => call.toolName === "arrangeParts")
+        ) {
+          continueTurn = true;
           return true;
         }
         return false;

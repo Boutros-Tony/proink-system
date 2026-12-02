@@ -5,10 +5,10 @@ import type { DesignDocument, ScenePart } from "../systems/modular/schema";
 /** Assembly only moves and turns priced pieces, so it is the only tool the model gets. */
 export const ASSEMBLE_TOOLS = ["arrangeParts", "inspect"] as const;
 
-/** Above this many movable pieces, feed one item batch at a time via prepareStep to prevent thinking loops. */
+/** Above this many movable pieces, feed one small batch at a time via prepareStep to prevent thinking loops. */
 export const BATCHED_ASSEMBLY_THRESHOLD = 25;
-/** Split any single oversized group into slices of at most this many pieces. */
-const MAX_BATCH_PIECES = 20;
+/** Split any group into slices of at most this many pieces (~60–100s per batch on high effort). */
+const MAX_BATCH_PIECES = 10;
 
 const mm = (value: number) => Math.round(value);
 
@@ -131,16 +131,16 @@ export function nextAssemblyBatch(
   return null;
 }
 
-/** Compact bounding-box summary of already-placed item groups so the next batch aligns flush without re-listing 100 pieces. */
-function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<string>): string[] {
+/** Compact bounding-box summary of already-placed item groups, plus exact placed pieces from the current group if it was split. */
+function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<string>, activeGroup?: string): string[] {
   const placedParts = document.parts.filter((part) => part.locked || placedIds.has(part.id));
   if (placedParts.length === 0) return [];
-  const byGroup = new Map<string, { title: string; parts: ScenePart[] }>();
+  const byGroup = new Map<string, { key: string; title: string; parts: ScenePart[] }>();
   for (const part of placedParts) {
     const key = part.group ?? "";
     const existing = byGroup.get(key);
     if (existing) existing.parts.push(part);
-    else byGroup.set(key, { title: part.group ? (document.groups?.[part.group] ?? part.group) : "Stand", parts: [part] });
+    else byGroup.set(key, { key, title: part.group ? (document.groups?.[part.group] ?? part.group) : "Stand", parts: [part] });
   }
   const lines: string[] = [];
   for (const group of byGroup.values()) {
@@ -149,6 +149,11 @@ function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<str
     lines.push(
       `- ${group.title} (${group.parts.length} pieces): X ${mm(box.minX)}..${mm(box.maxX)}, Y ${mm(box.minY)}..${mm(box.maxY)}, Z ${mm(box.minZ)}..${mm(box.maxZ)}`,
     );
+    if (activeGroup !== undefined && group.key === activeGroup) {
+      for (const part of group.parts) {
+        lines.push(`  ${pieceLine(part, document, placedIds)}`);
+      }
+    }
   }
   return lines;
 }
@@ -156,7 +161,13 @@ function placedSummaryLines(document: DesignDocument, placedIds: ReadonlySet<str
 /** `inspect` adds the production check after the pieces are placed, for the Assemble button. */
 export function assemblePrompt(
   document: DesignDocument,
-  options: { inspect?: boolean; placedIds?: ReadonlySet<string>; skipIds?: ReadonlySet<string>; issuePartIds?: ReadonlySet<string> } = {},
+  options: {
+    inspect?: boolean;
+    placedIds?: ReadonlySet<string>;
+    skipIds?: ReadonlySet<string>;
+    issuePartIds?: ReadonlySet<string>;
+    check?: { overlaps: string[]; floating: string[] };
+  } = {},
 ) {
   const placedIds = options.placedIds ?? new Set<string>();
   const plan = assemblyBatchPlan(document);
@@ -190,7 +201,8 @@ To turn a box, send its same three sizes in a different order. The board it is c
 
   // Batched mode — placing ONE focused item batch right now so the model never loops over 100+ pieces at once.
   if (batch) {
-    const already = placedSummaryLines(document, placedIds);
+    const activeGroup = batch.parts[0]?.group ?? "";
+    const already = placedSummaryLines(document, placedIds, activeGroup);
     const hasFrame = document.walls.some((wall) => wall.bays.length > 0);
     const frameLine = hasFrame
       ? `Modular booth frame: ${mm(document.envelope.width)} wide (X) × ${mm(document.envelope.depth)} deep (Z) × ${mm(document.envelope.height)} high (Y).\n`
@@ -227,15 +239,19 @@ ${pieceLines(batch.parts, document).join("\n")}
       const box = partBounds(part);
       return `${pieceLine(part, document, placedIds)} · bounds X ${mm(box.minX)}..${mm(box.maxX)}, Y ${mm(box.minY)}..${mm(box.maxY)}, Z ${mm(box.minZ)}..${mm(box.maxZ)}`;
     });
+    const problems = [...(options.check?.overlaps ?? []), ...(options.check?.floating ?? [])];
+    const checkBlock = options.check
+      ? `\n<assembly-check>\n${problems.length ? problems.map((line) => `- ${line}`).join("\n") : "No piece passes through another and nothing floats."}\n</assembly-check>\n`
+      : "";
     return `${sharedRules}
 
 <already-placed>
 All ${plan.movableCount} pieces have been placed:
 ${summary.join("\n")}
 </already-placed>
-${focusLines.length ? `\n<pieces-to-fix>\n${focusLines.join("\n")}\n</pieces-to-fix>\n` : ""}
+${checkBlock}${focusLines.length ? `\n<pieces-to-fix>\n${focusLines.join("\n")}\n</pieces-to-fix>\n` : ""}
 <the-ask>
-1. If the last arrangeParts check reported overlaps or floating pieces, fix ONLY those pieces with one arrangeParts call. Otherwise do not call arrangeParts again.
+1. ${problems.length ? "Fix ONLY the overlaps and floating pieces listed in <assembly-check> with one arrangeParts call." : "No overlaps or floating pieces remain — do not call arrangeParts again."}
 ${
       options.inspect
         ? `2. Call inspect once so the workshop foreman checks the assembled stand. Do not move pieces because of a finding: a finding is for the user.

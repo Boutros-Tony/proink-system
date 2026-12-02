@@ -2,11 +2,11 @@ import { getToolName, isToolUIPart, type UIMessage } from "ai";
 
 /**
  * Vercel Hobby caps every function at 300s. A thinking model running addElements, suggestCosts,
- * batched assembly across a large booth, and inspect can take several minutes. We stop cleanly
- * between steps before the hard limit and let the client continue in a fresh request on the same
- * assistant message.
+ * batched assembly across a large booth (10 pieces per batch, 1 batch per request), and inspect
+ * can span many steps. We stop cleanly between steps and let the client continue in a fresh
+ * request on the same assistant message.
  */
-export const MAX_CONTINUATIONS = 8;
+export const MAX_CONTINUATIONS = 20;
 
 /** Hard safety abort before Vercel's 300s kill so run.save() and run.finish() complete. */
 export const RUN_LIMIT_MS_PROD = 285_000;
