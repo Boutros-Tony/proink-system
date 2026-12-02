@@ -4,8 +4,11 @@ import {
   continuationMetadata,
   isContinuingMessage,
   MAX_CONTINUATIONS,
+  placedIdsFromTrailingAssembly,
   readContinuationCount,
+  sanitizeDanglingToolCalls,
   shouldAutoContinue,
+  STOPPED_TOOL_NOTE,
 } from "./turn-continuation";
 
 function assistant(metadata?: unknown, parts: UIMessage["parts"] = []): UIMessage {
@@ -49,5 +52,39 @@ describe("turn-continuation", () => {
     expect(continuationMetadata(true, MAX_CONTINUATIONS - 1)).toEqual({ continue: { count: MAX_CONTINUATIONS } });
     expect(continuationMetadata(true, MAX_CONTINUATIONS)).toEqual({ continue: false });
     expect(continuationMetadata(false, 2)).toEqual({ continue: false });
+  });
+
+  it("closes dangling server tool calls in history while keeping a trailing open askUser", () => {
+    const broken = assistant(undefined, [
+      { type: "tool-addElements", toolCallId: "c1", state: "output-available", input: {}, output: { ok: true } } as UIMessage["parts"][number],
+      { type: "tool-assemble", toolCallId: "c2", state: "input-available", input: {} } as UIMessage["parts"][number],
+      { type: "tool-inspect", toolCallId: "c3", state: "input-streaming", input: {} } as UIMessage["parts"][number],
+    ]);
+    const cleaned = sanitizeDanglingToolCalls([user(), broken, user("continue")]);
+    expect(cleaned[1].parts).toHaveLength(2);
+    expect((cleaned[1].parts[0] as { state: string }).state).toBe("output-available");
+    expect((cleaned[1].parts[1] as { state: string; errorText?: string })).toMatchObject({
+      state: "output-error",
+      errorText: STOPPED_TOOL_NOTE,
+    });
+
+    const openAsk = assistant(undefined, [
+      { type: "tool-askUser", toolCallId: "c4", state: "input-available", input: { questions: [] } } as UIMessage["parts"][number],
+    ]);
+    const kept = sanitizeDanglingToolCalls([user(), openAsk]);
+    expect((kept[1].parts[0] as { state: string }).state).toBe("input-available");
+  });
+
+  it("collects already-placed piece ids from trailing arrangeParts calls", () => {
+    const msg = assistant(undefined, [
+      {
+        type: "tool-arrangeParts",
+        toolCallId: "a1",
+        state: "output-available",
+        input: { pieces: [{ id: "p1" }, { id: "p2" }, { id: "p3" }] },
+        output: { placed: 2, rejected: [{ id: "p3", reason: "size changed" }] },
+      } as UIMessage["parts"][number],
+    ]);
+    expect([...placedIdsFromTrailingAssembly([user(), msg])]).toEqual(["p1", "p2"]);
   });
 });

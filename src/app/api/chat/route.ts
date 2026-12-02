@@ -38,7 +38,7 @@ import { bookForJob, addJobMaterial } from "@/lib/systems/modular/job-materials"
 import { addParts, editableIds, moveParts, partIds, removeParts, updateParts } from "@/lib/systems/modular/ops";
 import { applyDesignPatch } from "@/lib/systems/modular/patch";
 import { arrangeParts, checkAssembly, placementSchema } from "@/lib/systems/modular/assemble";
-import { ASSEMBLE_TOOLS, assemblePrompt } from "@/lib/ai/assemble-prompt";
+import { ASSEMBLE_TOOLS, assemblePrompt, assemblyBatchPlan } from "@/lib/ai/assemble-prompt";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import { setReview } from "@/lib/systems/modular/review";
 import { applyItemEdits, buildSections } from "@/lib/systems/sections";
@@ -62,23 +62,28 @@ import { attachedPictures, pictureList, zoomPicture } from "@/lib/ai/zoom";
 import {
   continuationMetadata,
   DEFERRED_TOOL_NOTE,
+  HEAVY_TOOL_LIMIT_MS_LOCAL,
+  HEAVY_TOOL_LIMIT_MS_PROD,
   MAX_CONTINUATIONS,
+  placedIdsFromTrailingAssembly,
   readContinuationCount,
   RUN_LIMIT_MS_LOCAL,
   RUN_LIMIT_MS_PROD,
+  sanitizeDanglingToolCalls,
   SOFT_LIMIT_MS_LOCAL,
   SOFT_LIMIT_MS_PROD,
 } from "@/lib/ai/turn-continuation";
 
 export const maxDuration = 300;
 
-// Vercel Hobby caps every request at 300s. We pause cleanly at SOFT_LIMIT_MS between steps and let the client
-// continue in a fresh request on the same assistant message, keeping RUN_LIMIT_MS as a hard safety net before 300s.
+// Vercel Hobby caps every request at 300s. We pause cleanly at SOFT_LIMIT_MS between steps and defer heavy
+// nested sub-calls (assemble, inspect) after HEAVY_TOOL_LIMIT_MS so each gets a fresh 300s request.
 // Locally there is no hosting limit, so a slow model can finish in one request.
 const LOCAL = process.env.NODE_ENV === "development";
 const RUN_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const ASSEMBLE_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const SOFT_LIMIT_MS = LOCAL ? SOFT_LIMIT_MS_LOCAL : SOFT_LIMIT_MS_PROD;
+const HEAVY_TOOL_LIMIT_MS = LOCAL ? HEAVY_TOOL_LIMIT_MS_LOCAL : HEAVY_TOOL_LIMIT_MS_PROD;
 const SIDE_FACE =
   "On the side face the left edge is the front, toward the viewer, and the right edge is the back: topLeft is the top front corner, topRight the top back, bottomLeft the bottom front, bottomRight the bottom back. A chamfer's x and a hole's x run from the front edge toward the back.";
 const OUTLINE =
@@ -200,7 +205,11 @@ function briefAssembly(output: unknown) {
   if (record.error) return record.error;
   const lines = [`Placed ${record.placed ?? 0} pieces.`];
   for (const item of record.rejected ?? []) lines.push(`Not placed ${item.id}: ${item.reason}`);
-  if (record.waiting?.length) lines.push(`Not placed yet: ${record.waiting.join(", ")}.`);
+  if (record.waiting?.length) {
+    const shown = record.waiting.slice(0, 25).join(", ");
+    const extra = record.waiting.length > 25 ? ` … (${record.waiting.length} total)` : "";
+    lines.push(`Not placed yet: ${shown}${extra}. Place the next batch of pieces.`);
+  }
   const problems = [...(record.check?.overlaps ?? []), ...(record.check?.floating ?? [])];
   lines.push(problems.length ? `Fix: ${problems.join("; ")}.` : "No piece passes through another and nothing floats.");
   if (record.note) lines.push(`Assembler's note: ${record.note}`);
@@ -360,6 +369,7 @@ export async function POST(request: Request) {
   const canContinue = continuationCount < MAX_CONTINUATIONS;
   let continueTurn = false;
   const budgetReached = () => canContinue && Date.now() - startedAt >= SOFT_LIMIT_MS;
+  const heavyBudgetReached = () => canContinue && Date.now() - startedAt >= HEAVY_TOOL_LIMIT_MS;
   const pictures = buildMode || priceMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
   const costing = readCosting(body.costing);
@@ -411,7 +421,8 @@ export async function POST(request: Request) {
   }
 
   /** What assembly placed and could not place during this reply, across every arrangeParts call. */
-  const assembled = { placed: new Set<string>(), rejected: new Map<string, string>() };
+  const assembled = { placed: placedIdsFromTrailingAssembly(messages), rejected: new Map<string, string>() };
+  let inAssembleTool = false;
   /** Successful production checks in this reply. The foreman runs at most twice. */
   let inspections = 0;
   const arrangeTool = tool({
@@ -422,14 +433,18 @@ export async function POST(request: Request) {
       attempt(() => {
         const arranged = arrangeParts(current, pieces);
         current = arranged.document;
-        const placed = new Set(arranged.placed);
-        for (const id of placed) {
+        for (const id of arranged.placed) {
           assembled.placed.add(id);
           assembled.rejected.delete(id);
         }
         for (const item of arranged.rejected) assembled.rejected.set(item.id, item.reason);
-        const waiting = current.parts.filter((part) => !part.locked && !placed.has(part.id) && !pieces.some((piece) => piece.id === part.id)).map((part) => part.id);
-        return { document: current, placed: arranged.placed.length, rejected: arranged.rejected, waiting, check: checkAssembly(current.parts) };
+        const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id)).map((part) => part.id);
+        // While assembling a large stand in batches, check only the pieces placed so far so parked unplaced pieces do not cause false clashes.
+        const toCheck =
+          (assembleMode || inAssembleTool) && waiting.length > 0
+            ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
+            : current.parts;
+        return { document: current, placed: arranged.placed.length, rejected: arranged.rejected, waiting, check: checkAssembly(toCheck) };
       }),
     toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
   });
@@ -750,49 +765,67 @@ export async function POST(request: Request) {
         inputSchema: z.object({ request: z.string().max(600).optional() }),
         execute: async ({ request: ask }, { abortSignal }) => {
           if (current.parts.length === 0) return { error: "There are no pieces to assemble yet." };
-          if (budgetReached()) {
+          if (heavyBudgetReached()) {
             continueTurn = true;
             return { deferred: true, note: DEFERRED_TOOL_NOTE };
           }
-          assembled.placed.clear();
+          const plan = assemblyBatchPlan(current);
+          const continuingBatch = assembled.placed.size > 0 && current.parts.some((part) => !part.locked && !assembled.placed.has(part.id));
+          if (!continuingBatch) assembled.placed.clear();
           assembled.rejected.clear();
           const history = assemblyHistory(messages);
           if (ask) history.push({ id: "assemble-request", role: "user", parts: [{ type: "text", text: ask }] });
-          const sub = await generateText({
-            model: resolved.model,
-            system: assemblePrompt(current),
-            ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
-            messages: await convertToModelMessages(history),
-            tools: {
-              arrangeParts: tool({
-                description: arrangeTool.description,
-                inputSchema: z.object({ pieces: z.array(placementSchema).min(1).max(120) }),
-                execute: (input, options) => arrangeForAssembly(input as never, options as never),
-                toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
-              }),
-            },
-            temperature: 0,
-            stopWhen: [
-              stepCountIs(4),
-              () => {
-                if (budgetReached()) {
-                  continueTurn = true;
-                  return true;
-                }
-                return false;
+          inAssembleTool = true;
+          let sub;
+          try {
+            sub = await generateText({
+              model: resolved.model,
+              system: assemblePrompt(current, { placedIds: assembled.placed }),
+              ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
+              messages: await convertToModelMessages(history),
+              tools: {
+                arrangeParts: tool({
+                  description: arrangeTool.description,
+                  inputSchema: z.object({ pieces: z.array(placementSchema).min(1).max(120) }),
+                  execute: (input, options) => arrangeForAssembly(input as never, options as never),
+                  toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
+                }),
               },
-            ],
-            abortSignal,
-          });
+              temperature: 0,
+              stopWhen: [
+                stepCountIs(plan.batched ? Math.min(14, Math.max(6, plan.groupCount + 4)) : 4),
+                () => {
+                  if (budgetReached()) {
+                    continueTurn = true;
+                    return true;
+                  }
+                  return false;
+                },
+              ],
+              abortSignal,
+            });
+          } finally {
+            inAssembleTool = false;
+          }
           const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id) && !assembled.rejected.has(part.id)).map((part) => part.id);
+          const toCheck =
+            waiting.length > 0
+              ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
+              : current.parts;
           const spend = spendFor(body.provider ?? "", body.model ?? "", sub.usage);
+          const rawNote = sub.text.trim().slice(0, 1200);
+          const pausedNote =
+            waiting.length > 0 && continueTurn
+              ? [rawNote, `${assembled.placed.size} pieces placed so far; ${waiting.length} remaining. Call assemble again on the next step to place the rest.`].filter(Boolean).join(" ")
+              : rawNote;
           return {
             document: current,
             placed: assembled.placed.size,
+            placedIds: [...assembled.placed],
             rejected: [...assembled.rejected].map(([id, reason]) => ({ id, reason })),
             waiting,
-            check: checkAssembly(current.parts),
-            note: sub.text.trim().slice(0, 1200),
+            check: checkAssembly(toCheck),
+            note: pausedNote,
             steps: sub.steps.length,
             ...(spend ? { spend } : {}),
           };
@@ -970,7 +1003,7 @@ export async function POST(request: Request) {
         execute: async ({ focus }, { abortSignal }) => {
           if (current.parts.length === 0) return { error: "There are no pieces to check yet." };
           if (inspections >= 2) return { error: "The production check already ran twice in this reply. Report the open findings." };
-          if (continueTurn || budgetReached()) {
+          if (continueTurn || heavyBudgetReached()) {
             continueTurn = true;
             return { deferred: true, note: DEFERRED_TOOL_NOTE };
           }
@@ -1040,14 +1073,15 @@ export async function POST(request: Request) {
   }
   arrangeForAssembly = tools.arrangeParts.execute as never;
 
-  const outgoing = assembleMode ? assemblyHistory(messages, true) : buildMode || priceMode ? slimQuoteHistory(withMentions(messages)) : withMentions(messages);
+  const rawOutgoing = assembleMode ? assemblyHistory(messages, true) : buildMode || priceMode ? slimQuoteHistory(withMentions(messages)) : withMentions(messages);
+  const outgoing = sanitizeDanglingToolCalls(rawOutgoing);
   if (buildMode) {
     const brief = ({ output }: { output: unknown }) => ({ type: "text" as const, value: briefQuoteResult(output) });
     for (const name of ["getDesign", "addElements", "updateParts", "moveParts", "removeParts", "applyTemplate", "applyDesignPatch", "blenderPython", "addJobMaterial"] as const) tools[name].toModelOutput = brief;
   }
   if (priceMode) tools.suggestCosts.toModelOutput = ({ output }) => ({ type: "text", value: briefSuggestCosts(output) });
 
-  const modelMessages = await convertToModelMessages(outgoing, { tools });
+  const modelMessages = await convertToModelMessages(outgoing, { tools, ignoreIncompleteToolCalls: true });
   const run = typeof body.chatId === "string" && body.chatId ? chatRun(gate, { chatId: body.chatId, projectId: body.projectId, files: readFiles(body.files) }) : null;
   const stopper = new AbortController();
   if (run) {
@@ -1099,11 +1133,13 @@ export async function POST(request: Request) {
     };
   }
 
+  const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
+  const assembleMaxSteps = assemblePlan?.batched ? Math.min(20, Math.max(8, assemblePlan.groupCount + 6)) : 6;
   const modelLabel = [body.provider, body.model].filter(Boolean).join("/") || "unknown";
   const stream = streamText({
     model: resolved.model,
     system: assembleMode
-      ? assemblePrompt(current, { inspect: true })
+      ? assemblePrompt(current, { inspect: true, placedIds: assembled.placed })
       : imageMode
         ? imagePrompt(current)
         : priceMode
@@ -1113,7 +1149,7 @@ export async function POST(request: Request) {
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
     stopWhen: [
-      stepCountIs(imageMode ? 4 : assembleMode ? 6 : priceMode ? 8 : 20),
+      stepCountIs(imageMode ? 4 : assembleMode ? assembleMaxSteps : priceMode ? 8 : 20),
       () => {
         if (continueTurn || budgetReached()) {
           if (canContinue) continueTurn = true;

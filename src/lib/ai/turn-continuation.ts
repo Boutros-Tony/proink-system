@@ -2,22 +2,32 @@ import { getToolName, isToolUIPart, type UIMessage } from "ai";
 
 /**
  * Vercel Hobby caps every function at 300s. A thinking model running addElements, suggestCosts,
- * assemble, and inspect in one reply can easily pass that. We stop cleanly between steps before
- * the hard limit and let the client continue in a fresh request on the same assistant message.
+ * batched assembly across a large booth, and inspect can take several minutes. We stop cleanly
+ * between steps before the hard limit and let the client continue in a fresh request on the same
+ * assistant message.
  */
-export const MAX_CONTINUATIONS = 4;
+export const MAX_CONTINUATIONS = 8;
 
 /** Hard safety abort before Vercel's 300s kill so run.save() and run.finish() complete. */
 export const RUN_LIMIT_MS_PROD = 285_000;
 
-/** Soft checkpoint: stop before starting a new step or nested sub-agent call, leaving ~90s for the current step to finish. */
-export const SOFT_LIMIT_MS_PROD = 210_000;
+/** Soft checkpoint between main steps: leaves ~2m 45s of headroom so the current step finishes before 285s. */
+export const SOFT_LIMIT_MS_PROD = 120_000;
+
+/**
+ * Heavy nested sub-calls (assemble, inspect) can take 2–3+ minutes on high effort.
+ * If this much time has already elapsed in the current request, defer them to a fresh 300s request.
+ */
+export const HEAVY_TOOL_LIMIT_MS_PROD = 60_000;
 
 export const RUN_LIMIT_MS_LOCAL = 20 * 60_000;
 export const SOFT_LIMIT_MS_LOCAL = 18 * 60_000;
+export const HEAVY_TOOL_LIMIT_MS_LOCAL = 18 * 60_000;
 
 export const DEFERRED_TOOL_NOTE =
   "This request reached its time checkpoint before running this tool. The next request is starting automatically — call this tool immediately to continue.";
+
+export const STOPPED_TOOL_NOTE = "Stopped before this tool finished.";
 
 type ContinueFlag = { count: number };
 
@@ -63,4 +73,64 @@ export function continuationMetadata(shouldContinue: boolean, currentCount: numb
     return { continue: { count: currentCount + 1 } };
   }
   return { continue: false };
+}
+
+/**
+ * Close any unfinished tool calls left behind by an earlier timeout or Stop so model providers
+ * do not reject subsequent messages in the thread. Leaves a trailing open askUser card intact.
+ */
+export function sanitizeDanglingToolCalls(messages: UIMessage[], reason = STOPPED_TOOL_NOTE): UIMessage[] {
+  const lastIndex = messages.length - 1;
+  return messages.map((message, index) => {
+    if (message.role !== "assistant") return message;
+    let changed = false;
+    const parts: UIMessage["parts"] = [];
+    for (const part of message.parts) {
+      if (!isToolUIPart(part) || part.state === "output-available" || part.state === "output-error") {
+        parts.push(part);
+        continue;
+      }
+      if (index === lastIndex && getToolName(part) === "askUser") {
+        parts.push(part);
+        continue;
+      }
+      changed = true;
+      // Partial tool input that never finished streaming cannot be turned into a valid tool call.
+      if (part.state === "input-streaming") continue;
+      parts.push({
+        ...part,
+        state: "output-error",
+        output: undefined,
+        errorText: reason,
+      } as UIMessage["parts"][number]);
+    }
+    return changed ? { ...message, parts } : message;
+  });
+}
+
+/** Piece ids already placed by arrangeParts or assemble calls in a trailing assistant message (for batched assembly continuations). */
+export function placedIdsFromTrailingAssembly(messages: UIMessage[]): Set<string> {
+  const placed = new Set<string>();
+  const last = messages.at(-1);
+  if (last?.role !== "assistant") return placed;
+  for (const part of last.parts) {
+    if (!isToolUIPart(part) || part.state !== "output-available") continue;
+    const name = getToolName(part);
+    if (name === "arrangeParts") {
+      const input = part.input as { pieces?: Array<{ id?: unknown }> } | undefined;
+      const output = part.output as { rejected?: Array<{ id?: unknown }> } | undefined;
+      const rejected = new Set((output?.rejected ?? []).flatMap((item) => (typeof item?.id === "string" ? [item.id] : [])));
+      for (const piece of input?.pieces ?? []) {
+        if (typeof piece?.id === "string" && !rejected.has(piece.id)) placed.add(piece.id);
+      }
+    } else if (name === "assemble") {
+      const output = part.output as { placedIds?: unknown } | undefined;
+      if (Array.isArray(output?.placedIds)) {
+        for (const id of output.placedIds) {
+          if (typeof id === "string" && id) placed.add(id);
+        }
+      }
+    }
+  }
+  return placed;
 }
