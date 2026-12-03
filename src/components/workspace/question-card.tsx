@@ -106,8 +106,8 @@ type Draft = { selected: string[]; customOpen: boolean; custom: string };
 
 function QuestionSummary({ input, output }: { input: unknown; output: unknown }) {
   const result = readOutput(output);
-  if (result.note === ASK_USER_CHAT_NOTE) return <p className="text-[13.5px] leading-6 text-muted">Answered in the chat</p>;
-  if (result.skipped && result.answers.length === 0) return <p className="text-[13.5px] leading-6 text-muted">Skipped questions</p>;
+  if (result.note === ASK_USER_CHAT_NOTE) return <p className="text-[13px] leading-5 text-muted">Answered in the chat</p>;
+  if (result.skipped && result.answers.length === 0) return <p className="text-[13px] leading-5 text-muted">Skipped questions</p>;
   const questions = parseQuestions(input);
   const lines = result.answers
     .map((answer) => {
@@ -117,14 +117,14 @@ function QuestionSummary({ input, output }: { input: unknown; output: unknown })
       return { id: answer.id, prompt, answer: chosen.join(", ") };
     })
     .filter((line): line is { id: string; prompt: string; answer: string } => line !== null);
-  if (lines.length === 0) return <p className="text-[13.5px] leading-6 text-muted">Skipped questions</p>;
+  if (lines.length === 0) return <p className="text-[13px] leading-5 text-muted">Skipped questions</p>;
   return (
-    <div className="rounded-xl border border-line bg-raised/45 px-4 py-3">
+    <div className="rounded-xl border border-line bg-raised/45 px-3.5 py-2">
       <ul className="divide-y divide-line/80">
         {lines.map((line) => (
-          <li key={line.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2 first:pt-0 last:pb-0 text-[13.5px] leading-5">
-            <span className="flex min-w-0 items-baseline gap-2 text-muted">
-              <Check size={13} strokeWidth={2.5} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
+          <li key={line.id} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-1.5 first:pt-0 last:pb-0 text-[12.5px] leading-5">
+            <span className="flex min-w-0 items-baseline gap-1.5 text-muted">
+              <Check size={12} strokeWidth={2.5} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
               <span>{line.prompt}</span>
             </span>
             <span className="font-semibold text-ink">{line.answer}</span>
@@ -149,11 +149,11 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
   const headingId = useId();
 
   if (part.state === "output-available") return <QuestionSummary input={part.input} output={part.output} />;
-  if (part.state === "output-error") return <p className="text-[14px] leading-6 text-danger">{part.errorText || "This question failed."}</p>;
+  if (part.state === "output-error") return <p className="text-[13px] leading-5 text-danger">{part.errorText || "This question failed."}</p>;
   if (part.state === "input-streaming") {
     return (
-      <div className="flex items-center gap-2.5 rounded-xl border border-line bg-panel px-4 py-3 text-[14px] text-muted shadow-soft">
-        <BrandMark size={16} spinning />
+      <div className="flex items-center gap-2 rounded-xl border border-line bg-panel px-3.5 py-2 text-[13px] text-muted shadow-soft">
+        <BrandMark size={14} spinning />
         <span>Preparing questions…</span>
       </div>
     );
@@ -275,8 +275,8 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
 
   if (!activeQuestion) {
     return (
-      <div className="rounded-2xl border border-line bg-panel px-5 py-4 shadow-soft">
-        <p className="text-[14px] leading-6 text-muted">These questions could not be read.</p>
+      <div className="rounded-xl border border-line bg-panel px-4 py-2.5 shadow-soft">
+        <p className="text-[13px] leading-5 text-muted">These questions could not be read.</p>
       </div>
     );
   }
@@ -287,26 +287,26 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
 
   return (
     <div
-      className="animate-rise overflow-hidden rounded-2xl border border-line bg-panel shadow-[0_2px_14px_-3px_rgb(12_39_133/0.07),0_1px_2px_rgb(12_39_133/0.04)]"
+      className="animate-rise w-full overflow-hidden rounded-xl border border-line bg-panel shadow-soft"
       onKeyDown={onKeyDown}
     >
-      {/* Clean top bar with subtle progress line and right-aligned step counter */}
+      {/* Compact top bar with thin progress line and right-aligned step counter */}
       {questions.length > 1 ? (
         <div>
-          <div className="h-[2.5px] w-full bg-raised">
+          <div className="h-[2px] w-full bg-raised">
             <div
               className="h-full bg-accent transition-[width] duration-200 ease-out"
               style={{ width: `${progressPercent}%` }}
             />
           </div>
-          <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/35 px-5 py-2.5">
-            <span className="text-[12px] font-medium text-muted">
+          <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/35 px-4 py-1.5">
+            <span className="text-[11.5px] font-medium text-muted">
               {answeredCount === questions.length
-                ? "All questions answered"
+                ? "All answered"
                 : `${answeredCount} of ${questions.length} answered`}
             </span>
-            <div className="flex shrink-0 items-center gap-1">
-              <span className="mr-1 font-mono text-[12px] font-medium text-muted tabular-nums">
+            <div className="flex shrink-0 items-center gap-0.5">
+              <span className="mr-1 font-mono text-[11.5px] font-medium text-muted tabular-nums">
                 {safeStep + 1} / {questions.length}
               </span>
               <button
@@ -314,37 +314,37 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                 aria-label="Previous question"
                 disabled={safeStep === 0}
                 onClick={() => setStep((current) => Math.max(0, current - 1))}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-30"
+                className="flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-30"
               >
-                <ChevronLeft size={15} strokeWidth={2.25} aria-hidden="true" />
+                <ChevronLeft size={14} strokeWidth={2.25} aria-hidden="true" />
               </button>
               <button
                 type="button"
                 aria-label="Next question"
                 disabled={isLast}
                 onClick={() => setStep((current) => Math.min(questions.length - 1, current + 1))}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-30"
+                className="flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-30"
               >
-                <ChevronRight size={15} strokeWidth={2.25} aria-hidden="true" />
+                <ChevronRight size={14} strokeWidth={2.25} aria-hidden="true" />
               </button>
             </div>
           </div>
         </div>
       ) : null}
 
-      {/* Focused active question — generous spacing so heading never touches borders */}
-      <div key={activeQuestion.id} className="px-5 py-5">
-        <h3 id={headingId} className="text-[16px] leading-[1.5] font-semibold text-ink">
+      {/* Focused active question — full width, compact height */}
+      <div key={activeQuestion.id} className="px-4 py-3">
+        <h3 id={headingId} className="text-[14px] leading-[1.4] font-semibold text-ink">
           {activeQuestion.prompt}
         </h3>
-        <p className="mt-1 text-[12.5px] leading-5 text-muted">
-          {activeQuestion.allowMultiple ? "Select one or more options" : "Select an option"}
-        </p>
+        {activeQuestion.allowMultiple ? (
+          <p className="mt-0.5 text-[11.5px] leading-4 text-muted">Select one or more</p>
+        ) : null}
 
         <div
           role={activeQuestion.allowMultiple ? "group" : "radiogroup"}
           aria-labelledby={headingId}
-          className="mt-4 flex flex-col gap-2"
+          className="mt-2 flex flex-col gap-1"
         >
           {activeQuestion.options.map((option, index) => {
             const on = draft.selected.includes(option.id);
@@ -357,27 +357,27 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                 aria-checked={on}
                 disabled={sending}
                 onClick={() => choose(activeQuestion, option.id)}
-                className={`group flex w-full items-center gap-3 rounded-xl border px-3.5 py-3 text-left text-[14px] leading-[1.45] transition-all disabled:opacity-60 ${
+                className={`group flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-[13px] leading-[1.35] transition-colors disabled:opacity-60 ${
                   on
-                    ? "border-accent bg-accent-soft/65 text-ink shadow-soft"
+                    ? "border-accent bg-accent-soft/65 text-ink"
                     : "border-line bg-panel text-ink hover:border-line-strong hover:bg-raised/55"
                 }`}
               >
                 <span
                   aria-hidden="true"
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center text-[11px] font-semibold transition-colors ${
-                    activeQuestion.allowMultiple ? "rounded-md" : "rounded-full"
+                  className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center text-[10.5px] font-semibold transition-colors ${
+                    activeQuestion.allowMultiple ? "rounded" : "rounded-full"
                   } ${
                     on
                       ? "bg-accent text-on-accent"
                       : "bg-raised text-muted group-hover:bg-panel group-hover:text-ink"
                   }`}
                 >
-                  {on ? <Check size={11} strokeWidth={3} /> : index + 1}
+                  {on ? <Check size={10} strokeWidth={3} /> : index + 1}
                 </span>
                 <span className="min-w-0 flex-1 font-medium text-ink">{shownLabel(option.label)}</span>
                 {recommended ? (
-                  <span className="shrink-0 rounded-full bg-accent-soft px-2.5 py-0.5 text-[11px] font-semibold text-accent">
+                  <span className="shrink-0 rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold text-accent">
                     Recommended
                   </span>
                 ) : null}
@@ -387,9 +387,9 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
 
           {/* Inline "Something else" option */}
           <div
-            className={`rounded-xl border transition-all ${
+            className={`rounded-lg border transition-colors ${
               draft.customOpen
-                ? "border-accent bg-accent-soft/35 shadow-soft"
+                ? "border-accent bg-accent-soft/35"
                 : "border-line bg-panel hover:border-line-strong hover:bg-raised/55"
             }`}
           >
@@ -398,20 +398,20 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
               aria-pressed={draft.customOpen}
               disabled={sending}
               onClick={() => toggleCustom(activeQuestion)}
-              className="flex w-full items-center gap-3 px-3.5 py-3 text-left text-[14px] leading-[1.45] text-muted transition-colors hover:text-ink disabled:opacity-60"
+              className="flex w-full items-center gap-2.5 px-2.5 py-1.5 text-left text-[13px] leading-[1.35] text-muted transition-colors hover:text-ink disabled:opacity-60"
             >
               <span
                 aria-hidden="true"
-                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold ${
+                className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded text-[10.5px] font-semibold ${
                   draft.customOpen ? "bg-accent text-on-accent" : "bg-raised text-muted"
                 }`}
               >
-                <PenLine size={11} strokeWidth={2.25} />
+                <PenLine size={10} strokeWidth={2.25} />
               </span>
               <span className={draft.customOpen ? "font-medium text-ink" : ""}>Something else…</span>
             </button>
             {draft.customOpen ? (
-              <div className="px-3.5 pb-3.5">
+              <div className="px-2.5 pb-2">
                 <input
                   ref={customInputRef}
                   value={draft.custom}
@@ -419,7 +419,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                   onChange={(event) => setCustomText(activeQuestion, event.target.value)}
                   placeholder="Type your answer…"
                   aria-label={`Other answer for ${activeQuestion.prompt}`}
-                  className="w-full rounded-lg border border-accent-line bg-panel px-3 py-2.5 text-[14px] leading-5 text-ink outline-none placeholder:text-subtle focus:border-accent"
+                  className="w-full rounded-md border border-accent-line bg-panel px-2.5 py-1.5 text-[13px] leading-5 text-ink outline-none placeholder:text-subtle focus:border-accent"
                 />
               </div>
             ) : null}
@@ -427,17 +427,17 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
         </div>
       </div>
 
-      {/* Footer navigation & submit */}
-      <div className="flex items-center justify-between gap-3 border-t border-line bg-raised/35 px-5 py-3">
-        <div className="flex items-center gap-2">
+      {/* Compact footer navigation & submit */}
+      <div className="flex items-center justify-between gap-2 border-t border-line bg-raised/35 px-4 py-1.5">
+        <div className="flex items-center gap-1">
           {safeStep > 0 ? (
             <button
               type="button"
               disabled={sending}
               onClick={() => setStep((current) => Math.max(0, current - 1))}
-              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-40"
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-[12.5px] font-medium text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-40"
             >
-              <ArrowLeft size={13} strokeWidth={2.25} aria-hidden="true" />
+              <ArrowLeft size={12} strokeWidth={2.25} aria-hidden="true" />
               Back
             </button>
           ) : null}
@@ -445,32 +445,32 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
             type="button"
             disabled={sending}
             onClick={() => send({ answers: [], skipped: true })}
-            className="rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-40"
+            className="rounded-md px-2 py-1 text-[12.5px] font-medium text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-40"
           >
             Skip
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {!isLast ? (
             <button
               type="button"
               disabled={!currentAnswered || sending}
               onClick={() => setStep(safeStep + 1)}
-              className="flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-[13px] font-semibold text-on-accent shadow-soft transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-raised disabled:text-subtle disabled:shadow-none"
+              className="flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12.5px] font-semibold text-on-accent shadow-soft transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-raised disabled:text-subtle disabled:shadow-none"
             >
               Next
-              <ArrowRight size={13} strokeWidth={2.5} aria-hidden="true" />
+              <ArrowRight size={12} strokeWidth={2.5} aria-hidden="true" />
             </button>
           ) : (
             <button
               type="button"
               onClick={submitAnswers}
               disabled={!complete || sending}
-              className="flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-[13px] font-semibold text-on-accent shadow-soft transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-raised disabled:text-subtle disabled:shadow-none"
+              className="flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12.5px] font-semibold text-on-accent shadow-soft transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-raised disabled:text-subtle disabled:shadow-none"
             >
-              {sending ? <BrandMark size={13} spinning /> : <Check size={13} strokeWidth={2.75} aria-hidden="true" />}
-              {sending ? "Sending…" : questions.length > 1 ? `Submit ${questions.length} answers` : "Send answer"}
+              {sending ? <BrandMark size={12} spinning /> : <Check size={12} strokeWidth={2.75} aria-hidden="true" />}
+              {sending ? "Sending…" : questions.length > 1 ? `Submit (${questions.length})` : "Send"}
             </button>
           )}
         </div>
