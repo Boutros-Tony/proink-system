@@ -33,7 +33,8 @@ import { EFFORTS, resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { addExtras, applyCostEdits, applyCosting, dropCutExtras, extraKey, isCutExtraKey, readCosting, replaceCutExtras, type CostEdit, type ExtraLine } from "@/lib/systems/costing";
 import { applyPriceBook } from "@/lib/systems/materials";
-import { chatRun, expandStoredFiles, loadProjectSimulation, loadShopPriceBook, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
+import { chatRun, expandStoredFiles, loadProjectSimulation, loadShopPriceBook, loadStoredChatMessages, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
+import { rehydrateProviderMetadata } from "@/lib/studio/transcript";
 import { changeReport, describePart } from "@/lib/systems/modular/change-report";
 import { elementDraftSchema, placeElements, resolveItemId } from "@/lib/systems/modular/elements";
 import { bookForJob, addJobMaterial } from "@/lib/systems/modular/job-materials";
@@ -72,6 +73,7 @@ import { blenderAllowed, failed, lookInBlender, pullFromBlender, pushToBlender, 
 import type { LookReply } from "@/lib/blender/protocol";
 import { attachedPictures, pictureList, zoomPicture } from "@/lib/ai/zoom";
 import {
+  clearContinuationFlag,
   continuationMetadata,
   DEFERRED_TOOL_NOTE,
   HEAVY_TOOL_LIMIT_MS_LOCAL,
@@ -427,7 +429,7 @@ export async function POST(request: Request) {
   if ("error" in design) {
     return Response.json({ error: design.error }, { status: design.status });
   }
-  if (!body.projectId || !(await saveProjectWork(body.projectId, design.document, body.costing))) {
+  if (!body.projectId) {
     return Response.json({ error: "This job is not open." }, { status: 404 });
   }
   const effort = EFFORTS.find((item) => item === body.effort);
@@ -435,12 +437,22 @@ export async function POST(request: Request) {
   if ("error" in resolved) {
     return Response.json({ error: resolved.error }, { status: 503 });
   }
+  // Run project save, shop price book, and stored chat lookup in parallel with the already-verified auth gate.
+  const [savedWork, priceBook, storedChatMessages] = await Promise.all([
+    saveProjectWork(body.projectId, design.document, body.costing, gate),
+    loadShopPriceBook(gate),
+    typeof body.chatId === "string" && body.chatId && (body.messages?.length ?? 0) > 1
+      ? loadStoredChatMessages(gate, body.chatId, body.projectId)
+      : Promise.resolve<UIMessage[]>([]),
+  ]);
+  if (!savedWork) {
+    return Response.json({ error: "This job is not open." }, { status: 404 });
+  }
 
   let current = design.document;
   const selection = Array.isArray(body.selection)
     ? body.selection.filter((id): id is string => typeof id === "string")
     : [];
-  const priceBook = await loadShopPriceBook();
   const sourceKind: QuoteSource = body.sourceKind === "simulation" || body.sourceKind === "technical" || body.sourceKind === "3d_file" ? body.sourceKind : "description";
   const catalog = seedCatalog().map((item) => ({
     sku: item.sku,
@@ -489,8 +501,10 @@ export async function POST(request: Request) {
   // Simulation skill (or image edits) needs the Google image key.
   const imageReady = !("error" in resolveImageModel(body.imageModel ?? ""));
   const pastQuotes = (buildMode || priceMode) && pastQuotesAvailable();
+  // Restore server-held provider metadata (e.g. Gemini thoughtSignature) stripped from slim UI loads.
+  const incomingMessages = rehydrateProviderMetadata(storedChatMessages, body.messages ?? []);
   // Links are read back here. The chat row keeps the slim sb:// messages in originalMessages.
-  const stored = await expandStoredFiles(body.messages ?? [], gate);
+  const stored = await expandStoredFiles(incomingMessages, gate);
   if (stored.failed.length > 0) return storedFileError(stored.failed, stored.status ?? 400);
   // If the job started in Simulation (no newer client upload), attach the generated simulation in memory
   // so Pricing, Cut List, Assemble 3D, and Production Check can actually see it.
@@ -1561,12 +1575,13 @@ export async function POST(request: Request) {
   if (priceMode) tools.suggestCosts.toModelOutput = ({ output }) => ({ type: "text", value: briefSuggestCosts(output) });
 
   const modelMessages = await convertToModelMessages(outgoing, { tools, ignoreIncompleteToolCalls: true });
+  const originalMessages = clearContinuationFlag(incomingMessages);
   const run = typeof body.chatId === "string" && body.chatId ? chatRun(gate, { chatId: body.chatId, projectId: body.projectId, files: readFiles(body.files) }) : null;
   const stopper = new AbortController();
   if (run) {
     await run.start(() => stopper.abort());
-    // The user's message is stored before the reply starts, so a reload while waiting does not lose it.
-    void run.save(body.messages ?? []);
+    // The user's message is stored before the reply starts (with any previous continue flag cleared), so a reload while waiting does not lose it.
+    void run.save(originalMessages);
   }
 
   // Gemini reads attached pictures at high resolution, so small edges and written sizes stay legible.
@@ -1709,7 +1724,14 @@ export async function POST(request: Request) {
   // The browser and the server read their own copy of the reply. The server's copy is read to the end
   // whatever happens to the browser, and it is the one that is stored.
   const replyId = messageId();
-  const originalMessages = body.messages ?? [];
+  const buildMessageMetadata = ({ part }: { part: { type: string; totalUsage?: Parameters<typeof spendFor>[2] } }) => {
+    if (part.type !== "finish") return undefined;
+    const spend = part.totalUsage ? spendFor(providerId, modelId, part.totalUsage) : undefined;
+    const willContinue = continueTurn && !deadline.aborted && !stopper.signal.aborted;
+    const cont = continuationMetadata(willContinue, continuationCount);
+    if (!spend && !willContinue && continuationCount === 0) return undefined;
+    return { ...(spend ? { spend } : {}), ...cont };
+  };
   if (run) {
     const work = () => ({ document: current, costing: costingNow });
     const stored = toUIMessageStream({
@@ -1717,6 +1739,7 @@ export async function POST(request: Request) {
       tools,
       originalMessages,
       generateMessageId: () => replyId,
+      messageMetadata: buildMessageMetadata,
       onStepEnd: ({ messages: saved }) => void run.save(saved, work()),
       onEnd: ({ messages: saved }) => run.save(deadline.aborted ? withNote(saved, tooLong, replyId) : saved, work()),
     });
@@ -1729,14 +1752,7 @@ export async function POST(request: Request) {
   const live = stream.toUIMessageStream({
     originalMessages,
     generateMessageId: () => replyId,
-    messageMetadata: ({ part }) => {
-      if (part.type !== "finish") return undefined;
-      const spend = spendFor(providerId, modelId, part.totalUsage);
-      const willContinue = continueTurn && !deadline.aborted && !stopper.signal.aborted;
-      const cont = continuationMetadata(willContinue, continuationCount);
-      if (!spend && !willContinue && continuationCount === 0) return undefined;
-      return { ...(spend ? { spend } : {}), ...cont };
-    },
+    messageMetadata: buildMessageMetadata,
   });
   // The time limit ends the reply like Stop does, which the chat shows as nothing. Say why instead.
   const explained = live.pipeThrough(

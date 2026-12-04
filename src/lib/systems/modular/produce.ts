@@ -11,7 +11,7 @@ import { applyPriceBook, defaultPriceBook, estimateMaterials, type MaterialEstim
 import { bookForJob } from "./job-materials";
 import { reviewIssues } from "./review";
 import { QUOTE_GROUPS, type BomLine, type CutPiece, type PanelScheduleRow, type QuoteGroup } from "../types";
-import { compileDesign } from "./compile";
+import { compileDesign, type CompiledModel } from "./compile";
 import { edgeLength, stockBarCount } from "./geometry";
 import type { DesignDocument } from "./schema";
 import { validateDesign } from "./validate";
@@ -54,11 +54,12 @@ export function produceDesign(
   document: DesignDocument,
   baseCatalog: CatalogItem[],
   book: PriceBook = defaultPriceBook(),
+  precompiled?: CompiledModel,
 ): ProductionResult {
   // The shop's own prices replace the built-in ones. Estimated sheets for this job are added for the pieces below.
   const priced = bookForJob(book, document);
   const catalog = applyPriceBook(baseCatalog, book);
-  const compiled = compileDesign(document);
+  const compiled = precompiled ?? compileDesign(document);
   const issues = validateDesign(document, catalog, book);
   const extrusion = findSku(catalog, SKU.extrusion);
   const panelItem = findSku(catalog, SKU.panel);

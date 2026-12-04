@@ -53,20 +53,28 @@ import {
   cancelScheduled,
   createJob,
   deleteJob,
+  enterDraftJob,
   flushCloud,
+  flushCloudInBackground,
   getActiveChatId,
   getActiveProjectId,
   getCloudError,
+  getJobLoadState,
+  getServerJobLoadState,
   loadChatState,
+  loadProjectWork,
   openStudio,
+  preloadAttachmentUrls,
   reloadJobWork,
   resolveAttachmentUrl,
   scheduleChatMeta,
   setActiveJob,
   showJob,
+  showJobHeader,
   startCloudSync,
   stopChatRun,
   subscribeCloudError,
+  subscribeJobLoadState,
   uploadAttachment,
   type SavedJob,
 } from "@/lib/studio/cloud";
@@ -77,15 +85,14 @@ import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation 
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { inspectionLine, withDuration } from "@/lib/ai/chat-timing";
 import { findingIdsToAccept } from "@/lib/ai/kept-findings";
-import { shouldAutoContinue } from "@/lib/ai/turn-continuation";
+import { canContinueTurn, clearContinuationFlag } from "@/lib/ai/turn-continuation";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
 import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
 import { slimOutboundMessages } from "@/lib/studio/transcript";
 import { describeSelection, mentionOptions, readMentions, type Mention, type MentionOption } from "@/lib/studio/mentions";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
-import { addExtras, applyCostEdits, costEditSchema, designKey, emptyCosting, extraLineSchema, replaceCutExtras, type Costing } from "@/lib/systems/costing";
-import { createEmptyDesign } from "@/lib/systems/modular/patch";
+import { addExtras, applyCostEdits, costEditSchema, designKey, extraLineSchema, replaceCutExtras, type Costing } from "@/lib/systems/costing";
 import { acceptFinding } from "@/lib/systems/modular/review";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 
@@ -113,6 +120,9 @@ type ToolOutput = {
   ms?: number;
 };
 
+/** Synthetic id for an unsaved local New Chat draft (never written to Supabase until the first prompt/file/edit). */
+export const DRAFT_CHAT_ID = "__draft__";
+
 type Thread = {
   id: string;
   projectId: string;
@@ -122,6 +132,8 @@ type Thread = {
   updatedAt: string;
   hasPrice: boolean;
   hasSimulation: boolean;
+  simulationPath: string | null;
+  partCount: number;
 };
 
 /** Stored chat mode in Supabase (kept compatible with the DB check constraint). */
@@ -206,6 +218,13 @@ const ASSEMBLE_MESSAGE = "Assemble the stand from the priced pieces.";
 /** How often a chat whose reply runs on the server checks for the next stored step. */
 const BACKGROUND_POLL_MS = 2000;
 
+type PendingSubmission = {
+  text: string;
+  files: { id: string; name: string; mediaType: string; size?: number; file: File }[];
+  mentions: Mention[];
+  phase: "preparing" | "uploading" | "sending" | "continuing";
+};
+
 type ChatContextValue = {
   threads: Thread[];
   activeId: string;
@@ -223,6 +242,16 @@ type ChatContextValue = {
   removeFile: (id: string) => void;
   openPanel: (panel: ChatPanel) => void;
   busy: boolean;
+  /** True during pre-send work (creating a new chat, uploading attachments, or preparing a send). */
+  submitting: boolean;
+  /** Optimistic user submission shown immediately while pre-send work completes. */
+  pendingSubmission: PendingSubmission | null;
+  /** True when the trailing assistant message paused at a server checkpoint and can be resumed by the user. */
+  canContinue: boolean;
+  /** Resume a paused assistant reply on the same message when the user clicks Continue. */
+  continueReply: () => Promise<void>;
+  /** Hide the Continue prompt for the current paused assistant message. */
+  dismissContinue: () => void;
   /** Stop the reply in progress. Changes already applied stay. */
   stop: () => void;
   /** The last reply was stopped by the user. */
@@ -233,8 +262,19 @@ type ChatContextValue = {
   questionOpen: boolean;
   /** This tab is streaming a reply. Background work on the server is `busy` without this. */
   replying: boolean;
+  /** True as soon as the composer can accept input (immediate for local New Chat draft). */
   ready: boolean;
+  /** True once the sidebar list of past chats has finished loading from Supabase. */
+  threadsLoaded: boolean;
+  /** True while fetching the text transcript of a clicked conversation. */
   opening: boolean;
+  /** Lightweight summary metadata for the active saved thread (available immediately, even before Stage 2 work loads). */
+  activeSimulationPath: string | null;
+  activeHasPrice: boolean;
+  activeHasSimulation: boolean;
+  activePartCount: number;
+  /** Materialize a local draft New Chat into a real DB project/chat on demand (e.g. before template/model/quote save). */
+  ensureJob: (options?: { title?: string; skill?: SkillId }) => Promise<void>;
   error: Error | undefined;
   providerReady: boolean;
   /** The Google image key is set, so a simulation can be generated or edited. */
@@ -300,6 +340,7 @@ export function ChatProvider({
   onOpenPanel,
   onNewChat,
   sceneEmpty,
+  initialProviders,
 }: {
   children: ReactNode;
   onDocument: (document: DesignDocument) => void;
@@ -307,28 +348,46 @@ export function ChatProvider({
   onOpenPanel: (panel: ChatPanel) => void;
   onNewChat?: () => void;
   sceneEmpty: boolean;
+  initialProviders?: Record<string, boolean>;
 }) {
   const settings = useSyncExternalStore(subscribeSettings, getStudioSettings, getServerSettings);
-  const [available, setAvailable] = useState<Record<string, boolean>>({});
+  const [available, setAvailable] = useState<Record<string, boolean>>(() => initialProviders ?? {});
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [threads, setThreads] = useState<Thread[]>([]);
-  const [activeId, setActiveId] = useState("");
-  const [ready, setReady] = useState(false);
+  const [activeId, setActiveId] = useState<string>(DRAFT_CHAT_ID);
+  const [draftSkill, setDraftSkill] = useState<SkillId>("pricing");
+  // Composer is ready immediately as a local draft; only the sidebar list loads asynchronously.
+  const ready = true;
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [opening, setOpening] = useState(false);
   const [stopped, setStopped] = useState(false);
+  const [pendingSubmission, setPendingSubmission] = useState<PendingSubmission | null>(null);
+  const [dismissedContinueIds, setDismissedContinueIds] = useState<ReadonlySet<string>>(() => new Set());
   const [cloudError, setCloudError] = useState<string | null>(null);
   const savedError = useSyncExternalStore(subscribeCloudError, getCloudError, () => null);
   const applied = useRef(new Set<string>());
   const jobs = useRef<SavedJob[]>([]);
   const loadedFor = useRef(null as string | null);
+  /** Monotonic counter so clicking a second chat cancels any older in-flight openThread. */
+  const openSeqRef = useRef(0);
+  /** Synchronous lock preventing double submits while pre-send work (job creation / file uploads) runs. */
+  const submittingRef = useRef(false);
+  /** In-flight Stage 2 project work fetch for the active chat; awaited before sending a prompt so document/costing are never stale. */
+  const workLoadRef = useRef<{ chatId: string; promise: Promise<void> } | null>(null);
+  /** Deduplicates concurrent materialization of a local draft into a real DB job. */
+  const creatingDraftRef = useRef<Promise<SavedJob> | null>(null);
+  /** Last saved chat metadata per chatId so opening/switching a chat never triggers redundant DB writes. */
+  const savedMetaRef = useRef(new Map<string, { title: string; mode: ChatMode }>());
   /** Set while the tab lets go of a reply to open another chat, so that is not shown as a stop. */
   const detaching = useRef(false);
-  const readyRef = useRef(false);
+  const readyRef = useRef(true);
   const skillRef = useRef<SkillId>("pricing");
   const { provider, model } = settings;
-  const skill: SkillId = threads.find((thread) => thread.id === activeId)?.skill ?? "pricing";
+  const isDraft = activeId === DRAFT_CHAT_ID;
+  const activeThread = isDraft ? undefined : threads.find((thread) => thread.id === activeId);
+  const skill: SkillId = isDraft ? draftSkill : (activeThread?.skill ?? "pricing");
 
   const transport = useMemo(
     () =>
@@ -461,13 +520,12 @@ export function ChatProvider({
 
   const { messages, sendMessage, status, error, setMessages, clearError, stop, addToolOutput } = useChat({
     transport,
-    // Continues after the user answers askUser, or when the server paused at a time checkpoint so the turn finishes in a fresh request.
+    // Continues only after the user explicitly submits/skips an askUser card. Time-checkpoint continuations wait for the user's Continue click.
     sendAutomaticallyWhen: ({ messages: history }) =>
-      (lastAssistantMessageIsCompleteWithToolCalls({ messages: history }) && lastStepResolvedAskUser(history) && !userRepliedInChat(history)) ||
-      shouldAutoContinue(history),
+      lastAssistantMessageIsCompleteWithToolCalls({ messages: history }) && lastStepResolvedAskUser(history) && !userRepliedInChat(history),
     // The server stores the turn as it streams, so nothing is saved from here.
     onFinish: ({ message, messages: history, isAbort }) => {
-      // Apply finished tool outputs synchronously before any automatic continuation reads getBooth()/getCosting().
+      // Apply finished tool outputs synchronously so subsequent reads see the latest booth/costing.
       applyToolOutputs(history);
       recordSpend(message.metadata);
       if (isAbort && !detaching.current) setStopped(true);
@@ -495,9 +553,16 @@ export function ChatProvider({
   const imageKeyMissing = providersLoaded && !imageReady;
   /** The open chat has a reply running on the server that this tab is not streaming: after a reload, or after Stop until the server ends. */
   const [background, setBackground] = useState(false);
-  /** Brief handoff between a time-checkpointed request and its automatic continuation, so the working bar does not flicker. */
-  const autoContinuing = status === "ready" && !stopped && shouldAutoContinue(messages);
-  const busy = status === "submitted" || status === "streaming" || background || autoContinuing;
+  const submitting = pendingSubmission !== null;
+  const busy = status === "submitted" || status === "streaming" || background || submitting;
+  const trailingMessageId = messages.at(-1)?.id ?? null;
+  const canContinue =
+    status === "ready" &&
+    !background &&
+    !submitting &&
+    !stopped &&
+    canContinueTurn(messages) &&
+    !(trailingMessageId && dismissedContinueIds.has(trailingMessageId));
 
   // Follow a reply running on the server: show each stored step, and the drawing and costs it saved.
   useEffect(() => {
@@ -533,72 +598,42 @@ export function ChatProvider({
   }, [background, activeId, setMessages]);
 
   useEffect(() => {
+    if (initialProviders && Object.keys(initialProviders).length > 0) return;
     void fetch("/api/providers")
       .then((response) => response.json())
       .then((payload: { available?: Record<string, boolean> }) => setAvailable(payload.available ?? {}))
       .catch(() => setAvailable({}));
-  }, []);
+  }, [initialProviders]);
 
   useEffect(() => {
     startCloudSync();
+    // Start in an instant local draft New Chat (zero DB writes until first prompt/file/edit).
+    enterDraftJob({ client: NO_CLIENT, margin: 20, sourceKind: "description" });
     let cancel = false;
     void openStudio()
-      .then(async (loaded) => {
+      .then((loaded) => {
         if (cancel) return;
-        const isBlankUnassigned = (job: SavedJob | undefined): job is SavedJob =>
-          Boolean(
-            job &&
-              job.messages.length === 0 &&
-              job.document.parts.length === 0 &&
-              job.document.walls.every((wall) => wall.bays.length === 0) &&
-              job.costing.extras.length === 0 &&
-              Object.keys(job.costing.overrides).length === 0 &&
-              !job.simulationPath &&
-              !job.running &&
-              !job.clientId &&
-              !job.clientName.trim(),
-          );
-        const existingBlank = isBlankUnassigned(loaded[0]) ? loaded[0] : loaded.find(isBlankUnassigned);
-        let activeJob = existingBlank;
-        let allJobs =
-          existingBlank && loaded[0]?.chatId !== existingBlank.chatId
-            ? [existingBlank, ...loaded.filter((job) => job.chatId !== existingBlank.chatId)]
-            : loaded;
-        if (!activeJob) {
-          const fresh = await createJob({
-            title: "New chat",
-            mode: "quote",
-            document: createEmptyDesign(),
-            costing: emptyCosting(),
-            client: NO_CLIENT,
-            margin: 20,
-            sourceKind: "description",
-          });
-          if (cancel) return;
-          activeJob = fresh;
-          allJobs = [fresh, ...loaded];
+        for (const job of loaded) {
+          savedMetaRef.current.set(job.chatId, { title: job.title, mode: job.mode });
         }
-        jobs.current = allJobs;
-        showJob(activeJob);
-        markApplied(activeJob.messages);
-        loadedFor.current = activeJob.chatId;
-        setThreads(allJobs.map(threadFrom));
-        setActiveId(activeJob.chatId);
-        setMessages(activeJob.messages);
-        setBackground(activeJob.running);
-        setReady(true);
+        // Preserve any job created during this visit while the sidebar list was still loading.
+        const existingIds = new Set(jobs.current.map((job) => job.chatId));
+        const merged = [...jobs.current, ...loaded.filter((job) => !existingIds.has(job.chatId))];
+        jobs.current = merged;
+        setThreads(merged.map(threadFrom));
+        setThreadsLoaded(true);
       })
       .catch((error: unknown) => {
         if (!cancel) {
           const raw = error instanceof Error ? error.message : "The jobs could not be loaded.";
           setCloudError(raw.length > 300 || raw.trimStart().startsWith("[{") ? "The jobs could not be loaded (response was interrupted). Refresh to try again." : raw);
-          setReady(true);
+          setThreadsLoaded(true);
         }
       });
     return () => {
       cancel = true;
     };
-  }, [setMessages]);
+  }, []);
 
   useEffect(() => {
     const saveNow = () => {
@@ -616,33 +651,45 @@ export function ChatProvider({
   }, []);
 
   useEffect(() => {
-    if (!ready || loadedFor.current === activeId) {
+    if (!ready || isDraft || loadedFor.current === activeId) {
       if (loadedFor.current === activeId) loadedFor.current = null;
       return;
     }
-    jobs.current = jobs.current.map((job) => (job.chatId === activeId ? { ...job, messages, document: getBooth(), costing: getCosting() } : job));
-  }, [messages, activeId, ready]);
+    jobs.current = jobs.current.map((job) =>
+      job.chatId === activeId
+        ? {
+            ...job,
+            messages,
+            loadedMessages: true,
+            ...(job.loadedWork ? { document: getBooth(), costing: getCosting() } : {}),
+          }
+        : job,
+    );
+  }, [messages, activeId, isDraft, ready]);
 
-  const activeThread = threads.find((thread) => thread.id === activeId);
   const activeTitle = activeThread?.title;
   useEffect(() => {
-    if (!ready || !activeId || !activeTitle) return;
-    scheduleChatMeta(activeId, { title: activeTitle, mode: storedModeForSkill(skill) });
-  }, [ready, activeId, activeTitle, skill]);
+    if (!ready || isDraft || !activeId || !activeTitle) return;
+    const mode = storedModeForSkill(skill);
+    const prev = savedMetaRef.current.get(activeId);
+    if (prev && prev.title === activeTitle && prev.mode === mode) return;
+    savedMetaRef.current.set(activeId, { title: activeTitle, mode });
+    scheduleChatMeta(activeId, { title: activeTitle, mode });
+  }, [ready, isDraft, activeId, activeTitle, skill]);
 
   useEffect(() => {
     applyToolOutputs(messages);
   }, [messages, applyToolOutputs]);
 
   function rememberCurrent() {
+    if (isDraft || !activeId) return;
     const currentJob = getJob();
     jobs.current = jobs.current.map((job) =>
       job.chatId === activeId
         ? {
             ...job,
             messages,
-            document: getBooth(),
-            costing: getCosting(),
+            ...(job.loadedWork ? { document: getBooth(), costing: getCosting() } : {}),
             clientId: currentJob.client.id,
             clientName: currentJob.client.name,
             title: threads.find((thread) => thread.id === activeId)?.title ?? job.title,
@@ -655,75 +702,144 @@ export function ChatProvider({
     );
   }
 
-  /** Leave the open chat. A reply still running keeps going on the server and shows again when the chat is reopened. */
-  async function leaveCurrent() {
+  /** Leave the open chat without blocking on network flushes. A reply still running keeps going on the server. */
+  function leaveCurrent() {
+    submittingRef.current = false;
+    setPendingSubmission(null);
     setBackground(false);
     if (status === "submitted" || status === "streaming") {
       detaching.current = true;
-      await stop();
+      void stop();
     }
     rememberCurrent();
-    await flushCloud();
+    flushCloudInBackground();
   }
 
   async function openThread(id: string) {
     onFocus();
-    if (!ready || opening || id === activeId) return;
-    setOpening(true);
-    await leaveCurrent();
+    if (id === activeId) return;
+    const seq = ++openSeqRef.current;
+    leaveCurrent();
     const cached = jobs.current.find((job) => job.chatId === id);
     if (!cached) {
       setOpening(false);
       return;
     }
-    // The stored chat is the truth. The copy in memory is only used when the database cannot be reached.
-    const state = await loadChatState(id);
-    const next = state ? { ...cached, messages: state.messages } : cached;
-    jobs.current = jobs.current.map((job) => (job.chatId === id ? next : job));
-    markApplied(next.messages);
-    loadedFor.current = id;
-    setActiveId(id);
-    showJob(next);
-    setMessages(next.messages);
+
     setStopped(false);
-    // The database holds the assembled design. The copy kept while another chat was open can be older.
-    void reloadJobWork().then(() => {
-      if (getActiveChatId() !== id) return;
-      jobs.current = jobs.current.map((job) => (job.chatId === id ? { ...job, document: getBooth(), costing: getCosting() } : job));
-    });
-    if (state?.running) setBackground(true);
+    clearError();
+    setActiveId(id);
+    showJobHeader(cached);
+
+    // Kick off Stage 1 (slim chat text) and Stage 2 (document, costing, simulation_path) in parallel.
+    const chatPromise = loadChatState(id);
+    const workPromise = loadProjectWork(cached.projectId);
+
+    const workTask = (async () => {
+      const work = await workPromise;
+      if (!work) {
+        if (openSeqRef.current === seq) {
+          // Even if the fetch failed, clear loading indicator so UI doesn't spin forever.
+          const currentCached = jobs.current.find((job) => job.chatId === id);
+          if (currentCached) showJob(currentCached);
+        }
+        return;
+      }
+      const hasParts = work.document.parts.length > 0;
+      const hasWalls = work.document.walls.some((wall) => wall.bays.length > 0);
+      const hasPrice = work.costing.extras.length > 0 || hasParts || hasWalls;
+      let updated: SavedJob | null = null;
+      jobs.current = jobs.current.map((job) => {
+        if (job.chatId !== id) return job;
+        updated = {
+          ...job,
+          document: work.document,
+          costing: work.costing,
+          simulationPath: work.simulationPath,
+          clientId: work.clientId,
+          clientName: work.clientName,
+          sourceKind: work.sourceKind,
+          margin: work.margin,
+          hasPrice,
+          hasParts,
+          hasWalls,
+          assembled: Boolean(work.document.assembled),
+          partCount: work.document.parts.length,
+          loadedWork: true,
+        };
+        return updated;
+      });
+      if (!updated) return;
+      const refreshed: SavedJob = updated;
+      const nextThread = threadFrom(refreshed);
+      savedMetaRef.current.set(id, { title: nextThread.title, mode: storedModeForSkill(nextThread.skill) });
+      setThreads((current) => current.map((thread) => (thread.id === id ? nextThread : thread)));
+      if (openSeqRef.current !== seq) return;
+      showJob(refreshed);
+    })();
+    workLoadRef.current = { chatId: id, promise: workTask };
+
+    // If messages are already cached in memory from earlier this session, paint them immediately (0 ms) and quietly revalidate.
+    if (cached.loadedMessages) {
+      markApplied(cached.messages);
+      loadedFor.current = id;
+      setMessages(cached.messages);
+      setBackground(cached.running);
+      setOpening(false);
+      void preloadAttachmentUrls(extractImageAttachmentUrls(cached.messages));
+      void chatPromise.then((state) => {
+        if (openSeqRef.current !== seq || !state) return;
+        const changed =
+          state.messages.length !== cached.messages.length ||
+          JSON.stringify(state.messages.at(-1) ?? null).length !== JSON.stringify(cached.messages.at(-1) ?? null).length;
+        jobs.current = jobs.current.map((job) =>
+          job.chatId === id ? { ...job, messages: state.messages, running: state.running, loadedMessages: true } : job,
+        );
+        if (changed) {
+          markApplied(state.messages);
+          loadedFor.current = id;
+          setMessages(state.messages);
+          void preloadAttachmentUrls(extractImageAttachmentUrls(state.messages));
+        }
+        setBackground(state.running);
+      });
+      return;
+    }
+
+    // First time opening this chat: show lightweight loader ONLY while Stage 1 slim messages download.
+    setOpening(true);
+    const state = await chatPromise;
+    if (openSeqRef.current !== seq) return;
+    const nextMessages = state ? state.messages : cached.messages;
+    const nextRunning = state ? state.running : cached.running;
+    jobs.current = jobs.current.map((job) =>
+      job.chatId === id ? { ...job, messages: nextMessages, running: nextRunning, loadedMessages: true } : job,
+    );
+    markApplied(nextMessages);
+    loadedFor.current = id;
+    setMessages(nextMessages);
+    setBackground(nextRunning);
     setOpening(false);
+    void preloadAttachmentUrls(extractImageAttachmentUrls(nextMessages));
   }
 
-  async function newChat(initialClient?: ChatClient) {
-    if (!ready || opening) return;
-    await leaveCurrent();
-    setStopped(false);
+  function newChat(initialClient?: ChatClient) {
+    openSeqRef.current += 1;
+    workLoadRef.current = null;
+    leaveCurrent();
     const targetClient = initialClient ?? NO_CLIENT;
-    const created = await createJob({
-      title: "New chat",
-      mode: "quote",
-      document: createEmptyDesign(),
-      costing: emptyCosting(),
-      client: targetClient,
-      margin: 20,
-      sourceKind: "description",
-    });
-    jobs.current = [created, ...jobs.current];
-    const thread = threadFrom(created);
-    loadedFor.current = thread.id;
-    setThreads((currentThreads) => [thread, ...currentThreads]);
-    setActiveId(thread.id);
-    showJob(created);
+    enterDraftJob({ client: targetClient, margin: 20, sourceKind: "description" });
+    setOpening(false);
+    setStopped(false);
+    setDraftSkill("pricing");
+    loadedFor.current = DRAFT_CHAT_ID;
+    setActiveId(DRAFT_CHAT_ID);
     setMessages([]);
     setText("");
     setAttachments([]);
     setAttachError(null);
     clearError();
     onNewChat?.();
-    if (targetClient.name) {
-      setJob({ client: targetClient, margin: 20, sourceKind: "description" });
-    }
     onFocus();
   }
 
@@ -731,81 +847,76 @@ export function ChatProvider({
     const target = threads.find((thread) => thread.id === id);
     if (!target || (busy && id === activeId)) return;
     cancelScheduled(`chat:${id}`);
-    if (id === activeId) {
-      cancelScheduled("design");
-      cancelScheduled("costing");
-      cancelScheduled("job");
-    }
+    cancelScheduled(`design:${target.projectId}`);
+    cancelScheduled(`costing:${target.projectId}`);
+    cancelScheduled(`job:${target.projectId}`);
     try {
       await deleteJob(target.projectId);
     } catch (error) {
       setCloudError(error instanceof Error ? error.message : "The chat could not be deleted.");
       return;
     }
+    savedMetaRef.current.delete(id);
     jobs.current = jobs.current.filter((job) => job.chatId !== id);
     const remaining = threads.filter((thread) => thread.id !== id);
-    if (remaining.length === 0) {
-      const created = await createJob({
-        title: "New chat",
-        mode: "quote",
-        document: createEmptyDesign(),
-        costing: emptyCosting(),
-        client: NO_CLIENT,
-        margin: 20,
-        sourceKind: "description",
-      });
-      jobs.current = [created];
-      loadedFor.current = created.chatId;
-      setThreads([threadFrom(created)]);
-      setActiveId(created.chatId);
-      showJob(created);
-      setMessages([]);
-      onNewChat?.();
-      return;
-    }
     setThreads(remaining);
     if (id === activeId) {
-      const candidate = jobs.current.find((job) => job.chatId === remaining[0].id) ?? jobs.current[0];
-      const state = await loadChatState(candidate.chatId);
-      const next = state ? { ...candidate, messages: state.messages, running: state.running } : candidate;
-      jobs.current = jobs.current.map((job) => (job.chatId === next.chatId ? next : job));
-      markApplied(next.messages);
-      loadedFor.current = next.chatId;
-      setActiveId(next.chatId);
-      showJob(next);
-      setMessages(next.messages);
-      setBackground(next.running);
-    }
-  }
-
-  async function ensureJob() {
-    const thread = threads.find((item) => item.id === activeId);
-    if (thread?.projectId) {
-      if (getActiveProjectId() !== thread.projectId) setActiveJob({ projectId: thread.projectId, chatId: thread.id });
-      return;
-    }
-    const loaded = await openStudio();
-    const job = loaded.find((item) => item.chatId === activeId) ?? loaded[0];
-    if (!job) throw new Error("The job could not be opened.");
-    if (getActiveProjectId() !== job.projectId) {
-      jobs.current = loaded;
-      setThreads(loaded.map(threadFrom));
-      showJob(job);
-      setReady(true);
-      if (job.chatId !== activeId) {
-        markApplied(job.messages);
-        loadedFor.current = job.chatId;
-        setActiveId(job.chatId);
-        setMessages(job.messages);
+      if (remaining.length === 0) {
+        newChat();
+      } else {
+        void openThread(remaining[0].id);
       }
     }
   }
 
-  /** Every request starts here. The server saves the turn to the chat that is open when it is sent. */
-  async function send(message: Parameters<typeof sendMessage>[0], options: Parameters<typeof sendMessage>[1]) {
+  /** Ensure the active chat exists in Supabase. Materializes a local draft New Chat on first submit/file/edit. */
+  async function ensureJob(options?: { title?: string; skill?: SkillId }) {
+    if (activeId !== DRAFT_CHAT_ID) {
+      const thread = threads.find((item) => item.id === activeId);
+      if (thread?.projectId) {
+        if (getActiveProjectId() !== thread.projectId) setActiveJob({ projectId: thread.projectId, chatId: thread.id });
+        return;
+      }
+    }
+    if (!creatingDraftRef.current) {
+      const targetSkill = options?.skill ?? skillRef.current;
+      const mode = storedModeForSkill(targetSkill);
+      const title = options?.title?.trim() || "New chat";
+      const currentMeta = getJob();
+      creatingDraftRef.current = createJob({
+        title,
+        mode,
+        document: getBooth(),
+        costing: getCosting(),
+        client: currentMeta.client,
+        margin: currentMeta.margin,
+        sourceKind: currentMeta.sourceKind,
+      }).finally(() => {
+        creatingDraftRef.current = null;
+      });
+    }
+    const created = await creatingDraftRef.current;
+    savedMetaRef.current.set(created.chatId, { title: created.title, mode: created.mode });
+    jobs.current = [created, ...jobs.current.filter((job) => job.chatId !== created.chatId)];
+    const thread = { ...threadFrom(created), skill: options?.skill ?? skillRef.current };
+    loadedFor.current = created.chatId;
+    setActiveJob({ projectId: created.projectId, chatId: created.chatId });
+    showJob(created);
+    setThreads((current) => [thread, ...current.filter((item) => item.id !== thread.id)]);
+    setActiveId(created.chatId);
+  }
+
+  /** Finish any pending Stage 2 project load and pull Blender changes before dispatching a request. */
+  async function prepareSend(startSeq: number): Promise<boolean> {
     setStopped(false);
+    // If Stage 2 project work is still loading for an opened chat, finish it before sending so the server sees the full design & costing.
+    if (workLoadRef.current && workLoadRef.current.chatId === getActiveChatId()) {
+      await workLoadRef.current.promise;
+    }
+    if (openSeqRef.current !== startSeq) return false;
     if (blenderLinked()) {
       const pulled = await pullDesign(getBooth());
+      if (openSeqRef.current !== startSeq) return false;
       if (pulled && designKey(pulled) !== designKey(getBooth())) {
         markPulled(pulled);
         onDocument(pulled);
@@ -813,16 +924,65 @@ export function ChatProvider({
         jobs.current = jobs.current.map((job) => (job.chatId === id ? { ...job, document: pulled } : job));
       }
     }
-    await sendMessage(message, options);
+    return openSeqRef.current === startSeq;
+  }
+
+  /**
+   * Dispatch a request to useChat without blocking composer cleanup on full stream completion.
+   * Passing `files` as an array ensures AbstractChat.sendMessage pushes the user message and flips
+   * status to "submitted" synchronously before awaiting network streaming.
+   */
+  function dispatchSend(
+    message: { text: string; files?: { type: "file"; mediaType: string; filename: string; url: string }[]; metadata?: unknown } | undefined,
+    options: Parameters<typeof sendMessage>[1],
+  ) {
+    const promise = sendMessage(message ? { ...message, files: message.files ?? [] } : undefined, options);
+    setPendingSubmission(null);
+    submittingRef.current = false;
+    void promise.catch(() => undefined);
   }
 
   /** Stop ends the reply on the server. The chat follows it until the server has stored where it stopped. */
   function stopReply() {
-    if (!busy || !activeId) return;
+    if (!busy || submitting || !activeId || activeId === DRAFT_CHAT_ID) return;
     void stopChatRun(activeId);
     if (status === "submitted" || status === "streaming") void stop();
     else setStopped(true);
+    setMessages((current) => clearContinuationFlag(current));
     setBackground(true);
+  }
+
+  /** Resume a paused assistant reply on the same message only when the user clicks Continue. */
+  async function continueReply() {
+    if (submittingRef.current || busy || !providerReady || !canContinueTurn(messages)) return;
+    submittingRef.current = true;
+    clearError();
+    setAttachError(null);
+    setPendingSubmission({ text: "", files: [], mentions: [], phase: "continuing" });
+    const startSeq = openSeqRef.current;
+    try {
+      const readyToSend = await prepareSend(startSeq);
+      if (!readyToSend) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      dispatchSend(undefined, { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } });
+    } catch (err) {
+      setPendingSubmission(null);
+      submittingRef.current = false;
+      setAttachError(err instanceof Error ? err.message : "Could not continue the reply.");
+    }
+  }
+
+  function dismissContinue() {
+    const id = messages.at(-1)?.id;
+    if (!id) return;
+    setDismissedContinueIds((current) => {
+      const next = new Set(current);
+      next.add(id);
+      return next;
+    });
   }
 
   async function submit(event?: FormEvent) {
@@ -830,63 +990,115 @@ export function ChatProvider({
     const trimmed = text.trim();
     const streamingNow = status === "submitted" || status === "streaming";
     const pendingQuestions = openAskUserCallIds(messages);
-    if ((!trimmed && attachments.length === 0) || streamingNow || !providerReady) return;
+    if (submittingRef.current || (!trimmed && attachments.length === 0) || streamingNow || !providerReady) return;
     if (busy && pendingQuestions.length === 0) return;
+
+    submittingRef.current = true;
+    const draftText = text;
+    const draftAttachments = attachments;
+    const sentText = trimmed || defaultAttachmentPrompt(skillRef.current);
+    const mentions = describeSelection(getBooth(), getSelection());
+    const startSeq = openSeqRef.current;
+    const nextTitle = trimmed ? formatChatTitle(trimmed, 48) : "New chat";
+
     clearError();
-    if (attachments.length > 0) {
-      try {
-        await ensureJob();
-      } catch (error) {
-        setAttachError(error instanceof Error ? error.message : "The job could not be opened.");
-        return;
+    setAttachError(null);
+    setText("");
+    setAttachments([]);
+    setPendingSubmission({
+      text: sentText,
+      files: draftAttachments.map(({ id, file }) => ({
+        id,
+        name: file.name,
+        mediaType: file.type || "image/png",
+        size: file.size,
+        file,
+      })),
+      mentions,
+      phase: activeId === DRAFT_CHAT_ID ? "preparing" : draftAttachments.length > 0 ? "uploading" : "sending",
+    });
+
+    const restoreDraft = (message: string) => {
+      if (openSeqRef.current === startSeq) {
+        setText((current) => (current ? current : draftText));
+        setAttachments((current) => (current.length > 0 ? current : draftAttachments));
+        setAttachError(message);
       }
+      setPendingSubmission(null);
+      submittingRef.current = false;
+    };
+
+    try {
+      await ensureJob({ title: nextTitle, skill: skillRef.current });
+    } catch (error) {
+      restoreDraft(error instanceof Error ? error.message : "The job could not be created.");
+      return;
     }
-    if (trimmed) {
+    if (openSeqRef.current !== startSeq) {
+      setPendingSubmission(null);
+      submittingRef.current = false;
+      return;
+    }
+    const targetChatId = getActiveChatId();
+    if (trimmed && targetChatId) {
       setThreads((current) =>
         current.map((thread) =>
-          thread.id === activeId && thread.title === "New chat" ? { ...thread, title: formatChatTitle(trimmed, 48) } : thread,
+          thread.id === targetChatId && thread.title === "New chat" ? { ...thread, title: nextTitle } : thread,
         ),
       );
     }
-    let files: { type: "file"; mediaType: string; filename: string; url: string }[] | undefined;
-    if (attachments.length > 0) {
+    let files: { type: "file"; mediaType: string; filename: string; url: string }[] = [];
+    if (draftAttachments.length > 0) {
+      setPendingSubmission((current) => (current ? { ...current, phase: "uploading" } : current));
       try {
         files = await Promise.all(
-          attachments.map(async ({ file }) => {
+          draftAttachments.map(async ({ file }) => {
             // The file is already in storage. The link keeps this request under the platform body limit.
             const path = await uploadAttachment(file);
             return { type: "file" as const, mediaType: file.type || "image/png", filename: file.name, url: `sb://studio-attachments/${path}` };
           }),
         );
       } catch (error) {
-        setAttachError(error instanceof Error ? error.message : "The file could not be saved.");
+        restoreDraft(error instanceof Error ? error.message : "The file could not be saved.");
+        return;
+      }
+      if (openSeqRef.current !== startSeq) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
         return;
       }
     }
-    const mentions = describeSelection(getBooth(), getSelection());
-    // A typed message has to close the paused question first. The note tells the model this was not a Skip click.
-    if (pendingQuestions.length > 0) {
-      setStopped(false);
-      setBackground(false);
-      for (const toolCallId of pendingQuestions) {
-        await addToolOutput({
-          tool: "askUser",
-          toolCallId,
-          output: { answers: [], skipped: true, note: ASK_USER_CHAT_NOTE },
-        });
+    setPendingSubmission((current) => (current ? { ...current, phase: "sending" } : current));
+    try {
+      // A typed message has to close the paused question first. The note tells the model this was not a Skip click.
+      if (pendingQuestions.length > 0) {
+        setStopped(false);
+        setBackground(false);
+        for (const toolCallId of pendingQuestions) {
+          await addToolOutput({
+            tool: "askUser",
+            toolCallId,
+            output: { answers: [], skipped: true, note: ASK_USER_CHAT_NOTE },
+          });
+        }
       }
+      const readyToSend = await prepareSend(startSeq);
+      if (!readyToSend) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      dispatchSend(
+        {
+          text: sentText,
+          files,
+          ...(mentions.length > 0 ? { metadata: { mentions } } : {}),
+        },
+        { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
+      );
+    } catch (error) {
+      restoreDraft(error instanceof Error ? error.message : "Could not send your message.");
     }
-    await send(
-      {
-        text: trimmed || defaultAttachmentPrompt(skillRef.current),
-        files,
-        ...(mentions.length > 0 ? { metadata: { mentions } } : {}),
-      },
-      { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
-    );
-    setText("");
-    setAttachments([]);
-    setAttachError(null);
   }
 
   function addFiles(incoming: File[]) {
@@ -905,62 +1117,115 @@ export function ChatProvider({
   }
 
   async function requestSimulationEdit(edit: { instruction: string; region: ImageRegion; baseImage: string; references: { name: string; url: string }[] }) {
-    if (busy || !providerReady || !imageReady) return;
+    if (submittingRef.current || busy || !providerReady || !imageReady) return;
+    submittingRef.current = true;
     clearError();
+    setAttachError(null);
     // This request is an image edit. The thread mode stays Engineering, and requestMode is not set to "image".
-    // send() merges { mode: "image" } over the transport body for this call only. An automatic resend
+    // dispatchSend() merges { mode: "image" } over the transport body for this call only. An automatic resend
     // reads requestMode, which the layout effect keeps on the open mode.
     const placed = edit.references.length > 0 ? "Print the uploaded artwork in that area, fitted to the surface and lit like the rest of the stand." : "";
     const instruction = edit.instruction.trim();
-    const text = [regionLine(edit.region), placed, instruction || "Apply the change in that area only."].filter(Boolean).join("\n\n");
-    setThreads((current) =>
-      current.map((thread) =>
-        thread.id === activeId && thread.title === "New chat" ? { ...thread, title: formatChatTitle(instruction || "Edit the simulation", 48) } : thread,
-      ),
-    );
+    const editText = [regionLine(edit.region), placed, instruction || "Apply the change in that area only."].filter(Boolean).join("\n\n");
+    const editTitle = formatChatTitle(instruction || "Edit the simulation", 48);
+    const startSeq = openSeqRef.current;
+    setPendingSubmission({ text: editText, files: [], mentions: [], phase: "uploading" });
     try {
-      await ensureJob();
+      await ensureJob({ title: editTitle, skill: "simulation" });
+      if (openSeqRef.current !== startSeq) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      const targetChatId = getActiveChatId();
+      if (targetChatId) {
+        setThreads((current) =>
+          current.map((thread) =>
+            thread.id === targetChatId && thread.title === "New chat" ? { ...thread, title: editTitle } : thread,
+          ),
+        );
+      }
+      const files = [
+        { type: "file" as const, mediaType: "image/png", filename: `simulation-${createId()}.png`, url: edit.baseImage },
+        ...edit.references.slice(0, 4).map((file) => ({
+          type: "file" as const,
+          mediaType: file.url.match(/^data:(image\/[a-z0-9.+-]+);/i)?.[1] || "image/png",
+          filename: file.name,
+          url: file.url,
+        })),
+      ];
+      for (const part of files) {
+        const blob = await fetch(part.url).then((response) => response.blob());
+        const path = await uploadAttachment(new File([blob], part.filename, { type: part.mediaType }));
+        part.url = `sb://studio-attachments/${path}`;
+      }
+      setPendingSubmission((current) => (current ? { ...current, phase: "sending" } : current));
+      const readyToSend = await prepareSend(startSeq);
+      if (!readyToSend) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      dispatchSend(
+        {
+          text: editText,
+          files,
+          metadata: { simulationEdit: { region: edit.region } },
+        },
+        { body: { skill: "simulation", mode: "image" } },
+      );
     } catch (error) {
-      setAttachError(error instanceof Error ? error.message : "The job could not be opened.");
-      return;
+      setPendingSubmission(null);
+      submittingRef.current = false;
+      setAttachError(error instanceof Error ? error.message : "The simulation edit could not be sent.");
     }
-    const files = [
-      { type: "file" as const, mediaType: "image/png", filename: `simulation-${createId()}.png`, url: edit.baseImage },
-      ...edit.references.slice(0, 4).map((file) => ({
-        type: "file" as const,
-        mediaType: file.url.match(/^data:(image\/[a-z0-9.+-]+);/i)?.[1] || "image/png",
-        filename: file.name,
-        url: file.url,
-      })),
-    ];
-    for (const part of files) {
-      const blob = await fetch(part.url).then((response) => response.blob());
-      const path = await uploadAttachment(new File([blob], part.filename, { type: part.mediaType }));
-      part.url = `sb://studio-attachments/${path}`;
-    }
-    await send(
-      {
-        text,
-        files,
-        metadata: { simulationEdit: { region: edit.region } },
-      },
-      { body: { skill: "simulation", mode: "image" } },
-    );
   }
 
   function setSkill(next: SkillId) {
     skillRef.current = next;
     requestSkill = next;
+    if (activeId === DRAFT_CHAT_ID) {
+      setDraftSkill(next);
+      return;
+    }
     setThreads((current) => current.map((thread) => (thread.id === activeId ? { ...thread, skill: next } : thread)));
   }
 
   async function runSkill(next: SkillId, prompt: string) {
-    if (busy || !providerReady) return;
+    if (submittingRef.current || busy || !providerReady) return;
     if (next === "simulation" && !imageReady) return;
     if ((next === "assemble" || next === "check") && getBooth().parts.length === 0) return;
+    submittingRef.current = true;
     clearError();
-    setSkill(next);
-    await send({ text: prompt }, { body: { skill: next, mode: sentLegacyMode(next) } });
+    setAttachError(null);
+    const startSeq = openSeqRef.current;
+    setPendingSubmission({
+      text: prompt,
+      files: [],
+      mentions: [],
+      phase: activeId === DRAFT_CHAT_ID ? "preparing" : "sending",
+    });
+    try {
+      await ensureJob({ title: formatChatTitle(prompt, 48), skill: next });
+      if (openSeqRef.current !== startSeq) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      setSkill(next);
+      setPendingSubmission((current) => (current ? { ...current, phase: "sending" } : current));
+      const readyToSend = await prepareSend(startSeq);
+      if (!readyToSend) {
+        setPendingSubmission(null);
+        submittingRef.current = false;
+        return;
+      }
+      dispatchSend({ text: prompt }, { body: { skill: next, mode: sentLegacyMode(next) } });
+    } catch (error) {
+      setPendingSubmission(null);
+      submittingRef.current = false;
+      setAttachError(error instanceof Error ? error.message : "The job could not be created.");
+    }
   }
 
   async function assembleStand() {
@@ -1017,13 +1282,24 @@ export function ChatProvider({
     },
     openPanel: onOpenPanel,
     busy,
+    submitting,
+    pendingSubmission,
+    canContinue,
+    continueReply,
+    dismissContinue,
     stop: stopReply,
     stopped,
     assembling: busy && skill === "assemble",
     questionOpen: openAskUserCallIds(messages).length > 0,
     replying: status === "submitted" || status === "streaming",
     ready,
+    threadsLoaded,
     opening,
+    activeSimulationPath: activeThread?.simulationPath ?? null,
+    activeHasPrice: activeThread?.hasPrice ?? false,
+    activeHasSimulation: activeThread?.hasSimulation ?? false,
+    activePartCount: activeThread?.partCount ?? 0,
+    ensureJob,
     error: error ?? (cloudError || savedError ? new Error(cloudError || savedError || "") : undefined),
     providerReady,
     imageReady,
@@ -1243,7 +1519,7 @@ function DeleteChatDialog({
 }
 
 export function ChatList() {
-  const { threads, activeId, openThread, newChat, deleteChat, busy, ready } = useChatStudio();
+  const { threads, activeId, openThread, newChat, deleteChat, busy, threadsLoaded } = useChatStudio();
   const activeJob = useSyncExternalStore(subscribeJob, getJob, getServerJob);
   const activeBooth = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const activeCosting = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
@@ -1296,7 +1572,7 @@ export function ChatList() {
           ? {
               ...thread,
               clientName: activeJob.client.name,
-              hasPrice: jobHasPrice(activeBooth, activeCosting),
+              hasPrice: thread.hasPrice || jobHasPrice(activeBooth, activeCosting),
               hasSimulation: thread.hasSimulation || Boolean(activeSim),
             }
           : thread,
@@ -1517,7 +1793,7 @@ export function ChatList() {
         </form>
       ) : null}
 
-      {!ready ? (
+      {!threadsLoaded ? (
         <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pl-2.5 pr-3 pt-1 pb-3" aria-busy="true" aria-label="Loading chats">
           {[0, 1, 2].map((row) => (
             <li key={row} className="h-8 animate-pulse rounded-lg bg-sidebar-raised" />
@@ -1786,16 +2062,36 @@ function jobHasPrice(document: DesignDocument, costing: Costing) {
   );
 }
 
+function extractImageAttachmentUrls(messages: UIMessage[]): string[] {
+  const urls: string[] = [];
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    for (const part of message.parts) {
+      if (part.type === "file" && part.mediaType !== "application/pdf" && part.url?.startsWith("sb://")) {
+        urls.push(part.url);
+      }
+    }
+  }
+  return urls;
+}
+
 function threadFrom(job: SavedJob): Thread {
+  const skill = job.loadedWork
+    ? defaultSkillForJob({ mode: job.mode, document: job.document })
+    : defaultSkillForJob({ mode: job.mode, hasParts: job.hasParts, hasWalls: job.hasWalls, assembled: job.assembled });
+  const hasPrice = job.loadedWork ? jobHasPrice(job.document, job.costing) : job.hasPrice;
+  const partCount = job.loadedWork ? job.document.parts.length : job.partCount;
   return {
     id: job.chatId,
     projectId: job.projectId,
     title: job.title,
-    skill: defaultSkillForJob({ mode: job.mode, document: job.document }),
+    skill,
     clientName: job.clientName ?? "",
     updatedAt: job.updatedAt || "",
-    hasPrice: jobHasPrice(job.document, job.costing),
+    hasPrice,
     hasSimulation: Boolean(job.simulationPath),
+    simulationPath: job.simulationPath,
+    partCount,
   };
 }
 
@@ -1862,36 +2158,40 @@ function hashSeed(value: string) {
   return hash;
 }
 
-/** Mode-aware, rotating ProInk greeting (warm, short, and time-of-day aware). */
-function emptyChatGreeting(input: { skill: SkillId; userName?: string; seed: number; hour: number }) {
+/** Mode-aware, rotating ProInk greeting (hydration-safe: uses a server-provided seed and omits timezone-sensitive hour when null). */
+function emptyChatGreeting(input: { skill: SkillId; userName?: string; seed: number; hour: number | null }) {
   const name = input.userName?.trim().split(/\s+/)[0] ?? "";
-  const timeOfDay = input.hour < 12 ? "morning" : input.hour < 18 ? "afternoon" : "evening";
+  const timeOfDay = input.hour === null ? null : input.hour < 12 ? "morning" : input.hour < 18 ? "afternoon" : "evening";
 
   const pricingTimeLine =
-    timeOfDay === "morning"
-      ? name
-        ? `Morning, ${name}. What are we pricing?`
-        : "Morning. What are we pricing?"
-      : timeOfDay === "afternoon"
+    timeOfDay === null
+      ? null
+      : timeOfDay === "morning"
         ? name
-          ? `Afternoon, ${name}. What's next to price?`
-          : "Afternoon. What's next to price?"
-        : name
-          ? `Still at it, ${name}? Let's get it priced.`
-          : "Still at it? Let's get it priced.";
+          ? `Morning, ${name}. What are we pricing?`
+          : "Morning. What are we pricing?"
+        : timeOfDay === "afternoon"
+          ? name
+            ? `Afternoon, ${name}. What's next to price?`
+            : "Afternoon. What's next to price?"
+          : name
+            ? `Still at it, ${name}? Let's get it priced.`
+            : "Still at it? Let's get it priced.";
 
   const engineeringTimeLine =
-    timeOfDay === "morning"
-      ? name
-        ? `Morning, ${name}. What's on the bench?`
-        : "Morning. What's on the bench?"
-      : timeOfDay === "afternoon"
+    timeOfDay === null
+      ? null
+      : timeOfDay === "morning"
         ? name
-          ? `Afternoon, ${name}. What's next?`
-          : "Afternoon. What's next?"
-        : name
-          ? `Still at it, ${name}? What's going up next?`
-          : "Still at it? What's going up next?";
+          ? `Morning, ${name}. What's on the bench?`
+          : "Morning. What's on the bench?"
+        : timeOfDay === "afternoon"
+          ? name
+            ? `Afternoon, ${name}. What's next?`
+            : "Afternoon. What's next?"
+          : name
+            ? `Still at it, ${name}? What's going up next?`
+            : "Still at it? What's going up next?";
 
   const pools: Record<SkillId, string[]> = {
     pricing: [
@@ -1899,7 +2199,7 @@ function emptyChatGreeting(input: { skill: SkillId; userName?: string; seed: num
       name ? `Got a new brief, ${name}?` : "Got a new brief?",
       name ? `Which stand are we quoting, ${name}?` : "Which stand are we quoting?",
       name ? `What's on the workbench, ${name}?` : "What's on the workbench?",
-      pricingTimeLine,
+      ...(pricingTimeLine ? [pricingTimeLine] : []),
     ],
     simulation: [
       name ? `What are we visualizing today, ${name}?` : "What are we visualizing today?",
@@ -1912,7 +2212,7 @@ function emptyChatGreeting(input: { skill: SkillId; userName?: string; seed: num
       name ? `What's on the workbench, ${name}?` : "What's on the workbench?",
       name ? `Which stand is next, ${name}?` : "Which stand is next?",
       name ? `What's going up next, ${name}?` : "What's going up next?",
-      engineeringTimeLine,
+      ...(engineeringTimeLine ? [engineeringTimeLine] : []),
     ],
     assemble: [
       name ? `What are we building today, ${name}?` : "What are we building today?",
@@ -2069,7 +2369,7 @@ function MessageFileCard({
   onPreview: () => void;
 }) {
   const isPdf = item.mediaType === "application/pdf";
-  const { src, loading } = useResolvedPreviewUrl({ url: item.url, enabled: !isPdf && Boolean(item.url) });
+  const { src, loading } = useResolvedPreviewUrl({ file: item.file, url: item.url, enabled: !isPdf && Boolean(item.file || item.url) });
 
   return (
     <button
@@ -2306,27 +2606,30 @@ function DropOverlay() {
 export function ChatConversation({
   above,
   userName,
+  greetingSeed = 0,
   composerRef,
   docked = false,
 }: {
   above?: ReactNode;
   userName?: string;
+  greetingSeed?: number;
   composerRef?: RefObject<ChatComposerHandle | null>;
   docked?: boolean;
 }) {
   const chat = useChatStudio();
-  const empty = chat.messages.length === 0 && !chat.opening;
+  const empty = chat.messages.length === 0 && !chat.opening && !chat.pendingSubmission;
   const scrollerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
     node.scrollTo({ top: node.scrollHeight });
-  }, [chat.messages, chat.busy]);
+  }, [chat.messages, chat.busy, chat.pendingSubmission, chat.canContinue]);
   const design = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const selection = useSyncExternalStore(subscribeSelection, getSelection, getServerSelection);
   const costing = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
   const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
   const job = useSyncExternalStore(subscribeJob, getJob, getServerJob);
+  const loadState = useSyncExternalStore(subscribeJobLoadState, getJobLoadState, getServerJobLoadState);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
@@ -2334,10 +2637,6 @@ export function ChatConversation({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [previewState, setPreviewState] = useState<{ items: PreviewFileItem[]; index: number } | null>(null);
   const dragDepthRef = useRef(0);
-  const [greetingMeta] = useState(() => ({
-    visitSeed: Math.floor(Math.random() * 997),
-    hour: new Date().getHours(),
-  }));
 
   useEffect(() => {
     function clearDrag() {
@@ -2406,10 +2705,10 @@ export function ChatConversation({
   );
   const hasPricedCosts = costing.extras.length > 0 || Object.keys(costing.overrides).length > 0 || design.parts.length > 0;
   const nextAction =
-    !empty && !chat.busy && !chat.questionOpen && !chat.stopped && !chat.error && chat.providerReady
+    !empty && !loadState.workLoading && !chat.busy && !chat.questionOpen && !chat.stopped && !chat.error && chat.providerReady
       ? nextSkillAction({
           skill: chat.skill,
-          hasSimulation: Boolean(liveSimulation.image || savedSimulation),
+          hasSimulation: Boolean(liveSimulation.image || savedSimulation || chat.activeHasSimulation),
           hasPricedCosts,
           partCount: design.parts.length,
           assembled: Boolean(design.assembled),
@@ -2519,7 +2818,11 @@ export function ChatConversation({
     };
   });
 
-  const canSend = chat.providerReady && (!chat.busy || (chat.questionOpen && !chat.replying)) && (chat.text.trim().length > 0 || chat.attachments.length > 0);
+  const canSend =
+    chat.providerReady &&
+    !chat.submitting &&
+    (!chat.busy || (chat.questionOpen && !chat.replying)) &&
+    (chat.text.trim().length > 0 || chat.attachments.length > 0);
 
   const composer = (
     <form onSubmit={chat.submit} className="relative">
@@ -2646,7 +2949,17 @@ export function ChatConversation({
             <ModelPicker side="top" align="left" variant="ghost" imageFocus={chat.skill === "simulation"} />
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {chat.busy && !(chat.questionOpen && !chat.replying) ? (
+            {chat.submitting ? (
+              <button
+                type="button"
+                disabled
+                aria-label="Sending"
+                title="Sending…"
+                className="flex h-8 w-8 cursor-wait items-center justify-center rounded-full border border-accent-line bg-accent-soft text-accent"
+              >
+                <BrandMark size={14} spinning />
+              </button>
+            ) : chat.busy && !(chat.questionOpen && !chat.replying) ? (
               <button
                 type="button"
                 aria-label="Stop"
@@ -2703,8 +3016,8 @@ export function ChatConversation({
     const greeting = emptyChatGreeting({
       skill: chat.skill,
       userName,
-      seed: greetingMeta.visitSeed + hashSeed(chat.activeId),
-      hour: greetingMeta.hour,
+      seed: greetingSeed + hashSeed(chat.activeId),
+      hour: null,
     });
     return (
       <section
@@ -2773,7 +3086,7 @@ export function ChatConversation({
                   key={message.id}
                   message={message}
                   docked={docked}
-                  live={chat.busy && !chat.questionOpen && message === chat.messages.at(-1)}
+                  live={chat.busy && !chat.submitting && !chat.questionOpen && message === chat.messages.at(-1)}
                   openPanel={chat.openPanel}
                   onAnswer={chat.answerQuestion}
                 />
@@ -2826,13 +3139,78 @@ export function ChatConversation({
               </div>
             );
           })}
+          {chat.pendingSubmission && (chat.pendingSubmission.text.trim() || chat.pendingSubmission.files.length > 0 || chat.pendingSubmission.mentions.length > 0) ? (
+            <div className="animate-rise ml-auto flex max-w-[88%] flex-col items-end gap-2">
+              {chat.pendingSubmission.files.length > 0 ? (
+                <div className="flex flex-wrap justify-end gap-2">
+                  {chat.pendingSubmission.files.map((item, idx) => (
+                    <MessageFileCard
+                      key={item.id}
+                      item={item}
+                      docked={docked}
+                      onPreview={() => setPreviewState({ items: chat.pendingSubmission!.files, index: idx })}
+                    />
+                  ))}
+                </div>
+              ) : null}
+              {chat.pendingSubmission.text.trim() || chat.pendingSubmission.mentions.length > 0 ? (
+                <article
+                  className={`w-fit max-w-full space-y-1.5 rounded-2xl bg-raised font-normal break-words text-ink ${
+                    docked ? "px-3.5 py-2 text-[13.5px] leading-[1.48]" : "px-4 py-2.5 text-[14px] leading-[1.52]"
+                  }`}
+                >
+                  <MentionChips mentions={chat.pendingSubmission.mentions} />
+                  {chat.pendingSubmission.text.trim() ? <p className="whitespace-pre-wrap">{chat.pendingSubmission.text}</p> : null}
+                </article>
+              ) : null}
+            </div>
+          ) : null}
           {chat.busy && !chat.questionOpen ? (
-            <WorkingBar activity={currentActivity(chat.messages)} pulse={progressPulse(chat.messages)} onStop={chat.stop} />
+            <WorkingBar
+              activity={
+                chat.pendingSubmission?.phase === "preparing"
+                  ? "Starting chat…"
+                  : chat.pendingSubmission?.phase === "uploading"
+                    ? "Uploading files…"
+                    : chat.pendingSubmission?.phase === "continuing"
+                      ? "Continuing…"
+                      : chat.pendingSubmission?.phase === "sending"
+                        ? "Sending…"
+                        : currentActivity(chat.messages)
+              }
+              pulse={chat.pendingSubmission ? `pending:${chat.pendingSubmission.phase}` : progressPulse(chat.messages)}
+              onStop={chat.submitting ? undefined : chat.stop}
+            />
           ) : chat.stopped ? (
             <p className="flex items-center gap-2 px-1 text-[13px] text-muted">
               <CircleSlash size={13} className="shrink-0" aria-hidden="true" />
               Stopped. Changes made before you stopped are kept.
             </p>
+          ) : chat.canContinue ? (
+            <div className="animate-rise flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-line bg-panel px-3.5 py-2.5 shadow-soft">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-ink">Paused before finishing</p>
+                <p className="text-xs text-muted">Progress so far is saved. Continue from where it stopped, or send a new message.</p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={chat.dismissContinue}
+                  className="rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-panel hover:text-ink"
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  disabled={!chat.providerReady}
+                  onClick={() => void chat.continueReply()}
+                  className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Continue
+                  <ArrowRight size={13} strokeWidth={2.25} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
           ) : nextAction ? (
             <div className="animate-rise flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5 shadow-soft">
               <div className="min-w-0 flex-1">
@@ -3151,7 +3529,7 @@ function clock(seconds: number) {
 }
 
 /** Shown while a reply runs: what is happening, for how long, and a way to stop it. */
-function WorkingBar({ activity, pulse, onStop }: { activity: string; pulse: string; onStop: () => void }) {
+function WorkingBar({ activity, pulse, onStop }: { activity: string; pulse: string; onStop?: () => void }) {
   const now = useNow();
   const [started] = useState(now);
   const [seen, setSeen] = useState({ pulse, at: now });
@@ -3165,10 +3543,12 @@ function WorkingBar({ activity, pulse, onStop }: { activity: string; pulse: stri
       </span>
       <span className="font-mono text-[12px] text-subtle tabular-nums">{clock(Math.max(0, Math.floor((now - started) / 1000)))}</span>
       {quiet ? <span className="text-xs text-subtle">Still working. You can stop at any time.</span> : null}
-      <button type="button" onClick={onStop} className="ml-auto flex items-center gap-1.5 rounded-md border border-line px-2 py-0.5 text-xs font-medium text-muted transition-colors hover:bg-raised hover:text-ink">
-        <Square size={8} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-        Stop
-      </button>
+      {onStop ? (
+        <button type="button" onClick={onStop} className="ml-auto flex items-center gap-1.5 rounded-md border border-line px-2 py-0.5 text-xs font-medium text-muted transition-colors hover:bg-raised hover:text-ink">
+          <Square size={8} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+          Stop
+        </button>
+      ) : null}
     </div>
   );
 }

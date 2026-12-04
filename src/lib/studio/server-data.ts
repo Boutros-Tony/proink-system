@@ -29,8 +29,8 @@ type MaterialRow = {
 type ItemRow = { id: string; name: string; group: PriceBook["items"][number]["group"]; unit: string; price_cents: number };
 
 /** The shop's prices from the database. An empty book falls back to the starting prices. */
-export async function loadShopPriceBook(): Promise<PriceBook> {
-  const gate = await requireStudio();
+export async function loadShopPriceBook(existingGate?: StudioGate): Promise<PriceBook> {
+  const gate = existingGate ?? (await requireStudio());
   if (!gate) return defaultPriceBook();
   const [materials, items, catalog, rules] = await Promise.all([
     gate.supabase.from("studio_materials").select("*"),
@@ -216,6 +216,18 @@ export async function expandStoredFiles(
     })),
   );
   return { messages: expanded, failed, status };
+}
+
+/** Load stored messages for a chat so the server can rehydrate provider metadata stripped from UI payloads. */
+export async function loadStoredChatMessages(gate: StudioGate, chatId: string, projectId: string): Promise<UIMessage[]> {
+  const { data, error } = await gate.supabase
+    .from("studio_chats")
+    .select("messages")
+    .eq("id", chatId)
+    .eq("project_id", projectId)
+    .maybeSingle();
+  if (error || !data || !Array.isArray(data.messages)) return [];
+  return data.messages as UIMessage[];
 }
 
 /**

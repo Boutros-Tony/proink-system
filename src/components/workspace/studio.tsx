@@ -79,6 +79,15 @@ import { providerById } from "@/lib/ai/models";
 import { addModelFile } from "@/lib/files/add-model";
 import type { OpenedProject } from "@/lib/files/project-file";
 import { getAssets, restoreAssets } from "@/lib/studio/assets";
+import {
+  ensureSimulationLoaded,
+  getActiveProjectId,
+  getJobLoadState,
+  getServerJobLoadState,
+  loadDesignAssets,
+  loadDesignMeshes,
+  subscribeJobLoadState,
+} from "@/lib/studio/cloud";
 import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
 import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import {
@@ -96,7 +105,8 @@ import { getSelection, getServerSelection, setSelection, subscribeSelection } fr
 import { getServerSimulation, getSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { applyCosting } from "@/lib/systems/costing";
-import { compileDesign } from "@/lib/systems/modular/compile";
+import type { PriceBook } from "@/lib/systems/materials";
+import { compileDesign, type CompiledModel } from "@/lib/systems/modular/compile";
 import {
   applyTransform,
   duplicateParts,
@@ -111,15 +121,52 @@ import {
   type Transform,
 } from "@/lib/systems/modular/ops";
 import { applyDesignPatch, createEmptyDesign, setBayKind } from "@/lib/systems/modular/patch";
-import { produceDesign } from "@/lib/systems/modular/produce";
+import { produceDesign, type ProductionResult } from "@/lib/systems/modular/produce";
 import { EDGES, type Bay, type DesignDocument, type EdgeId } from "@/lib/systems/modular/schema";
 import { hasBlockingIssues } from "@/lib/systems/modular/validate";
 import { clientSections, quoteTotals } from "@/lib/systems/sections";
 import type { Template, TemplateResult } from "@/lib/systems/templates";
 
+function WorkspaceLoading({ label }: { label: string }) {
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-bg px-4" aria-busy="true">
+      <BrandMark size={24} spinning />
+      <p className="text-sm text-muted">{label}</p>
+    </div>
+  );
+}
+
+const EMPTY_MODEL: CompiledModel = {
+  posts: [],
+  beams: [],
+  panels: [],
+  openings: [],
+  counters: [],
+  fascias: [],
+  spots: [],
+  floor: null,
+  parts: [],
+};
+
+const EMPTY_PRODUCTION: ProductionResult = {
+  lines: [],
+  cuts: [],
+  stockLengthMm: 3000,
+  bars: 0,
+  panels: [],
+  materials: [],
+  cutting: { groups: [], bladeSummary: null },
+  connectorCount: 0,
+  printAreaM2: 0,
+  floorAreaM2: 0,
+  laborHours: 0,
+  subtotalCents: 0,
+  issues: [],
+};
+
 const Viewport = dynamic(() => import("@/components/workspace/viewport"), {
   ssr: false,
-  loading: () => <div className="h-full bg-raised" />,
+  loading: () => <WorkspaceLoading label="Loading 3D viewport…" />,
 });
 
 type ViewMode = "perspective" | "plan" | "front" | "render";
@@ -241,9 +288,13 @@ type Actions = { openPanel: (panel: ChatPanel) => void; newChat: () => void };
 export default function Studio({
   userName,
   account,
+  initialProviders,
+  greetingSeed = 0,
 }: {
   userName?: string;
   account?: StudioUserAccount;
+  initialProviders?: Record<string, boolean>;
+  greetingSeed?: number;
 }) {
   const document = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   // The chat lives above the workspace, so the workspace hands its handlers up through this ref.
@@ -255,8 +306,9 @@ export default function Studio({
       onNewChat={() => actions.current.newChat()}
       onOpenPanel={(panel) => actions.current.openPanel(panel)}
       sceneEmpty={document.parts.length === 0 && document.walls.every((wall) => wall.bays.length === 0)}
+      initialProviders={initialProviders}
     >
-      <Workspace actionsRef={actions} userName={userName} account={account} />
+      <Workspace actionsRef={actions} userName={userName} account={account} greetingSeed={greetingSeed} />
     </ChatProvider>
   );
 }
@@ -265,6 +317,8 @@ type SignalSnapshot = {
   threadId: string;
   ready: boolean;
   opening: boolean;
+  workLoading: boolean;
+  prodReady: boolean;
   messageCount: number;
   priceSig: string;
   modelSig: string;
@@ -278,16 +332,19 @@ function Workspace({
   actionsRef,
   userName,
   account,
+  greetingSeed = 0,
 }: {
   actionsRef: RefObject<Actions>;
   userName?: string;
   account?: StudioUserAccount;
+  greetingSeed?: number;
 }) {
   const chat = useChatStudio();
   const document = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const rawSelection = useSyncExternalStore(subscribeSelection, getSelection, getServerSelection);
   const priceBook = useSyncExternalStore(subscribePriceBook, getPriceBook, getServerPriceBook);
   const costing = useSyncExternalStore(subscribeCosting, getCosting, getServerCosting);
+  const loadState = useSyncExternalStore(subscribeJobLoadState, getJobLoadState, getServerJobLoadState);
 
   const sidebarOpen = useSyncExternalStore(sidebarStore.subscribe, sidebarStore.read, sidebarStore.server);
   const railOpen = useSyncExternalStore(railStore.subscribe, railStore.read, railStore.server);
@@ -363,20 +420,69 @@ function Workspace({
     };
   }, []);
 
-  const model = useMemo(() => compileDesign(document), [document]);
-  const production = useMemo(() => produceDesign(document, seedCatalog(), priceBook), [document, priceBook]);
+  const hasDesign = document.parts.length > 0 || document.walls.some((wall) => wall.bays.length > 0);
+  const needsModel = !loadState.workLoading && (activeTab === "model" || activeTab === "drawings" || filesOpen);
+  const model = useMemo(() => (needsModel ? compileDesign(document) : EMPTY_MODEL), [needsModel, document]);
+
+  // Compute produceDesign (including 2D board cutting & polygon nesting) asynchronously so opening
+  // a heavy conversation paints the chat immediately without freezing the main thread.
+  const [computedProd, setComputedProd] = useState<{
+    document: DesignDocument;
+    priceBook: PriceBook;
+    result: ProductionResult;
+  } | null>(null);
+  const needsProductionUrgently =
+    activeTab === "price" || activeTab === "quote" || activeTab === "boards" || activeTab === "drawings" || activeTab === "checks";
+  const prodIsCurrent =
+    !loadState.workLoading &&
+    (!hasDesign || (computedProd?.document === document && computedProd?.priceBook === priceBook));
+
+  useEffect(() => {
+    if (loadState.workLoading || !hasDesign) return;
+    if (computedProd?.document === document && computedProd?.priceBook === priceBook) return;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled) return;
+      const compiled = compileDesign(document);
+      const result = produceDesign(document, seedCatalog(), priceBook, compiled);
+      if (!cancelled) setComputedProd({ document, priceBook, result });
+    };
+    if (needsProductionUrgently) {
+      // Yield one frame so the tab panel & loader paint immediately before running cutting/nesting.
+      const timer = window.setTimeout(run, 0);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
+    const idleCallback = typeof window !== "undefined" ? (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void }).requestIdleCallback : undefined;
+    const cancelIdle = typeof window !== "undefined" ? (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback : undefined;
+    if (idleCallback && cancelIdle) {
+      const idleId = idleCallback(run, { timeout: 600 });
+      return () => {
+        cancelled = true;
+        cancelIdle(idleId);
+      };
+    }
+    const timer = globalThis.setTimeout(run, 250);
+    return () => {
+      cancelled = true;
+      globalThis.clearTimeout(timer);
+    };
+  }, [loadState.workLoading, hasDesign, document, priceBook, needsProductionUrgently, computedProd]);
+
+  const production = !hasDesign || !prodIsCurrent ? EMPTY_PRODUCTION : computedProd!.result;
   const blocked = hasBlockingIssues(production.issues);
   const blockedHint = "Fix the errors in Checks first. The production check blocks these files until a serious finding is fixed or accepted.";
   const errorCount = production.issues.filter((issue) => issue.severity === "error").length;
   const costed = useMemo(() => applyCosting(production.lines, costing), [production.lines, costing]);
 
   const hasSuggestedCosts = (costing.review?.suggestions.length ?? 0) > 0;
-  const isPriced = costed.lines.length > 0 || hasSuggestedCosts;
-  const hasDesign = document.parts.length > 0 || document.walls.some((wall) => wall.bays.length > 0);
+  const isPriced = costed.lines.length > 0 || hasSuggestedCosts || (loadState.workLoading && chat.activeHasPrice);
 
   const totalCents = useMemo(
-    () => quoteTotals(clientSections(document, costed.lines, margin, costing.quote, costing.sections), 0).sellCents,
-    [document, costed.lines, margin, costing.quote, costing.sections],
+    () => (prodIsCurrent ? quoteTotals(clientSections(document, costed.lines, margin, costing.quote, costing.sections), 0).sellCents : 0),
+    [prodIsCurrent, document, costed.lines, margin, costing.quote, costing.sections],
   );
   const totalBoards = useMemo(
     () => production.cutting.groups.reduce((sum, group) => sum + group.boards.length, 0),
@@ -387,12 +493,30 @@ function Workspace({
   const savedSimulation = useSyncExternalStore(subscribeSimulation, getSimulation, getServerSimulation);
   const simulation = { ...liveSimulation, image: liveSimulation.image ?? savedSimulation };
   const generating = simulation.pending;
+  const hasSimulation = Boolean(simulation.image || chat.activeHasSimulation);
+
+  // Lazily resolve the saved simulation signed URL only when the Simulation tab is opened.
+  useEffect(() => {
+    if (activeTab !== "simulation" || loadState.workLoading) return;
+    if (!chat.activeSimulationPath || simulation.image || generating) return;
+    void ensureSimulationLoaded(chat.activeSimulationPath);
+  }, [activeTab, loadState.workLoading, chat.activeSimulationPath, simulation.image, generating]);
+
+  // Lazily fetch only the exact missing 3D meshes & artwork images when 3D or Technical opens.
+  useEffect(() => {
+    if (loadState.workLoading || !hasDesign) return;
+    if (activeTab !== "model" && activeTab !== "drawings") return;
+    void loadDesignMeshes(document);
+    void loadDesignAssets(document);
+  }, [activeTab, loadState.workLoading, hasDesign, document]);
 
   // --- Smart tab landing, auto-follow from empty starter, and non-intrusive Updated dots ------
   const currentSignals: SignalSnapshot = {
     threadId: chat.activeId,
     ready: chat.ready,
     opening: chat.opening,
+    workLoading: loadState.workLoading,
+    prodReady: prodIsCurrent,
     messageCount: chat.messages.length,
     priceSig: `${costed.lines.length}:${totalCents}:${costing.sections.length}`,
     modelSig: `${document.parts.length}:${document.walls.reduce((sum, wall) => sum + wall.bays.length, 0)}:${document.assembled ? 1 : 0}`,
@@ -407,6 +531,8 @@ function Workspace({
     prevSignals.threadId !== currentSignals.threadId ||
     prevSignals.ready !== currentSignals.ready ||
     prevSignals.opening !== currentSignals.opening ||
+    prevSignals.workLoading !== currentSignals.workLoading ||
+    prevSignals.prodReady !== currentSignals.prodReady ||
     prevSignals.messageCount !== currentSignals.messageCount ||
     prevSignals.priceSig !== currentSignals.priceSig ||
     prevSignals.modelSig !== currentSignals.modelSig ||
@@ -419,6 +545,7 @@ function Workspace({
     setPrevSignals(currentSignals);
     if (currentSignals.ready && !currentSignals.opening) {
       const threadSwitched = prevSignals.threadId !== currentSignals.threadId || !prevSignals.ready || prevSignals.opening;
+      const hydratedAsync = prevSignals.workLoading || !prevSignals.prodReady || currentSignals.workLoading || !currentSignals.prodReady;
       if (threadSwitched) {
         // Switching jobs or loading fresh keeps Chat centered and calm; the workspace rail shows all outputs ready to open.
         setUpdatedTabs(new Set());
@@ -433,7 +560,7 @@ function Workspace({
           next.delete("simulation");
           return next;
         });
-      } else {
+      } else if (!hydratedAsync) {
         const newlyUpdated: WorkspaceTab[] = [];
         if (currentSignals.priceSig !== prevSignals.priceSig && isPriced) newlyUpdated.push("price");
         if (currentSignals.simSig !== prevSignals.simSig && (generating || simulation.image)) newlyUpdated.push("simulation");
@@ -452,7 +579,14 @@ function Workspace({
     }
   }
 
-  const started = chat.messages.length > 0 || activeTab !== null || isPriced || hasDesign || Boolean(simulation.image) || generating;
+  const started =
+    chat.messages.length > 0 ||
+    activeTab !== null ||
+    isPriced ||
+    hasDesign ||
+    hasSimulation ||
+    generating ||
+    (loadState.workLoading && (chat.activeHasPrice || chat.activeHasSimulation || chat.activePartCount > 0));
   const showWorkspaceRail = started || railPinned;
 
   function selectTab(tab: WorkspaceTab) {
@@ -535,6 +669,7 @@ function Workspace({
     await saveMeshes(project.meshes);
     setCosting(project.costing);
     commit(project.document);
+    if (!getActiveProjectId()) await chat.ensureJob({ title: jobTitle || "Imported project" });
     setSelection(EMPTY_IDS);
     setFilesOpen(false);
     selectTab("model");
@@ -543,6 +678,7 @@ function Workspace({
   async function addModel(file: File) {
     const added = await addModelFile(document, file);
     commit(added.document);
+    if (!getActiveProjectId()) await chat.ensureJob({ title: file.name.replace(/\.[^.]+$/, "") || "3D model" });
     setSelection(added.ids);
     selectTab("model");
     return added.note;
@@ -557,6 +693,7 @@ function Workspace({
     setFilePending(kind);
     try {
       if (kind === "quote") {
+        if (!getActiveProjectId()) await chat.ensureJob({ title: jobTitle || "Quotation" });
         await issueQuote({ document, costing, marginPercent: margin, jobTitle, clientName: client.name, sourceKind: job.sourceKind });
         return;
       }
@@ -662,6 +799,7 @@ function Workspace({
 
   function applyTemplateResult(result: TemplateResult, template: Template) {
     commit(result.document);
+    if (!getActiveProjectId()) void chat.ensureJob({ title: template.name });
     setSelection(result.ids);
     selectTab("model");
     showDrawer(template.kind === "scene" ? "booth" : "edit");
@@ -923,7 +1061,7 @@ function Workspace({
               style={activeTab !== null ? { width: `min(${chatWidth}px, calc(100% - 340px))` } : undefined}
               className={activeTab !== null ? "flex min-h-0 shrink-0 flex-col border-r border-line bg-bg" : "flex min-h-0 min-w-0 flex-1 flex-col bg-bg"}
             >
-              <ChatConversation userName={userName} composerRef={composerRef} docked={activeTab !== null} />
+              <ChatConversation userName={userName} greetingSeed={greetingSeed} composerRef={composerRef} docked={activeTab !== null} />
             </div>
 
             {activeTab !== null ? (
@@ -944,44 +1082,53 @@ function Workspace({
                 {/* Right: Active Workspace screen (Price, Quotation, Simulation, 3D & Edit, Board Sheets, Technical, Checks) */}
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
                   {activeTab === "price" ? (
-                    <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
-                      <CostPanel
-                        document={document}
-                        costed={costed}
-                        costing={costing}
-                        priceBook={priceBook}
-                        marginPercent={margin}
-                        onMargin={setMargin}
-                        jobTitle={jobTitle}
-                        onPreview={openQuote}
-                        onDownload={() => void download("quote")}
-                        downloading={filePending === "quote"}
-                      />
-                    </div>
+                    loadState.workLoading || !prodIsCurrent ? (
+                      <WorkspaceLoading label="Loading pricing…" />
+                    ) : (
+                      <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
+                        <CostPanel
+                          document={document}
+                          costed={costed}
+                          costing={costing}
+                          priceBook={priceBook}
+                          marginPercent={margin}
+                          onMargin={setMargin}
+                          jobTitle={jobTitle}
+                          onPreview={openQuote}
+                          onDownload={() => void download("quote")}
+                          downloading={filePending === "quote"}
+                        />
+                      </div>
+                    )
                   ) : null}
 
                   {activeTab === "quote" ? (
-                    <QuotePreview
-                      title={jobTitle}
-                      clientName={client.name}
-                      document={document}
-                      sections={costing.sections}
-                      lines={costed.lines}
-                      quote={costing.quote}
-                      marginPercent={margin}
-                      pending={filePending === "quote"}
-                      blocked={blocked}
-                      blockedHint={blockedHint}
-                      onDownload={() => void download("quote")}
-                      onOpenPrice={() => selectTab("price")}
-                      onOpenChecks={() => selectTab("checks")}
-                    />
+                    loadState.workLoading || !prodIsCurrent ? (
+                      <WorkspaceLoading label="Loading quotation…" />
+                    ) : (
+                      <QuotePreview
+                        title={jobTitle}
+                        clientName={client.name}
+                        document={document}
+                        sections={costing.sections}
+                        lines={costed.lines}
+                        quote={costing.quote}
+                        marginPercent={margin}
+                        pending={filePending === "quote"}
+                        blocked={blocked}
+                        blockedHint={blockedHint}
+                        onDownload={() => void download("quote")}
+                        onOpenPrice={() => selectTab("price")}
+                        onOpenChecks={() => selectTab("checks")}
+                      />
+                    )
                   ) : null}
 
                   {activeTab === "simulation" ? (
                     <SimulationPreview
                       image={simulation.image}
                       pending={generating}
+                      loading={loadState.workLoading || loadState.simulationLoading || (Boolean(chat.activeSimulationPath) && !simulation.image && !generating)}
                       error={simulation.error}
                       onDownload={downloadSimulation}
                       onStartSimulation={() => {
@@ -993,53 +1140,68 @@ function Workspace({
                   ) : null}
 
                   {activeTab === "boards" ? (
-                    <CuttingPreview
-                      plan={production.cutting}
-                      blocked={blocked}
-                      blockedHint={blockedHint}
-                      onOpenChecks={() => selectTab("checks")}
-                      onOpenModel={() => selectTab("model")}
-                    />
+                    loadState.workLoading || !prodIsCurrent ? (
+                      <WorkspaceLoading label="Calculating board sheets…" />
+                    ) : (
+                      <CuttingPreview
+                        plan={production.cutting}
+                        blocked={blocked}
+                        blockedHint={blockedHint}
+                        onOpenChecks={() => selectTab("checks")}
+                        onOpenModel={() => selectTab("model")}
+                      />
+                    )
                   ) : null}
 
                   {activeTab === "drawings" ? (
-                    <DrawingsPreview
-                      document={document}
-                      model={model}
-                      production={production}
-                      sheet={sheet}
-                      onSheet={setSheet}
-                      pending={filePending === "pdf" || filePending === "dxf" ? filePending : null}
-                      blocked={blocked}
-                      blockedHint={blockedHint}
-                      onDownload={() => void download("pdf")}
-                      onDownloadDxf={() => void download("dxf")}
-                      onOpenCutting={openCutting}
-                      onOpenModel={() => selectTab("model")}
-                      onOpenChecks={() => selectTab("checks")}
-                    />
+                    loadState.workLoading || !prodIsCurrent ? (
+                      <WorkspaceLoading label="Preparing technical drawings…" />
+                    ) : (
+                      <DrawingsPreview
+                        document={document}
+                        model={model}
+                        production={production}
+                        sheet={sheet}
+                        onSheet={setSheet}
+                        pending={filePending === "pdf" || filePending === "dxf" ? filePending : null}
+                        blocked={blocked}
+                        blockedHint={blockedHint}
+                        onDownload={() => void download("pdf")}
+                        onDownloadDxf={() => void download("dxf")}
+                        onOpenCutting={openCutting}
+                        onOpenModel={() => selectTab("model")}
+                        onOpenChecks={() => selectTab("checks")}
+                      />
+                    )
                   ) : null}
 
                   {activeTab === "checks" ? (
-                    <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
-                      <div className="mx-auto max-w-3xl py-6">
-                        <CheckPanel
-                          issues={production.issues}
-                          document={document}
-                          brief={jobBrief(chat.messages)}
-                          sourceKind={job.sourceKind}
-                          modelReady={chat.providerReady}
-                          onDocument={commit}
-                          onSelect={(ids) => {
-                            setSelection(ids);
-                            if (ids.length > 0) selectTab("model");
-                          }}
-                        />
+                    loadState.workLoading || !prodIsCurrent ? (
+                      <WorkspaceLoading label="Running checks…" />
+                    ) : (
+                      <div className="animate-rise min-h-0 flex-1 overflow-auto bg-bg">
+                        <div className="mx-auto max-w-3xl py-6">
+                          <CheckPanel
+                            issues={production.issues}
+                            document={document}
+                            brief={jobBrief(chat.messages)}
+                            sourceKind={job.sourceKind}
+                            modelReady={chat.providerReady}
+                            onDocument={commit}
+                            onSelect={(ids) => {
+                              setSelection(ids);
+                              if (ids.length > 0) selectTab("model");
+                            }}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )
                   ) : null}
 
                   {activeTab === "model" ? (
+                    loadState.workLoading ? (
+                      <WorkspaceLoading label="Loading 3D model…" />
+                    ) : (
                     <div ref={modelBoxRef} className="flex min-h-0 flex-1">
                       {/* Left: Full-height 3D Viewport */}
                       <div
@@ -1057,6 +1219,13 @@ function Workspace({
                           onPick={pick}
                           onTransform={transform}
                         />
+
+                        {loadState.meshesLoading ? (
+                          <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-line bg-panel/92 px-2.5 py-1.5 text-[11px] font-medium text-muted shadow-soft backdrop-blur-md">
+                            <Loader2 size={12} className="animate-spin text-accent" aria-hidden="true" />
+                            Loading 3D meshes…
+                          </div>
+                        ) : null}
 
                         <div className="absolute top-3 left-3 flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
                           {(["perspective", "plan", "front", "render"] as const).map((item) => {
@@ -1235,6 +1404,7 @@ function Workspace({
                         </>
                       ) : null}
                     </div>
+                    )
                   ) : null}
                 </div>
               </>
@@ -1287,9 +1457,10 @@ function Workspace({
                       <div className="mx-1.5 my-1 h-px bg-line" aria-hidden="true" />
                     )}
                     <RailTabButton
-                      icon={Receipt}
+                      icon={(loadState.workLoading || !prodIsCurrent) && (chat.activeHasPrice || isPriced) ? Loader2 : Receipt}
+                      spin={(loadState.workLoading || !prodIsCurrent) && (chat.activeHasPrice || isPriced)}
                       label="Price"
-                      badge={isPriced ? String(costed.lines.length) : undefined}
+                      badge={!loadState.workLoading && prodIsCurrent && isPriced ? String(costed.lines.length) : undefined}
                       active={activeTab === "price"}
                       updated={updatedTabs.has("price")}
                       compact={!railOpen}
@@ -1308,10 +1479,11 @@ function Workspace({
                       onClick={() => (activeTab === "quote" ? backToChat() : openQuote())}
                     />
                     <RailTabButton
-                      icon={Aperture}
+                      icon={loadState.simulationLoading || (loadState.workLoading && chat.activeHasSimulation) ? Loader2 : Aperture}
+                      spin={loadState.simulationLoading || (loadState.workLoading && chat.activeHasSimulation)}
                       brandSpin={generating}
                       label="Simulation"
-                      badge={generating ? "…" : simulation.image ? "Ready" : undefined}
+                      badge={generating ? "…" : hasSimulation ? "Ready" : undefined}
                       active={activeTab === "simulation"}
                       updated={updatedTabs.has("simulation")}
                       compact={!railOpen}
@@ -1329,9 +1501,16 @@ function Workspace({
                       <div className="mx-1.5 my-1 h-px bg-line" aria-hidden="true" />
                     )}
                     <RailTabButton
-                      icon={Box}
+                      icon={(loadState.workLoading && chat.activePartCount > 0) || loadState.meshesLoading ? Loader2 : Box}
+                      spin={(loadState.workLoading && chat.activePartCount > 0) || loadState.meshesLoading}
                       label="3D & Edit"
-                      badge={document.parts.length > 0 ? String(document.parts.length) : undefined}
+                      badge={
+                        document.parts.length > 0
+                          ? String(document.parts.length)
+                          : loadState.workLoading && chat.activePartCount > 0
+                            ? String(chat.activePartCount)
+                            : undefined
+                      }
                       active={activeTab === "model"}
                       updated={updatedTabs.has("model")}
                       compact={!railOpen}

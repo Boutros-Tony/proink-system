@@ -1,13 +1,14 @@
 import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import {
+  canContinueTurn,
+  clearContinuationFlag,
   continuationMetadata,
   isContinuingMessage,
   MAX_CONTINUATIONS,
   placedIdsFromTrailingAssembly,
   readContinuationCount,
   sanitizeDanglingToolCalls,
-  shouldAutoContinue,
   STOPPED_TOOL_NOTE,
 } from "./turn-continuation";
 
@@ -28,14 +29,14 @@ describe("turn-continuation", () => {
     expect(readContinuationCount([assistant({ continue: { count: MAX_CONTINUATIONS + 1 } })])).toBe(0);
   });
 
-  it("auto-continues when flagged and no askUser question is open", () => {
-    expect(shouldAutoContinue([user(), assistant({ continue: { count: 1 } })])).toBe(true);
-    expect(shouldAutoContinue([user(), assistant({ continue: false })])).toBe(false);
+  it("offers Continue when flagged and no askUser question is open", () => {
+    expect(canContinueTurn([user(), assistant({ continue: { count: 1 } })])).toBe(true);
+    expect(canContinueTurn([user(), assistant({ continue: false })])).toBe(false);
     expect(isContinuingMessage(assistant({ continue: { count: MAX_CONTINUATIONS } }))).toBe(true);
     expect(isContinuingMessage(assistant({ continue: { count: MAX_CONTINUATIONS + 1 } }))).toBe(false);
   });
 
-  it("does not auto-continue if an askUser tool call is waiting for user input", () => {
+  it("does not offer Continue if an askUser tool call is waiting for user input", () => {
     const waiting = assistant({ continue: { count: 1 } }, [
       {
         type: "tool-askUser",
@@ -44,7 +45,16 @@ describe("turn-continuation", () => {
         input: { questions: [] },
       } as UIMessage["parts"][number],
     ]);
-    expect(shouldAutoContinue([user(), waiting])).toBe(false);
+    expect(canContinueTurn([user(), waiting])).toBe(false);
+  });
+
+  it("clears stale continue flags while preserving other metadata", () => {
+    const flagged = assistant({ continue: { count: 2 }, spend: { costCents: 12 } });
+    const cleaned = clearContinuationFlag([user(), flagged]);
+    expect(canContinueTurn(cleaned)).toBe(false);
+    expect(cleaned[1].metadata).toEqual({ continue: false, spend: { costCents: 12 } });
+    const alreadyClean = [user(), assistant({ continue: false })];
+    expect(clearContinuationFlag(alreadyClean)).toBe(alreadyClean);
   });
 
   it("emits next count under the cap and explicitly clears with false once done or capped", () => {

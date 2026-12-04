@@ -1,5 +1,7 @@
+import { randomInt } from "node:crypto";
 import { redirect } from "next/navigation";
 import Studio from "@/components/workspace/studio";
+import { PROVIDERS } from "@/lib/ai/models";
 import { createClient } from "@/lib/supabase/server";
 
 export default async function Home() {
@@ -29,9 +31,14 @@ export default async function Home() {
     data.user.new_email.toLowerCase() !== userEmail.toLowerCase()
       ? data.user.new_email.trim()
       : null;
+  const initialProviders = Object.fromEntries(PROVIDERS.map((provider) => [provider.id, Boolean(process.env[provider.env])]));
+  // Generated once on the server so SSR and client hydration render the exact same rotating greeting.
+  const greetingSeed = randomInt(0, 997);
   return (
     <Studio
       userName={userName}
+      greetingSeed={greetingSeed}
+      initialProviders={initialProviders}
       account={{
         userId: data.user.id,
         displayName: fullName,

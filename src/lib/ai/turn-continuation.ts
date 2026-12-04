@@ -29,7 +29,7 @@ export const HEAVY_TOOL_LIMIT_MS_LOCAL = 18 * 60_000;
 export const WORKER_BUDGET_MS_LOCAL = 180_000;
 
 export const DEFERRED_TOOL_NOTE =
-  "This request reached its time checkpoint before running this tool. The next request is starting automatically — call this tool immediately to continue.";
+  "This request reached its time checkpoint before running this tool. When the user clicks Continue, call this tool immediately to pick up where you left off.";
 
 export const STOPPED_TOOL_NOTE = "Stopped before this tool finished.";
 
@@ -44,28 +44,44 @@ function readContinue(metadata: unknown): ContinueFlag | null {
   return { count };
 }
 
-/** How many auto-continuations have already happened on the trailing assistant message. */
+/** How many continuations have already happened on the trailing assistant message. */
 export function readContinuationCount(messages: UIMessage[]): number {
   const last = messages.at(-1);
   if (last?.role !== "assistant") return 0;
   return readContinue(last.metadata)?.count ?? 0;
 }
 
-/** True when this assistant message paused cleanly at a time checkpoint and should continue automatically. */
+/** True when this assistant message paused cleanly at a time checkpoint and can be resumed by the user. */
 export function isContinuingMessage(message: UIMessage | undefined): boolean {
   if (message?.role !== "assistant") return false;
   return readContinue(message.metadata) !== null;
 }
 
-/** True when the chat should immediately fire a continuation request on the same assistant message. */
-export function shouldAutoContinue(messages: UIMessage[]): boolean {
+/** True when the trailing assistant message paused at a checkpoint and the UI should offer a Continue button. */
+export function canContinueTurn(messages: UIMessage[]): boolean {
   const last = messages.at(-1);
   if (!isContinuingMessage(last) || !last) return false;
-  // Never auto-continue while waiting for the user to answer an open askUser card.
+  // Never offer Continue while waiting for the user to answer an open askUser card.
   const waitingForUser = last.parts.some(
     (part) => isToolUIPart(part) && getToolName(part) === "askUser" && part.state !== "output-available" && part.state !== "output-error",
   );
   return !waitingForUser;
+}
+
+/**
+ * Clear any `continue` flag from assistant messages before saving an in-progress, stopped, or
+ * follow-up turn so finished/aborted chats never stay stuck with a stale Continue flag in storage.
+ */
+export function clearContinuationFlag(messages: UIMessage[]): UIMessage[] {
+  let changed = false;
+  const next = messages.map((message) => {
+    if (!isContinuingMessage(message)) return message;
+    changed = true;
+    const rest = message.metadata && typeof message.metadata === "object" ? { ...(message.metadata as Record<string, unknown>) } : {};
+    rest.continue = false;
+    return { ...message, metadata: rest };
+  });
+  return changed ? next : messages;
 }
 
 /**

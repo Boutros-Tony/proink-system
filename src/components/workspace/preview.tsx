@@ -242,6 +242,7 @@ type SimulationReference = { id: string; name: string; url: string };
 export function SimulationPreview({
   image,
   pending,
+  loading = false,
   error,
   onDownload,
   onClose,
@@ -251,6 +252,8 @@ export function SimulationPreview({
 }: {
   image: string | null;
   pending: boolean;
+  /** True while fetching a previously saved simulation from storage. */
+  loading?: boolean;
   error: string | null;
   onDownload: () => void;
   onClose?: () => void;
@@ -338,20 +341,20 @@ export function SimulationPreview({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
-      <PreviewBar title="Simulation" detail={pending ? "Generating" : region ? "Area selected" : image ? "Drag to select an area" : "No picture yet"} onClose={onClose}>
-        <button type="button" disabled={!image || pending} onClick={onDownload} className="btn btn-primary px-3.5 py-2 text-xs">
+      <PreviewBar title="Simulation" detail={pending ? "Generating" : loading ? "Loading" : region ? "Area selected" : image ? "Drag to select an area" : "No picture yet"} onClose={onClose}>
+        <button type="button" disabled={!image || pending || loading} onClick={onDownload} className="btn btn-primary px-3.5 py-2 text-xs">
           <Download size={14} strokeWidth={2.25} aria-hidden="true" />
           Download image
         </button>
       </PreviewBar>
       <div className="flex min-h-0 flex-1 flex-col bg-[radial-gradient(circle_at_1px_1px,#d5d9e8_1px,transparent_0)] bg-[length:20px_20px] bg-raised">
         <div className="flex min-h-0 flex-1 items-center justify-center p-5">
-          {pending ? (
+          {pending || loading ? (
             <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-8 text-center shadow-float">
               <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-raised">
                 <BrandMark size={28} spinning />
               </span>
-              <p className="text-sm text-muted">Generating the simulation…</p>
+              <p className="text-sm text-muted">{pending ? "Generating the simulation…" : "Loading simulation…"}</p>
             </div>
           ) : image ? (
             <div

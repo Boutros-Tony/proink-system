@@ -1,6 +1,6 @@
 import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
-import { mergeTranscript, slimOutboundMessages, slimTranscript } from "./transcript";
+import { mergeTranscript, rehydrateProviderMetadata, slimOutboundMessages, slimTranscript } from "./transcript";
 
 function text(id: string, role: UIMessage["role"], words: string): UIMessage {
   return { id, role, parts: [{ type: "text", text: words }] };
@@ -135,5 +135,69 @@ describe("chat transcript", () => {
     expect(parts[2].output).toEqual({ issues: [], placed: 1 });
     expect(parts[3].output).toEqual({ image: "sb://studio-simulations/p1/sim.png" });
     expect(messages).toEqual(before);
+  });
+
+  it("drops duplicate resultProviderMetadata on save while keeping callProviderMetadata", async () => {
+    const messages = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-arrangeParts",
+            toolCallId: "t1",
+            state: "output-available",
+            input: {},
+            output: { placed: 5, document: { parts: [] } },
+            callProviderMetadata: { google: { thoughtSignature: "SIG_A" } },
+            resultProviderMetadata: { google: { thoughtSignature: "SIG_A" } },
+          },
+        ],
+      },
+    ] as unknown as UIMessage[];
+    const slim = await slimTranscript(messages, {}, async () => null);
+    const part = slim[0].parts[0] as unknown as Record<string, unknown>;
+    expect(part.callProviderMetadata).toEqual({ google: { thoughtSignature: "SIG_A" } });
+    expect(part.resultProviderMetadata).toBeUndefined();
+    expect(part.output).toEqual({ placed: 5 });
+  });
+
+  it("rehydrates callProviderMetadata and providerMetadata onto slim UI messages", () => {
+    const stored = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          { type: "reasoning", text: "thinking", providerMetadata: { google: { thoughtSignature: "SIG_R" } } },
+          {
+            type: "tool-arrangeParts",
+            toolCallId: "t1",
+            state: "output-available",
+            input: {},
+            output: { placed: 5 },
+            callProviderMetadata: { google: { thoughtSignature: "SIG_T1" } },
+          },
+        ],
+      },
+    ] as unknown as UIMessage[];
+    const slimIncoming = [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          { type: "reasoning", text: "thinking" },
+          { type: "tool-arrangeParts", toolCallId: "t1", state: "output-available", input: {}, output: { placed: 5 } },
+        ],
+      },
+      text("u2", "user", "make it taller"),
+    ] as unknown as UIMessage[];
+
+    const hydrated = rehydrateProviderMetadata(stored, slimIncoming);
+    expect((hydrated[0].parts[0] as unknown as Record<string, unknown>).providerMetadata).toEqual({ google: { thoughtSignature: "SIG_R" } });
+    expect((hydrated[0].parts[1] as unknown as Record<string, unknown>).callProviderMetadata).toEqual({ google: { thoughtSignature: "SIG_T1" } });
+
+    const merged = mergeTranscript(stored, slimIncoming);
+    expect((merged[0].parts[1] as unknown as Record<string, unknown>).callProviderMetadata).toEqual({ google: { thoughtSignature: "SIG_T1" } });
+    expect(merged).toHaveLength(2);
   });
 });

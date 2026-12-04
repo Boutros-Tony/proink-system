@@ -87,11 +87,16 @@ export function storedModeForSkill(skill: SkillId): "quote" | "design" | "image"
 }
 
 /** Choose the best starting skill when opening a saved job from Supabase. */
-export function defaultSkillForJob(input: { mode: "quote" | "design" | "image"; document: DesignDocument }): SkillId {
-  const hasParts = input.document.parts.length > 0;
-  const hasWalls = input.document.walls.some((wall) => wall.bays.length > 0);
+export function defaultSkillForJob(
+  input:
+    | { mode: "quote" | "design" | "image"; document: DesignDocument }
+    | { mode: "quote" | "design" | "image"; hasParts: boolean; hasWalls: boolean; assembled: boolean },
+): SkillId {
+  const hasParts = "document" in input ? input.document.parts.length > 0 : input.hasParts;
+  const hasWalls = "document" in input ? input.document.walls.some((wall) => wall.bays.length > 0) : input.hasWalls;
+  const assembled = "document" in input ? Boolean(input.document.assembled) : input.assembled;
   if (hasParts) {
-    if (input.document.assembled) return "check";
+    if (assembled) return "check";
     return "assemble";
   }
   if (hasWalls) return "cut_list";

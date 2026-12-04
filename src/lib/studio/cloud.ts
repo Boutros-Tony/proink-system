@@ -1,16 +1,15 @@
 import type { UIMessage } from "ai";
 import { createClient } from "@/lib/supabase/client";
-import { readCosting, type Costing } from "@/lib/systems/costing";
-import { designKey } from "@/lib/systems/costing";
+import { designKey, readCosting, type Costing } from "@/lib/systems/costing";
 import { readPriceBook, type PriceBook, type PriceItem } from "@/lib/systems/materials";
 import { createEmptyDesign } from "@/lib/systems/modular/patch";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 import { installAssets, localAssets, onAssetSaved, type StudioAsset } from "./assets";
 import { getClients, replaceClients, subscribeClients, type Client } from "./clients";
-import { installMeshes, localMeshes, onMeshSaved, type StoredMesh } from "./meshes";
 import { getCosting, setCosting, subscribeCosting } from "./costing";
 import { getJob, setJob, subscribeJob, type SourceKind } from "./job";
 import { getBooth, replaceBooth, subscribeBooth } from "./local-booth";
+import { installMeshes, localMeshes, onMeshSaved, type StoredMesh } from "./meshes";
 import { getPriceBook, setPriceBook, subscribePriceBook } from "./price-book";
 import { clearSimulation, setSimulation } from "./simulation";
 import { readStoredFileLink } from "./stored-files";
@@ -33,7 +32,62 @@ export type SavedJob = {
   updatedAt: string;
   /** A reply is still being written on the server. */
   running: boolean;
+  /** Lightweight sidebar summary flags (available even before full document/costing are fetched). */
+  hasPrice: boolean;
+  hasParts: boolean;
+  hasWalls: boolean;
+  assembled: boolean;
+  partCount: number;
+  /** True once this job's full document & costing have been loaded from studio_projects. */
+  loadedWork: boolean;
+  /** True once this chat's messages have been loaded from studio_chats. */
+  loadedMessages: boolean;
 };
+
+export type JobLoadState = {
+  /** Fetching document & costing for the open conversation in the background. */
+  workLoading: boolean;
+  /** Resolving signed URL for the open conversation's simulation render. */
+  simulationLoading: boolean;
+  /** Downloading missing imported 3D meshes for the open design. */
+  meshesLoading: boolean;
+};
+
+const SERVER_JOB_LOAD_STATE: JobLoadState = { workLoading: false, simulationLoading: false, meshesLoading: false };
+let jobLoadState: JobLoadState = SERVER_JOB_LOAD_STATE;
+const jobLoadListeners = new Set<() => void>();
+
+export function getJobLoadState(): JobLoadState {
+  return jobLoadState;
+}
+
+export function getServerJobLoadState(): JobLoadState {
+  return SERVER_JOB_LOAD_STATE;
+}
+
+export function subscribeJobLoadState(listener: () => void) {
+  jobLoadListeners.add(listener);
+  return () => {
+    jobLoadListeners.delete(listener);
+  };
+}
+
+export function setJobLoadState(patch: Partial<JobLoadState>) {
+  const next: JobLoadState = {
+    workLoading: patch.workLoading ?? jobLoadState.workLoading,
+    simulationLoading: patch.simulationLoading ?? jobLoadState.simulationLoading,
+    meshesLoading: patch.meshesLoading ?? jobLoadState.meshesLoading,
+  };
+  if (
+    next.workLoading === jobLoadState.workLoading &&
+    next.simulationLoading === jobLoadState.simulationLoading &&
+    next.meshesLoading === jobLoadState.meshesLoading
+  ) {
+    return;
+  }
+  jobLoadState = next;
+  jobLoadListeners.forEach((listener) => listener());
+}
 
 /** A reply can run up to Vercel's 300s maxDuration. A mark older than this was left by a server that stopped, so it is ignored. */
 const RUN_WINDOW_MS = 310_000;
@@ -46,12 +100,12 @@ function isRunning(startedAt: string | null | undefined) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 let applying = false;
-/** Design and cost saves start only after a job is on screen, so the empty startup design is never written over a saved one. */
+/** Design and cost saves start only after a job's real work is on screen, so an empty placeholder never overwrites a saved job. */
 let savesLive = false;
 let started = false;
 let projectId: string | null = null;
 let chatId: string | null = null;
-let designStamp = "";
+const designStamps = new Map<string, string>();
 let cloudError: string | null = null;
 const cloudListeners = new Set<() => void>();
 
@@ -63,6 +117,7 @@ export function subscribeCloudError(listener: () => void) {
   cloudListeners.add(listener);
   return () => cloudListeners.delete(listener);
 }
+
 const files = new Map<string, string>();
 const pending = new Map<string, () => Promise<void>>();
 const timers = new Map<string, number>();
@@ -117,7 +172,19 @@ export async function flushCloud() {
   pending.clear();
   for (const [key, run] of runs) {
     window.clearTimeout(timers.get(key));
+    timers.delete(key);
     await run().catch(fail);
+  }
+}
+
+/** Flush queued saves in the background without blocking chat switches. Each save is bound to its original projectId. */
+export function flushCloudInBackground() {
+  const runs = [...pending.entries()];
+  pending.clear();
+  for (const [key, run] of runs) {
+    window.clearTimeout(timers.get(key));
+    timers.delete(key);
+    void run().catch(fail);
   }
 }
 
@@ -140,27 +207,48 @@ export function startCloudSync() {
     if (!applying) schedule("clients", saveClients);
   });
   subscribeCosting(() => {
-    if (!applying && savesLive) schedule("costing", saveCosting);
+    if (!applying && savesLive && projectId) {
+      const targetId = projectId;
+      const snapshot = getCosting();
+      schedule(`costing:${targetId}`, () => saveCostingFor(targetId, snapshot));
+    }
   });
   subscribeBooth(() => {
-    if (!applying && savesLive) schedule("design", saveDesign, 1200);
+    if (!applying && savesLive && projectId) {
+      const targetId = projectId;
+      const snapshot = getBooth();
+      schedule(`design:${targetId}`, () => saveDesignFor(targetId, snapshot), 1200);
+    }
   });
   subscribeJob(() => {
-    if (!applying) schedule("job", saveJobMeta, 400);
+    if (!applying && projectId) {
+      const targetId = projectId;
+      const snapshot = getJob();
+      schedule(`job:${targetId}`, () => saveJobMetaFor(targetId, snapshot), 400);
+    }
   });
   onAssetSaved((asset) => void uploadImage(asset));
   onMeshSaved((mesh) => void uploadMesh(mesh));
 }
 
-/** Prices and clients, for the settings pages. Jobs stay on the studio. */
+let shopPromise: Promise<void> | null = null;
+
+/** Prices and clients, for the studio and settings pages. Deduplicates concurrent loads. */
 export async function loadShop() {
-  const supabase = client();
-  await Promise.all([pullPriceBook(supabase), pullClients(supabase)]);
+  if (!shopPromise) {
+    const supabase = client();
+    shopPromise = Promise.all([pullPriceBook(supabase), pullClients(supabase)])
+      .then(() => undefined)
+      .finally(() => {
+        shopPromise = null;
+      });
+  }
+  return shopPromise;
 }
 
 let opening: Promise<SavedJob[]> | null = null;
 
-/** Load the jobs once. A send that starts while this is still running waits for the same load. */
+/** Load the lightweight sidebar chat list once. Shop prices/clients refresh in parallel without blocking. */
 export function openStudio() {
   if (!opening) {
     opening = loadStudio().finally(() => {
@@ -170,29 +258,122 @@ export function openStudio() {
   return opening;
 }
 
+type ListChatRpcRow = {
+  chat_id: string;
+  project_id: string;
+  title: string;
+  mode: ChatMode;
+  client_id: string | null;
+  client_name: string;
+  source_kind: SourceKind;
+  margin_percent: number;
+  simulation_path: string | null;
+  run_started_at: string | null;
+  updated_at: string | null;
+  has_price: boolean;
+  has_parts: boolean;
+  has_walls: boolean;
+  assembled: boolean;
+  part_count: number;
+};
+
+/**
+ * Safely remove untouched legacy blank "New chat" rows (zero messages, zero parts/bays/costing,
+ * no client, no simulation, no attachments/quotations/corrections). Costs 0 queries once cleaned.
+ */
+async function pruneBlankNewChats(supabase: ReturnType<typeof client>, list: SavedJob[]): Promise<SavedJob[]> {
+  const candidates = list.filter(
+    (job) =>
+      job.title === "New chat" &&
+      !job.running &&
+      !job.clientId &&
+      !job.clientName.trim() &&
+      !job.simulationPath &&
+      !job.hasPrice &&
+      !job.hasParts &&
+      !job.hasWalls,
+  );
+  if (candidates.length === 0) return list;
+  const projectIds = candidates.map((job) => job.projectId);
+  const chatIds = candidates.map((job) => job.chatId);
+  const [chatsRes, projectsRes, attachmentsRes, quotesRes, correctionsRes] = await Promise.all([
+    supabase.from("studio_chats").select("id, messages").in("id", chatIds),
+    supabase.from("studio_projects").select("id, costing").in("id", projectIds),
+    supabase.from("studio_attachments").select("project_id").in("project_id", projectIds),
+    supabase.from("studio_quotations").select("project_id").in("project_id", projectIds),
+    supabase.from("studio_corrections").select("project_id").in("project_id", projectIds),
+  ]);
+  if (chatsRes.error || projectsRes.error || attachmentsRes.error || quotesRes.error || correctionsRes.error) {
+    return list;
+  }
+  const hasMessages = new Set<string>();
+  for (const row of chatsRes.data ?? []) {
+    if (Array.isArray(row.messages) && row.messages.length > 0) hasMessages.add(row.id as string);
+  }
+  const hasOverrides = new Set<string>();
+  for (const row of projectsRes.data ?? []) {
+    const costing = readCosting(row.costing);
+    if (costing.extras.length > 0 || Object.keys(costing.overrides).length > 0) hasOverrides.add(row.id as string);
+  }
+  const linked = new Set<string>();
+  for (const row of attachmentsRes.data ?? []) linked.add(row.project_id as string);
+  for (const row of quotesRes.data ?? []) linked.add(row.project_id as string);
+  for (const row of correctionsRes.data ?? []) linked.add(row.project_id as string);
+
+  const removable = candidates.filter(
+    (job) => !hasMessages.has(job.chatId) && !hasOverrides.has(job.projectId) && !linked.has(job.projectId),
+  );
+  if (removable.length === 0) return list;
+  const removableIds = new Set(removable.map((job) => job.chatId));
+  // Delete verified untouched blank rows in the background via RLS-protected deleteJob.
+  void Promise.all(removable.map((job) => deleteJob(job.projectId).catch(() => undefined)));
+  return list.filter((job) => !removableIds.has(job.chatId));
+}
+
 export async function loadStudio(): Promise<SavedJob[]> {
   cloudError = null;
   const supabase = client();
-  await loadShop();
-  void pullLibrary();
-  // Fetch chat metadata + projects WITHOUT the heavy `messages` column for every historical chat.
-  // Only the active chat's messages are fetched below (and openThread fetches others on demand).
+  // Refresh shop price book and clients in parallel without blocking the chat list (localStorage already provides cached values).
+  void loadShop().catch(() => undefined);
+
+  const rpc = await supabase.rpc("studio_list_chats");
+  if (!rpc.error && Array.isArray(rpc.data)) {
+    const list: SavedJob[] = (rpc.data as ListChatRpcRow[]).map((row) => ({
+      projectId: row.project_id,
+      chatId: row.chat_id,
+      title: row.title || "New chat",
+      mode: row.mode,
+      sourceKind: row.source_kind,
+      clientId: row.client_id,
+      clientName: row.client_name ?? "",
+      margin: Number(row.margin_percent) || 20,
+      document: createEmptyDesign(),
+      costing: readCosting(null),
+      messages: [],
+      simulationPath: row.simulation_path,
+      updatedAt: row.updated_at || "",
+      running: isRunning(row.run_started_at),
+      hasPrice: Boolean(row.has_price),
+      hasParts: Boolean(row.has_parts),
+      hasWalls: Boolean(row.has_walls),
+      assembled: Boolean(row.assembled),
+      partCount: Number(row.part_count) || 0,
+      loadedWork: false,
+      loadedMessages: false,
+    }));
+    return pruneBlankNewChats(supabase, list);
+  }
+
+  // Fallback for an unmigrated database that does not yet have studio_list_chats().
   const { data, error } = await supabase
     .from("studio_chats")
     .select("id, title, mode, run_started_at, updated_at, studio_projects(id, title, client_id, client_name, source_kind, margin_percent, document, costing, simulation_path, updated_at)")
     .order("updated_at", { ascending: false });
   if (error) throw new Error(error.message);
-  const jobs = (data ?? []).flatMap((row) => readJob(row as unknown as ChatRow));
-  if (jobs.length > 0) {
-    const first = jobs[0];
-    const state = await loadChatState(first.chatId);
-    if (state) {
-      first.messages = state.messages;
-      first.running = state.running;
-    }
-    return jobs;
-  }
-  return [await createJob({ title: "New chat", mode: "quote", document: getBooth(), costing: getCosting() })];
+  return pruneBlankNewChats(
+    supabase,
+    (data ?? []).flatMap((row) => readJob(row as unknown as ChatRow)),
+  );
 }
 
 export async function createJob(input: {
@@ -233,6 +414,8 @@ export async function createJob(input: {
     .select("id")
     .single();
   if (chatError || !chat) throw new Error(chatError?.message ?? "The chat could not be created.");
+  const hasParts = document.parts.length > 0;
+  const hasWalls = document.walls.some((wall) => wall.bays.length > 0);
   return {
     projectId: project.id,
     chatId: chat.id,
@@ -248,15 +431,62 @@ export async function createJob(input: {
     simulationPath: null,
     updatedAt: new Date().toISOString(),
     running: false,
+    hasPrice: costing.extras.length > 0 || hasParts || hasWalls,
+    hasParts,
+    hasWalls,
+    assembled: Boolean(document.assembled),
+    partCount: document.parts.length,
+    loadedWork: true,
+    loadedMessages: true,
   };
 }
 
-export function showJob(job: SavedJob) {
-  // A save queued before this job opened would land on the new project and replace its design.
-  cancelScheduled("design");
-  cancelScheduled("costing");
+/** Reset the workspace to an unsaved local draft New Chat. Zero DB writes, instant UI. */
+export function enterDraftJob(initial?: { client?: { id: string | null; name: string }; margin?: number; sourceKind?: SourceKind }) {
+  flushCloudInBackground();
+  projectId = null;
+  chatId = null;
+  savesLive = false;
+  clearSimulation();
+  apply(() => {
+    replaceBooth(createEmptyDesign());
+    setCosting(readCosting(null));
+    setJob({
+      client: initial?.client ?? { id: null, name: "" },
+      margin: initial?.margin ?? 20,
+      sourceKind: initial?.sourceKind ?? "description",
+    });
+  });
+  setJobLoadState({ workLoading: false, simulationLoading: false, meshesLoading: false });
+}
+
+/**
+ * Switch active pointers & metadata immediately when opening a chat, before its heavy
+ * project work (document, costing, simulation) finishes loading. Disables saves until work loads.
+ */
+export function showJobHeader(job: SavedJob) {
   setActiveJob(job);
-  designStamp = designKey(job.document);
+  if (job.loadedWork) {
+    showJob(job);
+    return;
+  }
+  savesLive = false;
+  clearSimulation();
+  apply(() => {
+    replaceBooth(createEmptyDesign());
+    setCosting(readCosting(null));
+    setJob({
+      client: { id: job.clientId, name: job.clientName },
+      margin: job.margin,
+      sourceKind: job.sourceKind,
+    });
+  });
+  setJobLoadState({ workLoading: true, simulationLoading: false, meshesLoading: false });
+}
+
+export function showJob(job: SavedJob) {
+  setActiveJob(job);
+  designStamps.set(job.projectId, designKey(job.document));
   apply(() => {
     replaceBooth(job.document);
     setCosting(job.costing);
@@ -267,8 +497,19 @@ export function showJob(job: SavedJob) {
     });
   });
   savesLive = true;
-  void restoreSimulation(job.simulationPath);
-  void loadDesignMeshes(job.document);
+  setJobLoadState({ workLoading: false, meshesLoading: false });
+  if (!job.simulationPath) {
+    clearSimulation();
+    setJobLoadState({ simulationLoading: false });
+  } else {
+    const cached = getCachedSignedUrl(`sb://studio-simulations/${job.simulationPath}`);
+    if (cached) {
+      setSimulation(cached);
+      setJobLoadState({ simulationLoading: false });
+    } else {
+      clearSimulation();
+    }
+  }
 }
 
 export async function deleteJob(id: string) {
@@ -282,18 +523,18 @@ export async function deleteJob(id: string) {
   ]);
   const failed = attachments.error ?? quotes.error ?? project.error ?? simulations.error;
   if (failed) throw new Error(failed.message);
-  const files = new Map<string, Set<string>>();
+  const bucketFiles = new Map<string, Set<string>>();
   const add = (bucket: string, path: string | null) => {
     if (!path) return;
-    const list = files.get(bucket) ?? new Set<string>();
+    const list = bucketFiles.get(bucket) ?? new Set<string>();
     list.add(path);
-    files.set(bucket, list);
+    bucketFiles.set(bucket, list);
   };
   for (const row of attachments.data ?? []) add(row.bucket as string, row.path as string);
   if (project.data?.simulation_path) add("studio-simulations", project.data.simulation_path as string);
   for (const file of simulations.data ?? []) add("studio-simulations", `${id}/${file.name}`);
   for (const row of quotes.data ?? []) add("studio-quotations", row.pdf_path as string | null);
-  const removedFiles = await Promise.all([...files.entries()].map(([bucket, paths]) => supabase.storage.from(bucket).remove([...paths])));
+  const removedFiles = await Promise.all([...bucketFiles.entries()].map(([bucket, paths]) => supabase.storage.from(bucket).remove([...paths])));
   const fileError = removedFiles.find((result) => result.error)?.error;
   if (fileError) throw new Error(fileError.message);
 
@@ -318,26 +559,70 @@ export function scheduleChatMeta(id: string, meta: { title: string; mode: ChatMo
   schedule(`chat:${id}`, () => saveChatMeta(id, meta), 400);
 }
 
-/** One chat as stored: its messages, and whether a reply is still being written. Null when the database could not be read. */
+/** One chat as stored (slim UI payload without providerMetadata/legacy document snapshots). Null when unreadable. */
 export async function loadChatState(id: string): Promise<{ messages: UIMessage[]; running: boolean } | null> {
-  const { data, error } = await client().from("studio_chats").select("messages, run_started_at").eq("id", id).maybeSingle();
+  const supabase = client();
+  const rpc = await supabase.rpc("studio_load_chat", { p_chat_id: id });
+  if (!rpc.error && Array.isArray(rpc.data)) {
+    const row = rpc.data[0] as { messages?: unknown; run_started_at?: string | null } | undefined;
+    if (!row) return null;
+    return {
+      messages: Array.isArray(row.messages) ? (row.messages as UIMessage[]) : [],
+      running: isRunning(row.run_started_at ?? null),
+    };
+  }
+  const { data, error } = await supabase.from("studio_chats").select("messages, run_started_at").eq("id", id).maybeSingle();
   if (error || !data) return null;
-  return { messages: Array.isArray(data.messages) ? (data.messages as UIMessage[]) : [], running: isRunning(data.run_started_at as string | null) };
+  return {
+    messages: Array.isArray(data.messages) ? (data.messages as UIMessage[]) : [],
+    running: isRunning(data.run_started_at as string | null),
+  };
+}
+
+export type LoadedProjectWork = {
+  document: DesignDocument;
+  costing: Costing;
+  simulationPath: string | null;
+  clientId: string | null;
+  clientName: string;
+  sourceKind: SourceKind;
+  margin: number;
+};
+
+/** Fetch a single project's heavy workspace payload (document, costing, simulation_path) asynchronously. */
+export async function loadProjectWork(targetProjectId: string): Promise<LoadedProjectWork | null> {
+  const { data, error } = await client()
+    .from("studio_projects")
+    .select("document, costing, simulation_path, client_id, client_name, source_kind, margin_percent")
+    .eq("id", targetProjectId)
+    .maybeSingle();
+  if (error || !data) return null;
+  const opened = openDesignDocument(data.document);
+  return {
+    document: opened.status === "ready" ? opened.document : createEmptyDesign(),
+    costing: readCosting(data.costing),
+    simulationPath: typeof data.simulation_path === "string" && data.simulation_path ? data.simulation_path : null,
+    clientId: (data.client_id as string | null) ?? null,
+    clientName: (data.client_name as string | null) ?? "",
+    sourceKind: (data.source_kind as SourceKind) ?? "description",
+    margin: Number(data.margin_percent) || 20,
+  };
 }
 
 /** Show the drawing and costs a reply running on the server has stored so far. Nothing is saved back. */
 export async function reloadJobWork() {
   if (!projectId) return;
   const id = projectId;
-  const { data, error } = await client().from("studio_projects").select("document, costing, simulation_path").eq("id", id).maybeSingle();
-  if (error || !data || projectId !== id) return;
-  const opened = openDesignDocument(data.document);
-  if (opened.status === "ready") {
-    designStamp = designKey(opened.document);
-    apply(() => replaceBooth(opened.document));
-  }
-  apply(() => setCosting(readCosting(data.costing)));
-  if (data.simulation_path) void restoreSimulation(data.simulation_path as string);
+  const loaded = await loadProjectWork(id);
+  if (!loaded || projectId !== id) return;
+  designStamps.set(id, designKey(loaded.document));
+  apply(() => {
+    replaceBooth(loaded.document);
+    setCosting(loaded.costing);
+  });
+  savesLive = true;
+  setJobLoadState({ workLoading: false });
+  if (loaded.simulationPath) void ensureSimulationLoaded(loaded.simulationPath);
 }
 
 /** Ask the server to end the reply on this chat. */
@@ -351,6 +636,12 @@ export function attachmentPaths() {
 }
 
 const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+const signedUrlInFlight = new Map<string, Promise<string | null>>();
+
+function getCachedSignedUrl(key: string): string | null {
+  const cached = signedUrlCache.get(key);
+  return cached && cached.expiresAt > Date.now() + 60_000 ? cached.url : null;
+}
 
 /** Resolves an sb:// studio storage link (or returns a direct data:/blob:/https: URL) for client-side previewing. */
 export async function resolveAttachmentUrl(url: string): Promise<string | null> {
@@ -358,12 +649,74 @@ export async function resolveAttachmentUrl(url: string): Promise<string | null> 
   if (/^(data:|blob:|https?:)/i.test(url)) return url;
   const link = readStoredFileLink(url);
   if (!link) return null;
-  const cached = signedUrlCache.get(url);
-  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.url;
-  const { data } = await client().storage.from(link.bucket).createSignedUrl(link.path, 60 * 60);
-  if (!data?.signedUrl) return null;
-  signedUrlCache.set(url, { url: data.signedUrl, expiresAt: Date.now() + 55 * 60_000 });
-  return data.signedUrl;
+  const cached = getCachedSignedUrl(url);
+  if (cached) return cached;
+  const inFlight = signedUrlInFlight.get(url);
+  if (inFlight) return inFlight;
+  const request = client()
+    .storage.from(link.bucket)
+    .createSignedUrl(link.path, 60 * 60)
+    .then(({ data }) => {
+      if (!data?.signedUrl) return null;
+      signedUrlCache.set(url, { url: data.signedUrl, expiresAt: Date.now() + 55 * 60_000 });
+      return data.signedUrl;
+    })
+    .catch(() => null)
+    .finally(() => {
+      signedUrlInFlight.delete(url);
+    });
+  signedUrlInFlight.set(url, request);
+  return request;
+}
+
+/** Batch-sign multiple sb:// links in one network request per bucket so chat image thumbnails load together. */
+export async function preloadAttachmentUrls(urls: string[]) {
+  const byBucket = new Map<string, { url: string; path: string }[]>();
+  const seen = new Set<string>();
+  for (const url of urls) {
+    if (!url || seen.has(url) || !url.startsWith("sb://")) continue;
+    seen.add(url);
+    if (getCachedSignedUrl(url) || signedUrlInFlight.has(url)) continue;
+    const link = readStoredFileLink(url);
+    if (!link) continue;
+    const list = byBucket.get(link.bucket) ?? [];
+    list.push({ url, path: link.path });
+    byBucket.set(link.bucket, list);
+  }
+  if (byBucket.size === 0) return;
+  const supabase = client();
+  await Promise.all(
+    [...byBucket.entries()].map(async ([bucket, entries]) => {
+      const batch = supabase.storage
+        .from(bucket)
+        .createSignedUrls(
+          entries.map((entry) => entry.path),
+          60 * 60,
+        )
+        .then(({ data }) => {
+          const map = new Map<string, string>();
+          for (const item of data ?? []) {
+            if (item.path && item.signedUrl) map.set(item.path, item.signedUrl);
+          }
+          const expiresAt = Date.now() + 55 * 60_000;
+          for (const entry of entries) {
+            const signed = map.get(entry.path);
+            if (signed) signedUrlCache.set(entry.url, { url: signed, expiresAt });
+          }
+          return map;
+        })
+        .catch(() => new Map<string, string>());
+      for (const entry of entries) {
+        const entryPromise = batch
+          .then((map) => map.get(entry.path) ?? null)
+          .finally(() => {
+            signedUrlInFlight.delete(entry.url);
+          });
+        signedUrlInFlight.set(entry.url, entryPromise);
+      }
+      await batch;
+    }),
+  );
 }
 
 export async function uploadAttachment(file: File) {
@@ -377,11 +730,29 @@ export async function uploadAttachment(file: File) {
   return path;
 }
 
-async function restoreSimulation(path: string | null) {
-  clearSimulation();
-  if (!path) return;
-  const { data } = await client().storage.from("studio-simulations").createSignedUrl(path, 60 * 60);
-  if (data?.signedUrl) setSimulation(data.signedUrl);
+/** Lazily resolve and load the active job's simulation image without blocking the chat view. */
+export async function ensureSimulationLoaded(path: string | null) {
+  if (!path) {
+    clearSimulation();
+    setJobLoadState({ simulationLoading: false });
+    return;
+  }
+  const key = `sb://studio-simulations/${path}`;
+  const cached = getCachedSignedUrl(key);
+  if (cached) {
+    setSimulation(cached);
+    setJobLoadState({ simulationLoading: false });
+    return;
+  }
+  const targetProjectId = projectId;
+  setJobLoadState({ simulationLoading: true });
+  try {
+    const signed = await resolveAttachmentUrl(key);
+    if (projectId !== targetProjectId) return;
+    if (signed) setSimulation(signed);
+  } finally {
+    if (projectId === targetProjectId) setJobLoadState({ simulationLoading: false });
+  }
 }
 
 async function pullPriceBook(supabase: ReturnType<typeof client>) {
@@ -516,27 +887,22 @@ async function writeClients(list: Client[]) {
   await dropMissing(supabase, "studio_clients", "id", next.map((item) => item.id));
 }
 
-async function saveCosting() {
-  if (!savesLive || !projectId) return;
-  const { error } = await client().from("studio_projects").update({ costing: getCosting(), updated_at: new Date().toISOString() }).eq("id", projectId);
+async function saveCostingFor(targetProjectId: string, costing: Costing) {
+  const { error } = await client().from("studio_projects").update({ costing, updated_at: new Date().toISOString() }).eq("id", targetProjectId);
   if (error) fail(error);
 }
 
-async function saveDesign() {
-  if (!savesLive || !projectId) return;
-  const document = getBooth();
+async function saveDesignFor(targetProjectId: string, document: DesignDocument) {
   const key = designKey(document);
   const supabase = client();
-  const { error } = await supabase.from("studio_projects").update({ document, updated_at: new Date().toISOString() }).eq("id", projectId);
+  const { error } = await supabase.from("studio_projects").update({ document, updated_at: new Date().toISOString() }).eq("id", targetProjectId);
   if (error) return fail(error);
-  if (key === designStamp) return;
-  designStamp = key;
-  await supabase.from("studio_design_versions").insert({ project_id: projectId, document, design_key: key, author: "user" });
+  if (key === designStamps.get(targetProjectId)) return;
+  designStamps.set(targetProjectId, key);
+  await supabase.from("studio_design_versions").insert({ project_id: targetProjectId, document, design_key: key, author: "user" });
 }
 
-async function saveJobMeta() {
-  if (!projectId) return;
-  const meta = getJob();
+async function saveJobMetaFor(targetProjectId: string, meta: ReturnType<typeof getJob>) {
   const { error } = await client()
     .from("studio_projects")
     .update({
@@ -546,7 +912,7 @@ async function saveJobMeta() {
       margin_percent: meta.margin,
       updated_at: new Date().toISOString(),
     })
-    .eq("id", projectId);
+    .eq("id", targetProjectId);
   if (error) fail(error);
 }
 
@@ -604,6 +970,10 @@ function readJob(row: ChatRow): SavedJob[] {
   const project = Array.isArray(row.studio_projects) ? row.studio_projects[0] : row.studio_projects;
   if (!project) return [];
   const opened = openDesignDocument(project.document);
+  const document = opened.status === "ready" ? opened.document : createEmptyDesign();
+  const costing = readCosting(project.costing);
+  const hasParts = document.parts.length > 0;
+  const hasWalls = document.walls.some((wall) => wall.bays.length > 0);
   return [
     {
       projectId: project.id,
@@ -614,12 +984,19 @@ function readJob(row: ChatRow): SavedJob[] {
       clientId: project.client_id,
       clientName: project.client_name ?? "",
       margin: Number(project.margin_percent) || 20,
-      document: opened.status === "ready" ? opened.document : createEmptyDesign(),
-      costing: readCosting(project.costing),
+      document,
+      costing,
       messages: Array.isArray(row.messages) ? (row.messages as UIMessage[]) : [],
       simulationPath: project.simulation_path,
       updatedAt: row.updated_at || project.updated_at || "",
       running: isRunning(row.run_started_at),
+      hasPrice: costing.extras.length > 0 || hasParts || hasWalls,
+      hasParts,
+      hasWalls,
+      assembled: Boolean(document.assembled),
+      partCount: document.parts.length,
+      loadedWork: true,
+      loadedMessages: Array.isArray(row.messages),
     },
   ];
 }
@@ -706,48 +1083,8 @@ async function uploadMesh(mesh: StoredMesh) {
   if (rowError) fail(rowError);
 }
 
-const meshRows = new Map<string, LibraryRow>();
 const meshLoads = new Map<string, Promise<void>>();
-let library: Promise<void> | null = null;
-
-/** Pictures are few and always shown, so they all load. Meshes load only when an open design uses them. */
-function pullLibrary() {
-  if (!library) library = readLibrary();
-  return library;
-}
-
-async function readLibrary() {
-  const supabase = client();
-  const { data, error } = await supabase.from("studio_library").select("*");
-  if (error) {
-    fail(error);
-    return;
-  }
-  const rows = (data ?? []) as LibraryRow[];
-  const remote = new Set(rows.map((row) => row.id));
-  for (const row of rows) if (row.kind === "mesh") meshRows.set(row.id, row);
-
-  const downloaded = await Promise.all(
-    rows
-      .filter((row) => row.kind === "image")
-      .map(async (row): Promise<StudioAsset | null> => {
-        const file = await supabase.storage.from("studio-assets").download(row.path);
-        if (!file.data) return null;
-        return { id: row.id, name: row.name, dataUrl: await blobToDataUrl(file.data), width: Number(row.width), height: Number(row.height), bytes: row.bytes };
-      }),
-  );
-  const images = downloaded.filter((asset): asset is StudioAsset => asset !== null);
-  for (const asset of await localAssets()) {
-    if (remote.has(asset.id)) continue;
-    images.push(asset);
-    void uploadImage(asset);
-  }
-  if (images.length > 0) installAssets(images);
-
-  for (const mesh of await localMeshes()) {
-    if (!remote.has(mesh.id)) void uploadMesh(mesh);
-  }
-}
+const assetLoads = new Map<string, Promise<void>>();
 
 async function downloadMesh(row: LibraryRow) {
   const supabase = client();
@@ -768,19 +1105,99 @@ async function downloadMesh(row: LibraryRow) {
   ]);
 }
 
-/** Fetch the imported 3D pieces this design draws that are not already on this device. */
-async function loadDesignMeshes(document: DesignDocument) {
+/**
+ * Lazily fetch ONLY the imported 3D meshes this design draws that are not already in IndexedDB.
+ * Queries only those exact ids instead of scanning the full 1,000+ row studio_library table.
+ */
+export async function loadDesignMeshes(document: DesignDocument) {
   const wanted = [...new Set(document.parts.flatMap((part) => (part.meshId ? [part.meshId] : [])))];
-  if (wanted.length === 0) return;
-  await pullLibrary();
+  if (wanted.length === 0) {
+    setJobLoadState({ meshesLoading: false });
+    return;
+  }
   const local = new Set((await localMeshes()).map((mesh) => mesh.id));
-  await Promise.all(
-    wanted.map((id) => {
-      const row = meshRows.get(id);
-      if (local.has(id) || !row) return Promise.resolve();
-      if (!meshLoads.has(id)) meshLoads.set(id, downloadMesh(row).catch(() => undefined));
-      return meshLoads.get(id)!;
-    }),
-  );
+  const missing = wanted.filter((id) => !local.has(id));
+  if (missing.length === 0) {
+    setJobLoadState({ meshesLoading: false });
+    return;
+  }
+  const targetProjectId = projectId;
+  setJobLoadState({ meshesLoading: true });
+  try {
+    const supabase = client();
+    const { data, error } = await supabase.from("studio_library").select("*").eq("kind", "mesh").in("id", missing);
+    if (error || !data?.length) return;
+    const rows = data as LibraryRow[];
+    await Promise.all(
+      rows.map((row) => {
+        if (!meshLoads.has(row.id)) {
+          meshLoads.set(
+            row.id,
+            downloadMesh(row)
+              .catch(() => undefined)
+              .finally(() => {
+                meshLoads.delete(row.id);
+              }),
+          );
+        }
+        return meshLoads.get(row.id)!;
+      }),
+    );
+  } finally {
+    if (projectId === targetProjectId) setJobLoadState({ meshesLoading: false });
+  }
 }
 
+/** Lazily fetch ONLY the artwork images referenced by this design that are not already in IndexedDB. */
+export async function loadDesignAssets(document: DesignDocument) {
+  const wanted = new Set<string>();
+  for (const part of document.parts) {
+    for (const img of part.images ?? []) wanted.add(img.assetId);
+  }
+  for (const wall of document.walls) {
+    for (const bay of wall.bays) {
+      if (bay.graphicAssetId) wanted.add(bay.graphicAssetId);
+    }
+  }
+  if (wanted.size === 0) return;
+  const existing = await localAssets();
+  const localIds = new Set(existing.map((asset) => asset.id));
+  const missing = [...wanted].filter((id) => !localIds.has(id));
+  if (missing.length === 0) return;
+  const supabase = client();
+  const { data, error } = await supabase.from("studio_library").select("*").eq("kind", "image").in("id", missing);
+  if (error || !data?.length) return;
+  const downloaded = await Promise.all(
+    (data as LibraryRow[]).map(async (row): Promise<StudioAsset | null> => {
+      if (assetLoads.has(row.id)) {
+        await assetLoads.get(row.id);
+        return null;
+      }
+      let result: StudioAsset | null = null;
+      const job = (async () => {
+        const file = await supabase.storage.from("studio-assets").download(row.path);
+        if (!file.data) return;
+        result = {
+          id: row.id,
+          name: row.name,
+          dataUrl: await blobToDataUrl(file.data),
+          width: Number(row.width),
+          height: Number(row.height),
+          bytes: row.bytes,
+        };
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          assetLoads.delete(row.id);
+        });
+      assetLoads.set(row.id, job);
+      await job;
+      return result;
+    }),
+  );
+  const fresh = downloaded.filter((asset): asset is StudioAsset => asset !== null);
+  if (fresh.length > 0) {
+    const merged = [...existing, ...fresh.filter((asset) => !localIds.has(asset.id))];
+    installAssets(merged);
+  }
+}
