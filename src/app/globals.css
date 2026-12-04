@@ -17,15 +17,15 @@
   --muted: #4b5563;
   --subtle: #6b7280;
   --brand-navy: #0c2785;
-  --brand-blue: #3894d1;
-  --brand-yellow: #f0c405;
-  --brand-red: #e20000;
-  --accent: #2b82c4;
-  --accent-hover: #226ea8;
+  --brand-blue: #3994d1;
+  --brand-yellow: #efc41a;
+  --brand-red: #e01f26;
+  --accent: #3994d1;
+  --accent-hover: #2d81ba;
   --accent-soft: #eef6fc;
-  --accent-line: #bddcf2;
+  --accent-line: #b9dcf2;
   --on-accent: #ffffff;
-  --danger: #d41414;
+  --danger: #e01f26;
   --danger-soft: #fef0f0;
   --success: #168058;
   --success-soft: #e6f6ef;
@@ -50,11 +50,11 @@
   --muted: #98a1b2;
   --subtle: #6b7486;
   --brand-navy: #5c87f0;
-  --brand-blue: #52aae2;
-  --brand-yellow: #f0c405;
+  --brand-blue: #4aa3df;
+  --brand-yellow: #efc41a;
   --brand-red: #f05252;
-  --accent: #52aae2;
-  --accent-hover: #73bce9;
+  --accent: #4aa3df;
+  --accent-hover: #6ab5e8;
   --accent-soft: #1a293d;
   --accent-line: #2b496e;
   --on-accent: #091322;
@@ -104,7 +104,7 @@
   --color-warn-soft: var(--warn-soft);
 
   --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-display: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-fraunces), ui-serif, Georgia, serif;
   --font-mono: var(--font-jetbrains), ui-monospace, monospace;
 
   --shadow-soft: var(--sh-soft);

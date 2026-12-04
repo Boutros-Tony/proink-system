@@ -1,6 +1,6 @@
 "use client";
 
-/** ProInk circular mark from public/brand/favicon.png. Spins smoothly when used as a chat/loading indicator. */
+/** ProInk 3-dot symbol mark from public/brand/Proink-symbol.png. Spins smoothly when used as a chat/loading indicator. */
 export function BrandMark({
   size = 18,
   spinning = false,
@@ -16,10 +16,10 @@ export function BrandMark({
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      {/* Static brand asset served from /public/brand/favicon.png */}
+      {/* Static brand asset served from /public/brand/Proink-symbol.png */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
-        src="/brand/favicon.png"
+        src="/brand/Proink-symbol.png"
         alt=""
         width={size}
         height={size}

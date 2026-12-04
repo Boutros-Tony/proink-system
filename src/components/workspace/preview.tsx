@@ -1,6 +1,6 @@
 "use client";
 
-import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Loader2, Ruler, Sparkles } from "lucide-react";
+import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Loader2, Ruler, Sparkles, Truck } from "lucide-react";
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ImageRegion } from "@/lib/ai/image-edit";
 import { BrandMark } from "@/components/workspace/brand";
@@ -24,6 +24,132 @@ const SHEETS: { id: DrawingSheet; label: string; booth?: boolean }[] = [
   { id: "cuts", label: "Frame profiles", booth: true },
   { id: "graphics", label: "Booth graphics", booth: true },
 ];
+
+export function QuotePaper({
+  title,
+  clientName,
+  document,
+  sections,
+  lines,
+  quote,
+  marginPercent,
+  dateLabel,
+  refLabel,
+}: {
+  title: string;
+  clientName: string;
+  document: DesignDocument;
+  sections: QuoteSection[];
+  lines: CostLine[];
+  quote: QuoteMeta;
+  marginPercent: number;
+  dateLabel?: string;
+  refLabel?: string;
+}) {
+  const priced = clientSections(document, lines, marginPercent, quote, sections);
+  const totals = quoteTotals(priced, quote.vatPercent);
+  const heading = quote.title.trim() || title;
+  return (
+    <article className="mx-auto min-h-[900px] max-w-[780px] bg-white px-10 py-8 text-[#1a1814] shadow-float">
+      <header className="flex items-start justify-between">
+        <div>
+          {/* Static brand SVG logo from /public/brand/logo.svg */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/brand/logo.svg" alt="ProInk — Your Partner For Growth" className="h-11 w-auto" />
+        </div>
+        <dl className="text-right text-xs">
+          <div className="flex justify-end gap-4">
+            <dt>Date:</dt>
+            <dd>{dateLabel || new Date().toLocaleDateString("en-GB")}</dd>
+          </div>
+          <div className="mt-1 flex justify-end gap-4">
+            <dt>Ref :</dt>
+            <dd className={refLabel ? "font-medium text-[#1a1814]" : "text-[#8a857c]"}>
+              {refLabel || "Given on download"}
+            </dd>
+          </div>
+        </dl>
+      </header>
+      <h2 className="mt-6 text-center text-sm font-bold tracking-wide">QUOTATION</h2>
+      <table className="mt-3 w-full border border-[#1a1814] text-sm">
+        <tbody>
+          <tr>
+            <th className="w-28 px-2 py-1 text-left font-normal">Client Name</th>
+            <td className="px-2 py-1 font-semibold">{clientName || "—"}</td>
+          </tr>
+          <tr>
+            <th className="px-2 py-1 text-left font-normal">Attention</th>
+            <td className="px-2 py-1 font-semibold">{quote.attention || "—"}</td>
+          </tr>
+          <tr>
+            <th className="px-2 py-1 text-left font-normal">Title</th>
+            <td className="px-2 py-1 font-semibold">{heading}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p className="mt-4 text-right text-xs font-medium text-[#e10600]">Selling Price</p>
+      {priced.length === 0 ? (
+        <p className="mt-8 text-sm text-muted">Build the quotation in Price first.</p>
+      ) : (
+        <div className="mt-6 space-y-5">
+          {priced.map((section, index) => {
+            const mark = sectionMark(priced, index);
+            const size = section.jobWide ? "" : sectionSizeText(document, section.partIds);
+            return (
+              <div key={section.id} className="grid grid-cols-[2.25rem_1fr_auto] items-center gap-3 text-sm">
+                {mark ? (
+                  <span
+                    title={`Item ${mark}`}
+                    className="inline-flex h-6 w-7 items-center justify-center rounded-md border border-[#b9dcf2] bg-[#eef6fc] text-xs font-semibold text-[#0c2785]"
+                  >
+                    {mark}
+                  </span>
+                ) : (
+                  <span
+                    title={section.title}
+                    aria-hidden="true"
+                    className="inline-flex h-6 w-7 items-center justify-center rounded-md border border-[#b9dcf2] bg-[#eef6fc] text-[#3994d1]"
+                  >
+                    <Truck size={13} strokeWidth={2.1} />
+                  </span>
+                )}
+                <div>
+                  <p>{section.title}</p>
+                  {size ? <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p> : null}
+                </div>
+                <p className="font-semibold">{formatCents(section.sellCents)}</p>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {quote.notes ? <p className="mt-6 pl-12 text-sm">{quote.notes}</p> : null}
+      <p className="mt-4 pl-12 text-sm font-semibold">Production Time frame {quote.productionDays} working days upon quotation approval</p>
+      <div className="mt-8 grid grid-cols-[1fr_auto] gap-6 border border-[#1a1814] p-3 text-xs">
+        <div>
+          <p className="font-semibold">Terms & Conditions:</p>
+          {quotationTerms(quote).map((line) => (
+            <p key={line} className="mt-1">
+              {line}
+            </p>
+          ))}
+        </div>
+        <div className="space-y-1 text-right text-sm">
+          <p>
+            <span className="font-semibold text-[#e10600]">Total HTC in USD :</span> {formatCents(totals.sellCents)}
+          </p>
+          <p>
+            <span className="font-semibold">VAT {quote.vatPercent}%</span> {formatCents(totals.vatCents)}
+          </p>
+          <p>
+            <span className="font-semibold text-[#e10600]">Grand Total TTC in USD :</span> {formatCents(totals.grandTotalCents)}
+          </p>
+        </div>
+      </div>
+      <p className="mt-10 text-center text-[9px] text-[#6b6560]">{QUOTATION_FOOTER}</p>
+    </article>
+  );
+}
 
 export function QuotePreview({
   title,
@@ -57,7 +183,6 @@ export function QuotePreview({
   onClose?: () => void;
 }) {
   const priced = clientSections(document, lines, marginPercent, quote, sections);
-  const totals = quoteTotals(priced, quote.vatPercent);
   const heading = quote.title.trim() || title;
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
@@ -97,88 +222,16 @@ export function QuotePreview({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto bg-[#e7e5e0] p-6">
-        <article className="mx-auto min-h-[900px] max-w-[780px] bg-white px-10 py-8 text-[#1a1814] shadow-float">
-          <header className="flex items-start justify-between">
-            <div>
-              {/* Static brand SVG logo from /public/brand/logo.svg */}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/brand/logo.svg" alt="ProInk — Your Partner For Growth" className="h-11 w-auto" />
-            </div>
-            <dl className="text-right text-xs">
-              <div className="flex justify-end gap-4">
-                <dt>Date:</dt>
-                <dd>{new Date().toLocaleDateString("en-GB")}</dd>
-              </div>
-              <div className="mt-1 flex justify-end gap-4">
-                <dt>Ref :</dt>
-                <dd className="text-[#8a857c]">Given on download</dd>
-              </div>
-            </dl>
-          </header>
-          <h2 className="mt-6 text-center text-sm font-bold tracking-wide">QUOTATION</h2>
-          <table className="mt-3 w-full border border-[#1a1814] text-sm">
-            <tbody>
-              <tr>
-                <th className="w-28 px-2 py-1 text-left font-normal">Client Name</th>
-                <td className="px-2 py-1 font-semibold">{clientName || "—"}</td>
-              </tr>
-              <tr>
-                <th className="px-2 py-1 text-left font-normal">Attention</th>
-                <td className="px-2 py-1 font-semibold">{quote.attention || "—"}</td>
-              </tr>
-              <tr>
-                <th className="px-2 py-1 text-left font-normal">Title</th>
-                <td className="px-2 py-1 font-semibold">{heading}</td>
-              </tr>
-            </tbody>
-          </table>
-          <p className="mt-4 text-right text-xs font-medium text-[#e10600]">Selling Price</p>
-          {priced.length === 0 ? (
-            <p className="mt-8 text-sm text-muted">Build the quotation in Price first.</p>
-          ) : (
-            <div className="mt-6 space-y-5">
-              {priced.map((section, index) => {
-                const mark = sectionMark(priced, index);
-                const size = section.jobWide ? "" : sectionSizeText(document, section.partIds);
-                return (
-                  <div key={section.id} className="grid grid-cols-[4.5rem_1fr_auto] items-baseline gap-3 text-sm">
-                    <p className="font-semibold text-[#e10600]">{mark ? `ITEM ${mark}` : ""}</p>
-                    <div>
-                      <p>{section.title}</p>
-                      {size ? <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p> : null}
-                    </div>
-                    <p className="font-semibold">{formatCents(section.sellCents)}</p>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {quote.notes ? <p className="mt-6 pl-24 text-sm">{quote.notes}</p> : null}
-          <p className="mt-4 pl-24 text-sm font-semibold">Production Time frame {quote.productionDays} working days upon quotation approval</p>
-          <div className="mt-8 grid grid-cols-[1fr_auto] gap-6 border border-[#1a1814] p-3 text-xs">
-            <div>
-              <p className="font-semibold">Terms & Conditions:</p>
-              {quotationTerms(quote).map((line) => (
-                <p key={line} className="mt-1">
-                  {line}
-                </p>
-              ))}
-            </div>
-            <div className="space-y-1 text-right text-sm">
-              <p>
-                <span className="font-semibold text-[#e10600]">Total HTC in USD :</span> {formatCents(totals.sellCents)}
-              </p>
-              <p>
-                <span className="font-semibold">VAT {quote.vatPercent}%</span> {formatCents(totals.vatCents)}
-              </p>
-              <p>
-                <span className="font-semibold text-[#e10600]">Grand Total TTC in USD :</span> {formatCents(totals.grandTotalCents)}
-              </p>
-            </div>
-          </div>
-          <p className="mt-10 text-center text-[9px] text-[#6b6560]">{QUOTATION_FOOTER}</p>
-        </article>
-      </div>
+          <QuotePaper
+            title={title}
+            clientName={clientName}
+            document={document}
+            sections={sections}
+            lines={lines}
+            quote={quote}
+            marginPercent={marginPercent}
+          />
+        </div>
       )}
     </div>
   );

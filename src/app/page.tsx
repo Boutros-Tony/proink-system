@@ -6,14 +6,39 @@ export default async function Home() {
   const supabase = await createClient();
   const { data } = await supabase.auth.getUser();
   if (!data.user) redirect("/login");
-  const { data: profile } = await supabase.from("studio_profiles").select("id, full_name").eq("id", data.user.id).maybeSingle();
+  const { data: profile } = await supabase.from("studio_profiles").select("id, full_name, role").eq("id", data.user.id).maybeSingle();
   if (!profile) redirect("/login?error=no-access");
   const rawName =
     (typeof profile.full_name === "string" && profile.full_name.trim()) ||
+    (typeof data.user.user_metadata?.display_name === "string" && data.user.user_metadata.display_name.trim()) ||
     (typeof data.user.user_metadata?.full_name === "string" && data.user.user_metadata.full_name.trim()) ||
     (typeof data.user.user_metadata?.name === "string" && data.user.user_metadata.name.trim()) ||
     (data.user.email ? data.user.email.split("@")[0].replace(/[._-]+/g, " ") : "");
-  const firstWord = rawName.trim().split(/\s+/)[0] ?? "";
-  const userName = firstWord ? firstWord.charAt(0).toUpperCase() + firstWord.slice(1) : "";
-  return <Studio userName={userName} />;
+  const fullName = rawName
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+  const firstWord = fullName.split(/\s+/)[0] ?? "";
+  const userName = firstWord;
+  const userEmail = data.user.email ?? "";
+  const pendingEmail =
+    typeof data.user.new_email === "string" &&
+    data.user.new_email.trim() &&
+    data.user.new_email.toLowerCase() !== userEmail.toLowerCase()
+      ? data.user.new_email.trim()
+      : null;
+  return (
+    <Studio
+      userName={userName}
+      account={{
+        userId: data.user.id,
+        displayName: fullName,
+        email: userEmail,
+        pendingEmail,
+        role: typeof profile.role === "string" ? profile.role : null,
+      }}
+    />
+  );
 }

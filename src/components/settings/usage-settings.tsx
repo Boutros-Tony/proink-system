@@ -48,7 +48,7 @@ function MoneyField({ label, ariaLabel, mills, onCommit }: { label: string; aria
   );
 }
 
-export function UsageSettings() {
+export function UsageSettings({ embedded = false }: { embedded?: boolean }) {
   const ledger = useSyncExternalStore(subscribeAiSpend, getAiSpend, getServerAiSpend);
   const [available, setAvailable] = useState<Record<string, boolean> | null>(null);
 
@@ -70,15 +70,17 @@ export function UsageSettings() {
   );
 
   return (
-    <div className="mx-auto max-w-3xl px-8 pt-10 pb-20">
-      <header>
-        <h2 className="text-2xl font-semibold tracking-tight">Usage</h2>
-        <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
-          Copy the credits you bought and what you have already spent from each provider&apos;s billing page. The model key can run the model, and it cannot read that balance. $20 in credits with $0.39 spent shows 2% usage and $19.61 left. Calls from this studio are added until you update Spent.
-        </p>
-      </header>
+    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-3xl px-8 pt-10 pb-20"}>
+      {!embedded ? (
+        <header>
+          <h2 className="text-2xl font-semibold tracking-tight">Usage</h2>
+          <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
+            Copy the credits you bought and what you have already spent from each provider&apos;s billing page. The model key can run the model, and it cannot read that balance. $20 in credits with $0.39 spent shows 2% usage and $19.61 left. Calls from this studio are added until you update Spent.
+          </p>
+        </header>
+      ) : null}
 
-      <p className="mt-6 text-sm text-muted">
+      <p className={`${embedded ? "" : "mt-6"} text-sm text-muted`}>
         <span className="font-medium text-ink">{formatMills(totals.left)}</span> left across OpenAI, Anthropic, and Google
         <span className="text-subtle"> · </span>
         {formatMills(totals.spent)} spent

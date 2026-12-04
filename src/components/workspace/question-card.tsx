@@ -334,7 +334,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
 
       {/* Focused active question — full width, compact height */}
       <div key={activeQuestion.id} className="px-4 py-3">
-        <h3 id={headingId} className="text-[14px] leading-[1.4] font-semibold text-ink">
+        <h3 id={headingId} className="text-[15px] leading-[1.4] font-semibold text-ink">
           {activeQuestion.prompt}
         </h3>
         {activeQuestion.allowMultiple ? (
@@ -357,7 +357,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                 aria-checked={on}
                 disabled={sending}
                 onClick={() => choose(activeQuestion, option.id)}
-                className={`group flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-[13px] leading-[1.35] transition-colors disabled:opacity-60 ${
+                className={`group flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-[13.5px] leading-[1.35] transition-colors disabled:opacity-60 ${
                   on
                     ? "border-accent bg-accent-soft/65 text-ink"
                     : "border-line bg-panel text-ink hover:border-line-strong hover:bg-raised/55"
@@ -365,7 +365,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
               >
                 <span
                   aria-hidden="true"
-                  className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center text-[10.5px] font-semibold transition-colors ${
+                  className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center font-mono text-[10.5px] font-semibold transition-colors ${
                     activeQuestion.allowMultiple ? "rounded" : "rounded-full"
                   } ${
                     on
@@ -375,7 +375,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                 >
                   {on ? <Check size={10} strokeWidth={3} /> : index + 1}
                 </span>
-                <span className="min-w-0 flex-1 font-medium text-ink">{shownLabel(option.label)}</span>
+                <span className={`min-w-0 flex-1 text-ink ${on ? "font-semibold" : "font-medium"}`}>{shownLabel(option.label)}</span>
                 {recommended ? (
                   <span className="shrink-0 rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold text-accent">
                     Recommended
@@ -398,7 +398,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
               aria-pressed={draft.customOpen}
               disabled={sending}
               onClick={() => toggleCustom(activeQuestion)}
-              className="flex w-full items-center gap-2.5 px-2.5 py-1.5 text-left text-[13px] leading-[1.35] text-muted transition-colors hover:text-ink disabled:opacity-60"
+              className="flex w-full items-center gap-2.5 px-2.5 py-1.5 text-left text-[13.5px] leading-[1.35] text-muted transition-colors hover:text-ink disabled:opacity-60"
             >
               <span
                 aria-hidden="true"
@@ -419,7 +419,7 @@ export function QuestionCard({ part, onAnswer }: { part: QuestionPart; onAnswer:
                   onChange={(event) => setCustomText(activeQuestion, event.target.value)}
                   placeholder="Type your answer…"
                   aria-label={`Other answer for ${activeQuestion.prompt}`}
-                  className="w-full rounded-md border border-accent-line bg-panel px-2.5 py-1.5 text-[13px] leading-5 text-ink outline-none placeholder:text-subtle focus:border-accent"
+                  className="w-full rounded-md border border-accent-line bg-panel px-2.5 py-1.5 text-[13.5px] leading-5 font-normal text-ink outline-none placeholder:text-subtle focus:border-accent"
                 />
               </div>
             ) : null}

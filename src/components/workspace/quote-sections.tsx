@@ -1,20 +1,18 @@
 "use client";
 
-import { ChevronRight, Download, Eye, Loader2, Undo2 } from "lucide-react";
+import { SlidersHorizontal, Truck, Undo2 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { formatCents } from "@/lib/format";
 import { getActiveProjectId } from "@/lib/studio/cloud";
 import { getCosting, setCosting } from "@/lib/studio/costing";
 import { listQuotes, QUOTE_STATUSES, setQuoteStatus, subscribeQuotes, type IssuedQuote } from "@/lib/studio/quotes";
-import type { CostLine } from "@/lib/systems/costing";
-import type { DesignDocument } from "@/lib/systems/modular/schema";
-import { editSection, quoteTotals, sectionCostCents, sectionMark, sectionSizeText, type QuoteMeta, type QuoteSection } from "@/lib/systems/sections";
+import { editSection, sectionMark, type QuoteMeta, type QuoteSection } from "@/lib/systems/sections";
 
 function blurOnEnter(event: KeyboardEvent<HTMLInputElement>) {
   if (event.key === "Enter") event.currentTarget.blur();
 }
 
-/** The client's price for one row. Typing a price keeps it through later changes until it is reset. */
+/** Editable client selling price for one quotation row. */
 function PriceInput({ label, cents, onCommit }: { label: string; cents: number; onCommit: (cents: number) => void }) {
   const [draft, setDraft] = useState<string | null>(null);
   const shown = draft ?? String(Math.round(cents) / 100);
@@ -29,7 +27,9 @@ function PriceInput({ label, cents, onCommit }: { label: string; cents: number; 
 
   return (
     <span className="relative shrink-0">
-      <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[11px] text-subtle">$</span>
+      <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-xs text-subtle">
+        $
+      </span>
       <input
         aria-label={label}
         value={shown}
@@ -45,21 +45,15 @@ function PriceInput({ label, cents, onCommit }: { label: string; cents: number; 
             event.currentTarget.blur();
           } else blurOnEnter(event);
         }}
-        className="w-28 rounded-md border border-transparent bg-transparent py-1 pr-2 pl-5 text-right font-mono text-[13px] font-medium transition-colors outline-none hover:border-line focus:border-line-strong focus:bg-bg"
+        className="w-28 rounded-lg border border-transparent bg-transparent py-1.5 pr-2.5 pl-6 text-right font-mono text-[13.5px] font-semibold text-ink tabular-nums transition-colors outline-none hover:border-line hover:bg-raised/40 focus:border-accent-line focus:bg-panel"
       />
     </span>
   );
 }
 
-function Row({ rows, index, document, lines }: { rows: QuoteSection[]; index: number; document: DesignDocument; lines: CostLine[] }) {
-  const [open, setOpen] = useState(false);
+function Row({ rows, index }: { rows: QuoteSection[]; index: number }) {
   const row = rows[index];
   const mark = sectionMark(rows, index);
-  const size = row.jobWide ? "" : sectionSizeText(document, row.partIds);
-  const pieces = document.parts.filter((part) => row.partIds.includes(part.id));
-  const owned = row.jobWide ? lines.filter((line) => row.lineKeys.includes(line.key) && !line.excluded) : [];
-  const count = row.jobWide ? owned.length : pieces.length;
-  const noun = row.jobWide ? (count === 1 ? "cost" : "costs") : count === 1 ? "piece" : "pieces";
   const name = mark ? `Item ${mark}` : row.title;
 
   function save(change: Parameters<typeof editSection>[2]) {
@@ -68,69 +62,48 @@ function Row({ rows, index, document, lines }: { rows: QuoteSection[]; index: nu
   }
 
   return (
-    <li className="py-2.5">
-      <div className="flex items-center gap-2">
-        {mark ? (
-          <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-accent">
-            ITEM {mark}
-          </span>
-        ) : (
-          <span className="w-12 shrink-0" aria-hidden="true" />
-        )}
-        <input
-          key={row.title}
-          aria-label={`${name} name`}
-          defaultValue={row.title}
-          maxLength={120}
-          onBlur={(event) => {
-            const title = event.currentTarget.value.trim();
-            if (title && title !== row.title) save({ title, titleEdited: true });
-            else event.currentTarget.value = row.title;
-          }}
-          onKeyDown={blurOnEnter}
-          className="-ml-1 min-w-0 flex-1 truncate rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[13px] font-medium text-ink transition-colors outline-none hover:border-line focus:border-accent-line focus:bg-bg"
-        />
-        <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
-      </div>
-      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 pl-14 text-[11px] leading-4 text-muted">
-        {size ? <span>{size}</span> : null}
-        {size && count > 0 ? <span aria-hidden="true">·</span> : null}
-        {count > 0 ? (
-          <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)} className="flex items-center gap-0.5 hover:text-ink">
-            {count} {noun}
-            <ChevronRight size={11} strokeWidth={2.25} aria-hidden="true" className={`transition-transform ${open ? "rotate-90" : ""}`} />
-          </button>
-        ) : null}
-        <span className="ml-auto text-subtle">Cost {formatCents(sectionCostCents(row, lines))}</span>
-      </div>
+    <li className="flex items-center gap-2.5 py-2">
+      {mark ? (
+        <span
+          title={`Item ${mark}`}
+          className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-[11px] font-semibold text-accent"
+        >
+          {mark}
+        </span>
+      ) : (
+        <span
+          title={row.title}
+          aria-hidden="true"
+          className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-accent"
+        >
+          <Truck size={13} strokeWidth={2.1} />
+        </span>
+      )}
+      <input
+        key={row.title}
+        aria-label={`${name} name`}
+        defaultValue={row.title}
+        maxLength={120}
+        onBlur={(event) => {
+          const title = event.currentTarget.value.trim();
+          if (title && title !== row.title) save({ title, titleEdited: true });
+          else event.currentTarget.value = row.title;
+        }}
+        onKeyDown={blurOnEnter}
+        className="-ml-1 min-w-0 flex-1 truncate rounded-lg border border-transparent bg-transparent px-2 py-1 text-[13.5px] font-medium text-ink transition-colors outline-none hover:border-line hover:bg-raised/40 focus:border-accent-line focus:bg-panel"
+      />
       {row.sellEdited ? (
-        <div className="mt-0.5 flex items-center gap-1.5 pl-14 text-[11px] text-accent">
-          Your price
-          <button type="button" onClick={() => save({ sellEdited: false })} className="flex items-center gap-1 text-muted hover:text-ink">
-            <Undo2 size={11} strokeWidth={2.25} aria-hidden="true" />
-            Back to cost + margin
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => save({ sellEdited: false })}
+          aria-label={`Reset ${name} price`}
+          title="Reset to calculated price"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-accent transition-colors hover:bg-accent-soft"
+        >
+          <Undo2 size={13} strokeWidth={2.25} aria-hidden="true" />
+        </button>
       ) : null}
-      {open ? (
-        <ul className="mt-1.5 space-y-0.5 pl-14 text-[11px] leading-4 text-muted">
-          {row.jobWide
-            ? owned.map((line) => (
-                <li key={line.key} className="flex gap-2">
-                  <span className="min-w-0 flex-1 truncate">{line.description}</span>
-                  <span className="font-mono">{formatCents(line.totalCents)}</span>
-                </li>
-              ))
-            : pieces.map((part) => (
-                <li key={part.id} className="flex gap-2">
-                  <span className="min-w-0 flex-1 truncate">{part.name}</span>
-                  <span className="font-mono text-subtle">
-                    {Math.round(part.width)}×{Math.round(part.height)}×{Math.round(part.shape === "cylinder" ? part.width : part.depth)}
-                  </span>
-                </li>
-              ))}
-        </ul>
-      ) : null}
+      <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
     </li>
   );
 }
@@ -140,30 +113,19 @@ function saveQuote(change: Partial<QuoteMeta>) {
   setCosting({ ...current, quote: { ...current.quote, ...change } });
 }
 
-/** What the client receives: one row per item, one installation row, and the two actions on it. */
+/** Client-facing quotation rows inside the unified Price card. */
 export function QuoteSections({
   rows,
-  document,
-  lines,
   quote,
   jobTitle,
-  onPreview,
-  onDownload,
-  downloading,
 }: {
   rows: QuoteSection[];
-  document: DesignDocument;
-  lines: CostLine[];
   quote: QuoteMeta;
   jobTitle: string;
-  onPreview: () => void;
-  onDownload: () => void;
-  downloading: boolean;
 }) {
   const [issued, setIssued] = useState<IssuedQuote[]>([]);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const projectId = getActiveProjectId();
-  const totals = quoteTotals(rows, quote.vatPercent);
-  const ready = rows.some((row) => row.sellCents > 0);
 
   useEffect(() => {
     if (!projectId) return;
@@ -183,73 +145,95 @@ export function QuoteSections({
   }
 
   return (
-    <section aria-labelledby="quotation-title" className="px-5 pt-4 pb-5">
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 id="quotation-title" className="text-[13px] font-semibold text-ink">Quotation</h3>
-        <span className="text-[11px] text-subtle">What the client sees</span>
-      </div>
-
-      <ul className="mt-2 divide-y divide-line border-y border-line">
-        {rows.map((row, index) => (
-          <Row key={row.id} rows={rows} index={index} document={document} lines={lines} />
-        ))}
-      </ul>
-
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        <button type="button" onClick={onPreview} disabled={!ready} className="btn btn-secondary py-2 text-xs">
-          <Eye size={13} strokeWidth={2.25} aria-hidden="true" />
-          Preview
-        </button>
-        <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-primary py-2 text-xs">
-          {downloading ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Download size={13} strokeWidth={2.25} aria-hidden="true" />}
-          {downloading ? "Preparing…" : "Download PDF"}
+    <section aria-labelledby="quotation-title" className="border-b border-line px-6 py-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 id="quotation-title" className="text-[13.5px] font-semibold tracking-tight text-ink">
+          Quotation
+        </h3>
+        <button
+          type="button"
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen((open) => !open)}
+          className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+            detailsOpen
+              ? "border-accent-line/70 bg-accent-soft/75 text-accent"
+              : "border-line bg-panel text-muted hover:bg-raised hover:text-ink"
+          }`}
+        >
+          <SlidersHorizontal size={12} strokeWidth={2.2} aria-hidden="true" />
+          Details
         </button>
       </div>
-      <p className="mt-1.5 text-[11px] leading-4 text-subtle">
-        {quote.vatPercent > 0 ? `Client pays ${formatCents(totals.grandTotalCents)} with ${quote.vatPercent}% VAT. ` : ""}
-        {issued.length > 0 ? `Downloading again saves ${issued[0].ref} rev ${issued[0].revision + 1}.` : "The download gets the next quotation number and is kept on this job."}
-      </p>
-      <details className="group mt-3">
-        <summary className="flex cursor-pointer list-none items-center gap-1 text-[12px] text-muted hover:text-ink">
-          <ChevronRight size={12} strokeWidth={2.25} aria-hidden="true" className="transition-transform group-open:rotate-90" />
-          Title, attention, VAT, notes
-        </summary>
-        <div className="mt-2 grid grid-cols-2 gap-2">
-          <label className="col-span-2 text-[11px] text-muted">
+
+      {detailsOpen ? (
+        <div className="animate-rise mt-3 grid grid-cols-2 gap-2.5 rounded-xl border border-line bg-raised/40 p-3.5">
+          <label className="col-span-2 text-[11px] font-medium text-muted">
             Title
-            <input value={quote.title} onChange={(event) => saveQuote({ title: event.target.value })} placeholder={jobTitle} className="field mt-1 py-1.5 text-[13px]" />
+            <input
+              value={quote.title}
+              onChange={(event) => saveQuote({ title: event.target.value })}
+              placeholder={jobTitle}
+              className="field mt-1 py-1.5 text-[13px]"
+            />
           </label>
-          <label className="text-[11px] text-muted">
+          <label className="text-[11px] font-medium text-muted">
             Attention
-            <input value={quote.attention} onChange={(event) => saveQuote({ attention: event.target.value })} className="field mt-1 py-1.5 text-[13px]" />
+            <input
+              value={quote.attention}
+              onChange={(event) => saveQuote({ attention: event.target.value })}
+              className="field mt-1 py-1.5 text-[13px]"
+            />
           </label>
-          <label className="text-[11px] text-muted">
+          <label className="text-[11px] font-medium text-muted">
             VAT %
-            <input type="number" min={0} max={100} value={quote.vatPercent} onChange={(event) => saveQuote({ vatPercent: Number(event.target.value) })} className="field mt-1 py-1.5 text-[13px]" />
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={quote.vatPercent}
+              onChange={(event) => saveQuote({ vatPercent: Number(event.target.value) })}
+              className="field mt-1 py-1.5 font-mono text-[13px]"
+            />
           </label>
-          <label className="col-span-2 text-[11px] text-muted">
+          <label className="col-span-2 text-[11px] font-medium text-muted">
             Notes
-            <textarea value={quote.notes} onChange={(event) => saveQuote({ notes: event.target.value })} rows={2} className="field mt-1 py-1.5 text-[13px]" />
+            <textarea
+              value={quote.notes}
+              onChange={(event) => saveQuote({ notes: event.target.value })}
+              rows={2}
+              className="field mt-1 py-1.5 text-[13px]"
+            />
           </label>
         </div>
-      </details>
+      ) : null}
+
+      {rows.length > 0 ? (
+        <ul className="mt-2.5 divide-y divide-line/80">
+          {rows.map((row, index) => (
+            <Row key={row.id} rows={rows} index={index} />
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-2.5 rounded-xl border border-dashed border-line bg-raised/30 px-4 py-6 text-center text-xs text-muted">
+          No quotation items yet
+        </p>
+      )}
 
       {issued.length > 0 ? (
-        <div className="mt-4">
-          <p className="text-[11px] text-subtle">Sent quotations</p>
-          <ul className="mt-1 space-y-1">
+        <div className="mt-3 border-t border-line/80 pt-3">
+          <ul className="space-y-1.5">
             {issued.map((item) => (
-              <li key={item.id} className="flex items-center gap-2 text-[12px]">
-                <span className="font-mono">
+              <li key={item.id} className="flex items-center gap-2 text-xs">
+                <span className="font-mono font-medium text-ink">
                   {item.ref}
                   {item.revision > 1 ? ` rev ${item.revision}` : ""}
                 </span>
-                <span className="text-muted">{formatCents(item.grand_total_cents)}</span>
+                <span className="font-mono text-muted tabular-nums">{formatCents(item.grand_total_cents)}</span>
                 <select
                   aria-label={`Status of ${item.ref}`}
                   value={item.status}
                   onChange={(event) => void changeStatus(item.id, event.target.value)}
-                  className="ml-auto rounded-md border border-line bg-bg px-1.5 py-0.5 text-[11px] capitalize"
+                  className="ml-auto rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-ink capitalize outline-none focus:border-accent-line"
                 >
                   {QUOTE_STATUSES.map((status) => (
                     <option key={status} value={status}>

@@ -1,7 +1,30 @@
 "use client";
 
-import { Check, ChevronRight, Copy, MapPin, Plus, Search, Trash2, UserRound } from "lucide-react";
-import { useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  File as FileIcon,
+  FileText,
+  FolderOpen,
+  Image as ImageIcon,
+  Loader2,
+  MapPin,
+  Plus,
+  Search,
+  Trash2,
+  UserRound,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import { createPortal } from "react-dom";
+import { QuotePaper } from "@/components/workspace/preview";
+import { formatCents } from "@/lib/format";
+import { loadClientFiles, resolveClientFileUrl, type ClientFileEntry } from "@/lib/studio/client-files";
 import {
   addClient,
   findClientByName,
@@ -111,7 +134,13 @@ function SizeCell({ value, onCommit, label }: { value: number; onCommit: (value:
 
 // --- One client, opened ----------------------------------------------------------------------
 
-function ClientDetail({ client }: { client: Client }) {
+function ClientDetail({
+  client,
+  onOpenQuotation,
+}: {
+  client: Client;
+  onOpenQuotation?: (chatId: string) => void;
+}) {
   function change(next: (current: Client) => Client) {
     updateClient(client.id, next);
   }
@@ -230,13 +259,596 @@ function ClientDetail({ client }: { client: Client }) {
           </div>
         )}
       </section>
+
+      <ClientFilesSection client={client} onOpenQuotation={onOpenQuotation} />
     </div>
+  );
+}
+
+function formatBytes(bytes: number | null) {
+  if (bytes === null || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatFileDate(iso: string) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+function quoteStatusStyle(status?: string) {
+  switch (status) {
+    case "won":
+      return "bg-success-soft text-success";
+    case "sent":
+      return "bg-accent-soft text-accent";
+    case "lost":
+    case "cancelled":
+      return "bg-danger-soft text-danger";
+    default:
+      return "bg-raised text-muted";
+  }
+}
+
+function downloadNameFor(entry: ClientFileEntry) {
+  if (entry.kind === "quotation") {
+    return `${entry.quoteRef || "quotation"}${entry.quoteRevision && entry.quoteRevision > 1 ? `-r${entry.quoteRevision}` : ""}.pdf`;
+  }
+  return entry.name;
+}
+
+function isImageEntry(entry: ClientFileEntry) {
+  return entry.kind === "simulation" || entry.mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name);
+}
+
+function isPdfEntry(entry: ClientFileEntry) {
+  return entry.kind === "quotation" || entry.mime === "application/pdf" || entry.name.toLowerCase().endsWith(".pdf");
+}
+
+/** Simple, clean in-app preview lightbox for client PDFs, quotations, images, and simulations. */
+function ClientFilePreviewDialog({
+  entries,
+  index,
+  onNavigate,
+  onOpenQuotation,
+  onClose,
+}: {
+  entries: ClientFileEntry[];
+  index: number;
+  onNavigate: (nextIndex: number) => void;
+  onOpenQuotation?: (chatId: string) => void;
+  onClose: () => void;
+}) {
+  const entry = entries[index];
+  const [resolved, setResolved] = useState<{ id: string; url: string | null; failed: boolean } | null>(null);
+  const [dims, setDims] = useState<{ id: string; w: number; h: number } | null>(null);
+  const [downloading, setDownloading] = useState(false);
+
+  const canPrev = index > 0;
+  const canNext = index < entries.length - 1;
+  const isDraftQuote = Boolean(entry?.draftQuote);
+  const isImage = entry ? isImageEntry(entry) : false;
+  const isPdf = entry ? isPdfEntry(entry) : false;
+
+  useEffect(() => {
+    if (!entry?.path) return;
+    let live = true;
+    void resolveClientFileUrl(entry.bucket, entry.path).then((url) => {
+      if (live) setResolved({ id: entry.id, url, failed: !url });
+    });
+    return () => {
+      live = false;
+    };
+  }, [entry]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onClose();
+      } else if (event.key === "ArrowLeft" && canPrev) {
+        event.preventDefault();
+        onNavigate(index - 1);
+      } else if (event.key === "ArrowRight" && canNext) {
+        event.preventDefault();
+        onNavigate(index + 1);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [canNext, canPrev, index, onClose, onNavigate]);
+
+  if (!entry || typeof window === "undefined") return null;
+
+  const loading = !isDraftQuote && Boolean(entry.path) && resolved?.id !== entry.id;
+  const url = resolved?.id === entry.id ? resolved.url : null;
+  const failed = !isDraftQuote && (!entry.path || (resolved?.id === entry.id && resolved.failed));
+  const naturalDims = dims?.id === entry.id ? dims : null;
+  const titleLabel =
+    entry.kind === "quotation" && entry.quoteRef
+      ? `${entry.quoteRef}${entry.quoteRevision && entry.quoteRevision > 1 ? ` rev ${entry.quoteRevision}` : ""} · ${entry.name}`
+      : entry.name;
+
+  async function handleDownload() {
+    if (!entry?.path || downloading) return;
+    setDownloading(true);
+    try {
+      const name = downloadNameFor(entry);
+      const signed = await resolveClientFileUrl(entry.bucket, entry.path, name);
+      if (!signed) return;
+      const link = window.document.createElement("a");
+      link.href = signed;
+      link.download = name;
+      link.click();
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview ${titleLabel}`}
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[3px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="animate-pop flex h-[min(88dvh,860px)] w-full max-w-[980px] flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-pop">
+        {/* Top bar */}
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                entry.kind === "quotation" || isImage
+                  ? "border-accent-line/60 bg-accent-soft/80 text-accent"
+                  : isPdf
+                    ? "border-danger/25 bg-danger-soft text-danger"
+                    : "border-line bg-raised text-muted"
+              }`}
+            >
+              {isImage ? (
+                <ImageIcon size={14} strokeWidth={2} />
+              ) : isPdf ? (
+                <FileText size={14} strokeWidth={2} />
+              ) : (
+                <FileIcon size={14} strokeWidth={2} />
+              )}
+            </span>
+            <div className="min-w-0">
+              <p className="truncate text-[13.5px] font-semibold leading-tight text-ink">{titleLabel}</p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+                {entry.kind === "quotation" && typeof entry.grandTotalCents === "number" && entry.grandTotalCents > 0 ? (
+                  <span className="font-mono font-medium text-ink tabular-nums">{formatCents(entry.grandTotalCents)}</span>
+                ) : null}
+                {naturalDims ? (
+                  <span className="font-mono text-subtle">{naturalDims.w} × {naturalDims.h}</span>
+                ) : null}
+                {entry.bytes ? <span className="font-mono text-subtle">{formatBytes(entry.bytes)}</span> : null}
+                {entry.date ? <span className="text-subtle">{formatFileDate(entry.date)}</span> : null}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {entries.length > 1 ? (
+              <div className="mr-1 flex items-center gap-0.5 rounded-lg border border-line bg-raised/50 p-0.5">
+                <button
+                  type="button"
+                  disabled={!canPrev}
+                  onClick={() => onNavigate(index - 1)}
+                  aria-label="Previous file"
+                  title="Previous (←)"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-35"
+                >
+                  <ChevronLeft size={14} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+                <span className="px-1.5 font-mono text-[11px] text-muted tabular-nums">
+                  {index + 1}/{entries.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={!canNext}
+                  onClick={() => onNavigate(index + 1)}
+                  aria-label="Next file"
+                  title="Next (→)"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-ink disabled:opacity-35"
+                >
+                  <ChevronRight size={14} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
+            {entry.draftQuote?.chatId && onOpenQuotation ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const chatId = entry.draftQuote?.chatId;
+                  onClose();
+                  if (chatId) onOpenQuotation(chatId);
+                }}
+                className="btn btn-primary h-8 px-3 text-xs"
+              >
+                <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
+                Open in studio
+              </button>
+            ) : null}
+
+            {url ? (
+              <a
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open in new tab"
+                aria-label="Open in new tab"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink"
+              >
+                <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
+              </a>
+            ) : null}
+
+            {entry.path ? (
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-45"
+              >
+                {downloading ? (
+                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download size={13} strokeWidth={2} aria-hidden="true" />
+                )}
+                Download
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close preview"
+              title="Close (Esc)"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-ink"
+            >
+              <X size={16} strokeWidth={2.1} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {/* Preview canvas */}
+        <div
+          className={`relative min-h-0 flex-1 overflow-auto ${
+            entry.draftQuote ? "bg-[#e7e5e0] p-6" : "flex items-center justify-center bg-raised/55 p-4"
+          }`}
+        >
+          {entry.draftQuote ? (
+            <QuotePaper
+              title={entry.draftQuote.title}
+              clientName={entry.draftQuote.clientName}
+              document={entry.draftQuote.document}
+              sections={entry.draftQuote.sections}
+              lines={entry.draftQuote.lines}
+              quote={entry.draftQuote.quote}
+              marginPercent={entry.draftQuote.marginPercent}
+              dateLabel={formatFileDate(entry.date) || undefined}
+            />
+          ) : loading ? (
+            <div className="flex items-center gap-2 text-xs text-muted">
+              <Loader2 size={15} className="animate-spin text-accent" aria-hidden="true" />
+              <span>Loading preview…</span>
+            </div>
+          ) : failed || !url ? (
+            <div className="flex flex-col items-center gap-2 text-center">
+              <FileIcon size={28} strokeWidth={1.6} className="text-subtle" aria-hidden="true" />
+              <p className="text-sm font-medium text-ink">Preview unavailable</p>
+              <p className="text-xs text-muted">This file could not be loaded for inline preview.</p>
+            </div>
+          ) : isImage ? (
+            /* eslint-disable-next-line @next/next/no-img-element */
+            <img
+              key={entry.id}
+              src={url}
+              alt={entry.name}
+              onLoad={(event) => {
+                const img = event.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setDims({ id: entry.id, w: img.naturalWidth, h: img.naturalHeight });
+                }
+              }}
+              className="max-h-full max-w-full rounded-xl object-contain shadow-float"
+            />
+          ) : isPdf ? (
+            <iframe
+              key={entry.id}
+              src={url}
+              title={titleLabel}
+              className="h-full w-full rounded-xl border border-line bg-white shadow-soft"
+            />
+          ) : (
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-7 text-center shadow-soft">
+              <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-raised text-muted" aria-hidden="true">
+                <FileIcon size={22} strokeWidth={1.8} />
+              </span>
+              <div>
+                <p className="text-sm font-semibold text-ink">{entry.name}</p>
+                <p className="mt-1 text-xs text-muted">Inline preview is available for images and PDFs.</p>
+              </div>
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload()}
+                className="btn btn-primary px-3.5 py-2 text-xs"
+              >
+                <Download size={13} strokeWidth={2.2} aria-hidden="true" />
+                Download file
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    window.document.body,
+  );
+}
+
+type FileFilter = "all" | "quotations" | "chat";
+
+function ClientFilesSection({
+  client,
+  onOpenQuotation,
+}: {
+  client: Client;
+  onOpenQuotation?: (chatId: string) => void;
+}) {
+  const [state, setState] = useState<
+    | { status: "loading" }
+    | { status: "ready"; files: ClientFileEntry[] }
+    | { status: "error" }
+  >({ status: "loading" });
+  const [filter, setFilter] = useState<FileFilter>("all");
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void loadClientFiles({ id: client.id, name: client.name })
+      .then((files) => {
+        if (live) setState({ status: "ready", files });
+      })
+      .catch(() => {
+        if (live) setState({ status: "error" });
+      });
+    return () => {
+      live = false;
+    };
+  }, [client.id, client.name]);
+
+  const files = useMemo(() => (state.status === "ready" ? state.files : []), [state]);
+  const quotationCount = useMemo(() => files.filter((file) => file.kind === "quotation").length, [files]);
+  const chatFileCount = useMemo(() => files.filter((file) => file.kind !== "quotation").length, [files]);
+  const shown = useMemo(() => {
+    if (filter === "quotations") return files.filter((file) => file.kind === "quotation");
+    if (filter === "chat") return files.filter((file) => file.kind !== "quotation");
+    return files;
+  }, [files, filter]);
+
+  const previewableEntries = useMemo(() => shown.filter((entry) => Boolean(entry.path || entry.draftQuote)), [shown]);
+
+  function openPreview(entry: ClientFileEntry) {
+    const idx = previewableEntries.findIndex((candidate) => candidate.id === entry.id);
+    if (idx >= 0) setPreviewIndex(idx);
+  }
+
+  async function downloadFile(entry: ClientFileEntry) {
+    if (!entry.path) return;
+    setDownloadingId(entry.id);
+    try {
+      const name = downloadNameFor(entry);
+      const url = await resolveClientFileUrl(entry.bucket, entry.path, name);
+      if (!url) return;
+      const link = window.document.createElement("a");
+      link.href = url;
+      link.download = name;
+      link.click();
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
+  return (
+    <section aria-label="Files">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="flex items-center gap-1.5 text-[13px] font-medium">
+          <FolderOpen size={14} className="text-muted" aria-hidden="true" />
+          Files
+          {state.status === "ready" && files.length > 0 ? (
+            <span className="font-mono text-[11px] font-normal text-subtle">{files.length}</span>
+          ) : null}
+        </h4>
+
+        {state.status === "ready" && files.length > 0 ? (
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-panel p-0.5 text-[11px]">
+            {(
+              [
+                { id: "all", label: "All", count: files.length },
+                { id: "quotations", label: "Quotations", count: quotationCount },
+                { id: "chat", label: "Chat files", count: chatFileCount },
+              ] as const
+            ).map((tab) => {
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setFilter(tab.id);
+                    setPreviewIndex(null);
+                  }}
+                  className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    active ? "bg-accent-soft text-accent" : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {tab.label}
+                  {tab.count > 0 ? <span className="ml-1 font-mono text-[10px] opacity-75">{tab.count}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+
+      {state.status === "loading" ? (
+        <div className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-panel px-3.5 py-4 text-xs text-muted">
+          <Loader2 size={13} className="animate-spin text-accent" aria-hidden="true" />
+          <span>Loading files…</span>
+        </div>
+      ) : state.status === "error" ? (
+        <p className="mt-2 text-xs text-muted">Could not load files for this client.</p>
+      ) : files.length === 0 ? (
+        <p className="mt-2 text-xs text-muted">No files yet. Chat attachments, simulations, and quotation PDFs for this client will appear here.</p>
+      ) : shown.length === 0 ? (
+        <p className="mt-2 text-xs text-muted">No files in this category.</p>
+      ) : (
+        <div className="mt-2 overflow-hidden rounded-lg border border-line bg-panel">
+          <ul className="divide-y divide-line">
+            {shown.map((entry) => {
+              const isImage = isImageEntry(entry);
+              const isPdf = isPdfEntry(entry);
+              const canPreview = Boolean(entry.path || entry.draftQuote);
+              const downloading = downloadingId === entry.id;
+              const dateText = formatFileDate(entry.date);
+              const sizeText = formatBytes(entry.bytes);
+              return (
+                <li key={entry.id} className="flex items-center gap-3 px-3 py-2.5 transition-colors hover:bg-raised/40">
+                  <button
+                    type="button"
+                    disabled={!canPreview}
+                    onClick={() => openPreview(entry)}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:cursor-default"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                        entry.kind === "quotation"
+                          ? "border-accent-line/60 bg-accent-soft/80 text-accent"
+                          : isImage
+                            ? "border-accent-line/50 bg-accent-soft/55 text-accent"
+                            : isPdf
+                              ? "border-danger/25 bg-danger-soft text-danger"
+                              : "border-line bg-raised text-muted"
+                      }`}
+                    >
+                      {isImage ? (
+                        <ImageIcon size={14} strokeWidth={2} />
+                      ) : isPdf ? (
+                        <FileText size={14} strokeWidth={2} />
+                      ) : (
+                        <FileIcon size={14} strokeWidth={2} />
+                      )}
+                    </span>
+
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        {entry.kind === "quotation" && entry.quoteRef ? (
+                          <span className="shrink-0 font-mono text-[11.5px] font-semibold text-brand-navy dark:text-accent">
+                            {entry.quoteRef}
+                            {entry.quoteRevision && entry.quoteRevision > 1 ? ` rev ${entry.quoteRevision}` : ""}
+                          </span>
+                        ) : null}
+                        <span className="min-w-0 truncate text-[13px] font-medium text-ink">{entry.name}</span>
+                        {entry.kind === "quotation" && entry.quoteStatus ? (
+                          <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold capitalize ${quoteStatusStyle(entry.quoteStatus)}`}>
+                            {entry.quoteStatus}
+                          </span>
+                        ) : null}
+                        {entry.kind === "simulation" ? (
+                          <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                            Simulation
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+                        {entry.kind === "quotation" && typeof entry.grandTotalCents === "number" && entry.grandTotalCents > 0 ? (
+                          <span className="font-mono font-medium text-ink tabular-nums">{formatCents(entry.grandTotalCents)}</span>
+                        ) : null}
+                        {entry.kind !== "quotation" && entry.projectTitle ? (
+                          <span className="truncate">{entry.projectTitle}</span>
+                        ) : null}
+                        {sizeText ? <span className="font-mono text-subtle">{sizeText}</span> : null}
+                        {dateText ? <span className="text-subtle">{dateText}</span> : null}
+                      </span>
+                    </span>
+                  </button>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    {canPreview ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openPreview(entry)}
+                          title="Preview file"
+                          aria-label={`Preview ${entry.name}`}
+                          className="flex h-7 items-center gap-1 rounded-md border border-line bg-panel px-2 text-[11.5px] font-medium text-ink transition-colors hover:bg-raised"
+                        >
+                          <Eye size={12} strokeWidth={2} aria-hidden="true" />
+                          Preview
+                        </button>
+                        {entry.path ? (
+                          <button
+                            type="button"
+                            disabled={downloading}
+                            onClick={() => void downloadFile(entry)}
+                            title="Download file"
+                            aria-label={`Download ${entry.name}`}
+                            className="flex h-7 w-7 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink disabled:opacity-45"
+                          >
+                            {downloading ? (
+                              <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Download size={12.5} strokeWidth={2} aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : null}
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-subtle">No PDF</span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {previewIndex !== null && previewableEntries[previewIndex] ? (
+        <ClientFilePreviewDialog
+          entries={previewableEntries}
+          index={previewIndex}
+          onNavigate={setPreviewIndex}
+          onOpenQuotation={onOpenQuotation}
+          onClose={() => setPreviewIndex(null)}
+        />
+      ) : null}
+    </section>
   );
 }
 
 // --- The page ----------------------------------------------------------------------------------
 
-export function ClientsSettings() {
+export function ClientsSettings({
+  embedded = false,
+  onOpenQuotation,
+}: {
+  embedded?: boolean;
+  onOpenQuotation?: (chatId: string) => void;
+}) {
   const clients = useSyncExternalStore(subscribeClients, getClients, getServerClients);
   const [search, setSearch] = useState("");
   const [name, setName] = useState("");
@@ -264,15 +876,17 @@ export function ClientsSettings() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-8 pt-10 pb-20">
-      <header>
-        <h2 className="text-2xl font-semibold tracking-tight">Clients</h2>
-        <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
-          The companies you build stands for, with their contacts and the places their stands go. Every new chat is for a client: pick one here, or type a new name in the chat and it is added to this list.
-        </p>
-      </header>
+    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-4xl px-8 pt-10 pb-20"}>
+      {!embedded ? (
+        <header>
+          <h2 className="text-2xl font-semibold tracking-tight">Clients</h2>
+          <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
+            The companies you build stands for, with their contacts and the places their stands go. Every new chat is for a client: pick one here, or type a new name in the chat and it is added to this list.
+          </p>
+        </header>
+      ) : null}
 
-      <form onSubmit={add} className="mt-8 flex items-center gap-2">
+      <form onSubmit={add} className={`${embedded ? "" : "mt-8"} flex items-center gap-2`}>
         <input
           value={name}
           onChange={(event) => setName(event.target.value)}
@@ -356,7 +970,7 @@ export function ClientsSettings() {
                       <Trash2 size={14} aria-hidden="true" />
                     </button>
                   </div>
-                  {open ? <ClientDetail client={client} /> : null}
+                  {open ? <ClientDetail client={client} onOpenQuotation={onOpenQuotation} /> : null}
                 </li>
               );
             })}

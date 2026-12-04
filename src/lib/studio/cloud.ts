@@ -13,6 +13,7 @@ import { getJob, setJob, subscribeJob, type SourceKind } from "./job";
 import { getBooth, replaceBooth, subscribeBooth } from "./local-booth";
 import { getPriceBook, setPriceBook, subscribePriceBook } from "./price-book";
 import { clearSimulation, setSimulation } from "./simulation";
+import { readStoredFileLink } from "./stored-files";
 
 export type ChatMode = "quote" | "design" | "image";
 
@@ -29,6 +30,7 @@ export type SavedJob = {
   costing: Costing;
   messages: UIMessage[];
   simulationPath: string | null;
+  updatedAt: string;
   /** A reply is still being written on the server. */
   running: boolean;
 };
@@ -177,7 +179,7 @@ export async function loadStudio(): Promise<SavedJob[]> {
   // Only the active chat's messages are fetched below (and openThread fetches others on demand).
   const { data, error } = await supabase
     .from("studio_chats")
-    .select("id, title, mode, run_started_at, studio_projects(id, title, client_id, client_name, source_kind, margin_percent, document, costing, simulation_path, updated_at)")
+    .select("id, title, mode, run_started_at, updated_at, studio_projects(id, title, client_id, client_name, source_kind, margin_percent, document, costing, simulation_path, updated_at)")
     .order("updated_at", { ascending: false });
   if (error) throw new Error(error.message);
   const jobs = (data ?? []).flatMap((row) => readJob(row as unknown as ChatRow));
@@ -244,6 +246,7 @@ export async function createJob(input: {
     costing,
     messages: [],
     simulationPath: null,
+    updatedAt: new Date().toISOString(),
     running: false,
   };
 }
@@ -345,6 +348,22 @@ export async function stopChatRun(id: string) {
 /** Where this session's attachments were uploaded, by file name, so the server can store links instead of the files. */
 export function attachmentPaths() {
   return Object.fromEntries(files);
+}
+
+const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+/** Resolves an sb:// studio storage link (or returns a direct data:/blob:/https: URL) for client-side previewing. */
+export async function resolveAttachmentUrl(url: string): Promise<string | null> {
+  if (!url) return null;
+  if (/^(data:|blob:|https?:)/i.test(url)) return url;
+  const link = readStoredFileLink(url);
+  if (!link) return null;
+  const cached = signedUrlCache.get(url);
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.url;
+  const { data } = await client().storage.from(link.bucket).createSignedUrl(link.path, 60 * 60);
+  if (!data?.signedUrl) return null;
+  signedUrlCache.set(url, { url: data.signedUrl, expiresAt: Date.now() + 55 * 60_000 });
+  return data.signedUrl;
 }
 
 export async function uploadAttachment(file: File) {
@@ -555,6 +574,7 @@ type ChatRow = {
   mode: ChatMode;
   messages?: unknown;
   run_started_at: string | null;
+  updated_at?: string | null;
   studio_projects: {
     id: string;
     title: string;
@@ -565,6 +585,7 @@ type ChatRow = {
     document: unknown;
     costing: unknown;
     simulation_path: string | null;
+    updated_at?: string | null;
   } | Array<{
     id: string;
     title: string;
@@ -575,6 +596,7 @@ type ChatRow = {
     document: unknown;
     costing: unknown;
     simulation_path: string | null;
+    updated_at?: string | null;
   }> | null;
 };
 
@@ -596,6 +618,7 @@ function readJob(row: ChatRow): SavedJob[] {
       costing: readCosting(project.costing),
       messages: Array.isArray(row.messages) ? (row.messages as UIMessage[]) : [],
       simulationPath: project.simulation_path,
+      updatedAt: row.updated_at || project.updated_at || "",
       running: isRunning(row.run_started_at),
     },
   ];

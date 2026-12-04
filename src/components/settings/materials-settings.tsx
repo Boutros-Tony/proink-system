@@ -29,9 +29,9 @@ function tabFromHash(): TabId {
 
 type Toast = { id: number; message: string; undo?: () => void };
 
-export function MaterialsSettings() {
+export function MaterialsSettings({ embedded = false }: { embedded?: boolean }) {
   const book = useSyncExternalStore(subscribePriceBook, getPriceBook, getServerPriceBook);
-  const [tab, setTab] = useState<TabId>(tabFromHash);
+  const [tab, setTab] = useState<TabId>(() => (embedded ? "boards" : tabFromHash()));
   const [query, setQuery] = useState("");
   const [toast, setToast] = useState<Toast | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -39,7 +39,7 @@ export function MaterialsSettings() {
 
   function selectTab(next: TabId) {
     setTab(next);
-    window.history.replaceState(null, "", `#${next}`);
+    if (!embedded) window.history.replaceState(null, "", `#${next}`);
   }
 
   const notify = useCallback<Notify>((message, undo) => setToast({ id: Date.now(), message, undo }), []);
@@ -54,7 +54,9 @@ export function MaterialsSettings() {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const typing = target?.closest("input, textarea, select, [contenteditable=true]");
-      if ((event.key === "/" && !typing) || (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey))) {
+      const hitSlash = event.key === "/" && !typing;
+      const hitCmdK = !embedded && event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey);
+      if (hitSlash || hitCmdK) {
         event.preventDefault();
         search.current?.focus();
         search.current?.select();
@@ -62,7 +64,7 @@ export function MaterialsSettings() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [embedded]);
 
   const counts = useMemo<Record<TabId, number | null>>(
     () => ({
@@ -80,16 +82,18 @@ export function MaterialsSettings() {
   return (
     <div className="min-h-full">
       <div className="sticky top-0 z-20 border-b border-line bg-bg/95 backdrop-blur">
-        <div className="mx-auto max-w-6xl px-8 pt-7">
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-            <div className="min-w-0 flex-1">
-              <h2 className="text-2xl font-semibold tracking-tight">Price book</h2>
-              <p className="mt-1 text-xs text-muted">What you pay for what you build with. Every cost and quotation in the studio uses these prices.</p>
+        <div className={embedded ? "px-5 pt-3" : "mx-auto max-w-6xl px-8 pt-7"}>
+          {!embedded ? (
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-2xl font-semibold tracking-tight">Price book</h2>
+                <p className="mt-1 text-xs text-muted">What you pay for what you build with. Every cost and quotation in the studio uses these prices.</p>
+              </div>
+              <DesignSummary />
             </div>
-            <DesignSummary />
-          </div>
+          ) : null}
 
-          <div className="mt-5 flex flex-wrap items-end gap-x-6 gap-y-3">
+          <div className={`${embedded ? "" : "mt-5"} flex flex-wrap items-end gap-x-4 gap-y-2.5`}>
             <div role="tablist" aria-label="Price book sections" className="-mb-px flex gap-1">
               {TABS.map(({ id, label }) => {
                 const active = tab === id;
@@ -121,7 +125,8 @@ export function MaterialsSettings() {
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Escape") {
+                  if (event.key === "Escape" && query) {
+                    event.stopPropagation();
                     setQuery("");
                     event.currentTarget.blur();
                   }
@@ -149,7 +154,7 @@ export function MaterialsSettings() {
         </div>
       </div>
 
-      <div className="mx-auto max-w-6xl px-8 pt-6 pb-20">
+      <div className={embedded ? "px-5 pt-5 pb-8" : "mx-auto max-w-6xl px-8 pt-6 pb-20"}>
         {elsewhere.length > 0 ? (
           <p className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-accent-line bg-accent-soft/50 px-4 py-2.5 text-xs text-ink">
             Nothing here matches “{query.trim()}”. Found in

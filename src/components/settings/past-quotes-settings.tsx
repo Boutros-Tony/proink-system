@@ -123,7 +123,15 @@ function OriginalPdfText({ sha1 }: { sha1: string }) {
   );
 }
 
-export function PastQuotesSettings({ quotes, showFiles = false }: { quotes: PastQuote[] | null; showFiles?: boolean }) {
+export function PastQuotesSettings({
+  quotes,
+  showFiles = false,
+  embedded = false,
+}: {
+  quotes: PastQuote[] | null;
+  showFiles?: boolean;
+  embedded?: boolean;
+}) {
   const [search, setSearch] = useState("");
   const [jobFilter, setJobFilter] = useState<JobFilter>("all");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -144,17 +152,19 @@ export function PastQuotesSettings({ quotes, showFiles = false }: { quotes: Past
   const transport = selected ? transportLine(selected.transport) : null;
 
   return (
-    <div className="mx-auto max-w-5xl px-8 pt-10 pb-20">
-      <header>
-        <h2 className="text-2xl font-semibold tracking-tight">Past quotes</h2>
-        <p className="mt-2 max-w-xl text-sm leading-6 text-muted">Proformas read from the mailbox. The AI compares new quotes with these. They live on this computer only.</p>
-      </header>
+    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-5xl px-8 pt-10 pb-20"}>
+      {!embedded ? (
+        <header>
+          <h2 className="text-2xl font-semibold tracking-tight">Past quotes</h2>
+          <p className="mt-2 max-w-xl text-sm leading-6 text-muted">Proformas read from the mailbox. The AI compares new quotes with these. They live on this computer only.</p>
+        </header>
+      ) : null}
 
       {quotes === null ? (
-        <p className="mt-6 text-sm text-muted">Past quotes are only on the studio computer for now.</p>
+        <p className={`${embedded ? "" : "mt-6"} text-sm text-muted`}>Past quotes are only on the studio computer for now.</p>
       ) : (
         <>
-          <div className="mt-6 flex items-center gap-3">
+          <div className={`${embedded ? "" : "mt-6"} flex items-center gap-3`}>
             <input
               value={search}
               onChange={(event) => {
@@ -189,7 +199,7 @@ export function PastQuotesSettings({ quotes, showFiles = false }: { quotes: Past
 
           <div className="mt-4 grid items-start gap-4 md:grid-cols-[18rem_minmax(0,1fr)]">
             <div>
-              <ul className="max-h-[calc(100dvh-16rem)] space-y-0.5 overflow-y-auto" aria-label="Past quotes">
+              <ul className={`${embedded ? "max-h-[56dvh]" : "max-h-[calc(100dvh-16rem)]"} space-y-0.5 overflow-y-auto`} aria-label="Past quotes">
               {visible.map((quote) => {
                 const active = selected?.sha1 === quote.sha1;
                 return (

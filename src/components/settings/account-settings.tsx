@@ -11,6 +11,7 @@ type AccountSettingsProps = {
   initialEmail: string;
   initialPendingEmail: string | null;
   role: string | null;
+  embedded?: boolean;
 };
 
 type Status = {
@@ -100,7 +101,7 @@ function PasswordField({
   );
 }
 
-export function AccountSettings({ userId, initialDisplayName, initialEmail, initialPendingEmail, role }: AccountSettingsProps) {
+export function AccountSettings({ userId, initialDisplayName, initialEmail, initialPendingEmail, role, embedded = false }: AccountSettingsProps) {
   const router = useRouter();
 
   const [savedName, setSavedName] = useState(initialDisplayName);
@@ -305,17 +306,19 @@ export function AccountSettings({ userId, initialDisplayName, initialEmail, init
   const passwordReady = currentPassword.length > 0 && newPassword.length > 0 && confirmPassword.length > 0;
 
   return (
-    <div className="mx-auto max-w-3xl px-8 pt-10 pb-20">
-      <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-semibold tracking-tight">Account</h2>
-          <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
-            View and update your display name, sign-in email, and password.
-          </p>
-        </div>
-      </header>
+    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-3xl px-8 pt-10 pb-20"}>
+      {!embedded ? (
+        <header className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-semibold tracking-tight">Account</h2>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
+              View and update your display name, sign-in email, and password.
+            </p>
+          </div>
+        </header>
+      ) : null}
 
-      <div className="mt-6 flex items-center gap-3.5 rounded-2xl border border-line bg-panel px-5 py-4 shadow-soft">
+      <div className={`${embedded ? "" : "mt-6"} flex items-center gap-3.5 rounded-2xl border border-line bg-panel px-5 py-4 shadow-soft`}>
         <span
           aria-hidden="true"
           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-soft text-sm font-semibold text-accent"
