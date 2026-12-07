@@ -110,7 +110,7 @@ function place(part: ScenePart, placement: Placement): ScenePart {
   const width = part.shape === "box" ? placement.width : part.width;
   const height = part.shape === "box" ? placement.height : part.height;
   const depth = part.shape === "box" ? placement.depth : part.depth;
-  const next: ScenePart = { ...part, x: round(Math.max(0, placement.x)), y: round(Math.max(0, placement.y)), z: round(Math.max(0, placement.z)), width, height, depth };
+  const next: ScenePart = { ...part, x: round(placement.x), y: round(placement.y), z: round(placement.z), width, height, depth };
   const rotation = placement.rotation === undefined ? 0 : normalizeDegrees(placement.rotation);
   if (rotation === 0) delete next.rotation;
   else next.rotation = rotation;
@@ -120,6 +120,12 @@ function place(part: ScenePart, placement: Placement): ScenePart {
   const curve = placedCurve(part, placement);
   if (curve) next.curve = curve;
   else if (width !== part.width || height !== part.height || depth !== part.depth) turnOutline(part, next);
+  // Keep the piece's actual rotated/tilted bounding box inside non-negative X/Y/Z
+  // without clamping a rotated piece's legitimately negative unrotated corner.
+  const bounds = partBounds(next);
+  if (bounds.minX < 0) next.x = round(next.x - bounds.minX);
+  if (bounds.minY < 0) next.y = round(next.y - bounds.minY);
+  if (bounds.minZ < 0) next.z = round(next.z - bounds.minZ);
   return next;
 }
 

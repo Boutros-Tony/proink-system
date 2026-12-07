@@ -29,9 +29,11 @@ import { createToolGate, runGated, type GateMode } from "@/lib/ai/tool-gate";
 import { briefPriceBoards, priceBoardPieces, rememberItem } from "@/lib/ai/price-boards";
 import { PRICE_TOOLS, pricePrompt } from "@/lib/ai/price-prompt";
 import { CUT_LIST_TOOLS, quotePrompt, type QuoteSource } from "@/lib/ai/quote-prompt";
-import { isSkillId, type SkillId } from "@/lib/ai/skills";
+import { effortForSkill, isSkillId, type SkillId } from "@/lib/ai/skills";
+import { routeSkill } from "@/lib/ai/route-skill";
 import { pastQuotesAvailable, searchPastJobs } from "@/lib/archive/past-quotes";
-import { EFFORTS, resolveLanguageModel } from "@/lib/ai/resolve-model";
+import { DEFAULT_IMAGE_MODEL, DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
+import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { addExtras, applyCostEdits, applyCosting, dropCutExtras, extraKey, isCutExtraKey, readCosting, replaceCutExtras, type CostEdit, type ExtraLine } from "@/lib/systems/costing";
 import { applyPriceBook } from "@/lib/systems/materials";
@@ -57,9 +59,11 @@ import { arrangeParts, checkAssembly, placementSchema, type Placement } from "@/
 import {
   ASSEMBLE_ONLY_TOOLS,
   ASSEMBLE_PARALLEL_TOOLS,
+  assembleFollowUpPrompt,
   assemblePrompt,
   assemblyBatchPlan,
   buildAssemblySections,
+  isAssembleFollowUp,
   masterLayoutPrompt,
   MAX_BATCH_PIECES,
   nextAssemblyBatch,
@@ -86,9 +90,12 @@ import { blenderAllowed, failed, lookInBlender, pullFromBlender, pushToBlender, 
 import type { LookReply } from "@/lib/blender/protocol";
 import { attachedPictures, pictureList, zoomPicture } from "@/lib/ai/zoom";
 import {
+  ASSEMBLE_FINAL_SOFT_LIMIT_MS_LOCAL,
+  ASSEMBLE_FINAL_SOFT_LIMIT_MS_PROD,
   clearContinuationFlag,
   continuationMetadata,
   DEFERRED_TOOL_NOTE,
+  deferredAssembleZones,
   HEAVY_TOOL_LIMIT_MS_LOCAL,
   HEAVY_TOOL_LIMIT_MS_PROD,
   MAX_CONTINUATIONS,
@@ -97,6 +104,8 @@ import {
   RUN_LIMIT_MS_LOCAL,
   RUN_LIMIT_MS_PROD,
   sanitizeDanglingToolCalls,
+  SECTION_DEFER_LIMIT_MS_LOCAL,
+  SECTION_DEFER_LIMIT_MS_PROD,
   SOFT_LIMIT_MS_LOCAL,
   SOFT_LIMIT_MS_PROD,
   WORKER_BUDGET_MS_LOCAL,
@@ -113,6 +122,8 @@ const RUN_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const ASSEMBLE_LIMIT_MS = LOCAL ? RUN_LIMIT_MS_LOCAL : RUN_LIMIT_MS_PROD;
 const SOFT_LIMIT_MS = LOCAL ? SOFT_LIMIT_MS_LOCAL : SOFT_LIMIT_MS_PROD;
 const HEAVY_TOOL_LIMIT_MS = LOCAL ? HEAVY_TOOL_LIMIT_MS_LOCAL : HEAVY_TOOL_LIMIT_MS_PROD;
+const SECTION_DEFER_LIMIT_MS = LOCAL ? SECTION_DEFER_LIMIT_MS_LOCAL : SECTION_DEFER_LIMIT_MS_PROD;
+const ASSEMBLE_FINAL_SOFT_LIMIT_MS = LOCAL ? ASSEMBLE_FINAL_SOFT_LIMIT_MS_LOCAL : ASSEMBLE_FINAL_SOFT_LIMIT_MS_PROD;
 const WORKER_BUDGET_MS = LOCAL ? WORKER_BUDGET_MS_LOCAL : WORKER_BUDGET_MS_PROD;
 const WORKER_CALL_TIMEOUT_MS = 90_000;
 const PARALLEL_SECTION_CONCURRENCY = 6;
@@ -328,9 +339,28 @@ function briefAssembly(output: unknown) {
  *   inspect output if present so the final summary does not re-run inspect.
  * - For small stands, keep the slimmed trailing assistant step.
  */
-function assemblyHistory(messages: UIMessage[], options: { keepContinuation?: boolean; batched?: boolean } = {}): UIMessage[] {
+function assemblyHistory(
+  messages: UIMessage[],
+  options: { keepContinuation?: boolean; batched?: boolean; keepFollowUp?: boolean } = {},
+): UIMessage[] {
   const users = messages.filter((message) => message.role === "user");
   const withFile = users.findLast((message) => message.parts.some((part) => part.type === "file"));
+  if (options.keepFollowUp) {
+    // Follow-up question or targeted 3D tweak on an already-assembled stand:
+    // keep user messages (with the latest attached file) plus slim assistant text replies so the model
+    // has full context of prior explanations without re-sending bulky tool snapshots or reasoning traces.
+    const kept: UIMessage[] = [];
+    for (const message of messages) {
+      if (message.role === "user") {
+        const parts = message.parts.filter((part) => part.type === "text" || (part.type === "file" && message === withFile));
+        if (parts.length > 0) kept.push({ ...message, parts });
+      } else if (message.role === "assistant") {
+        const textParts = message.parts.filter((part) => part.type === "text" && part.text.trim().length > 0);
+        if (textParts.length > 0) kept.push({ ...message, parts: textParts });
+      }
+    }
+    return kept;
+  }
   // Deduplicate repeated "Assemble the stand..." retries so older failed attempts do not clutter context.
   let seenAssembleText = false;
   const dedupedUsers: UIMessage[] = [];
@@ -417,8 +447,10 @@ export async function POST(request: Request) {
     projectId?: string;
     /** simulation, technical, 3d_file, or description. Pricing and Cut List treat each one differently. */
     sourceKind?: string;
-    /** Explicit skill: pricing, cut_list, assemble, check, or simulation. */
+    /** Active or requested skill: pricing, cut_list, assemble, check, simulation, or assistant. */
     skill?: string;
+    /** True when the user explicitly clicked a skill button/toggle (bypasses auto-routing). */
+    explicitSkill?: boolean;
     /** Legacy mode field, kept for backward compatibility when `skill` is omitted. */
     mode?: string;
     /** Legacy assemble flag, kept for backward compatibility when `skill` is omitted. */
@@ -445,21 +477,55 @@ export async function POST(request: Request) {
   if (!body.projectId) {
     return Response.json({ error: "This job is not open." }, { status: 404 });
   }
-  const effort = EFFORTS.find((item) => item === body.effort);
-  const resolved = resolveLanguageModel(body.provider ?? "", body.model ?? "", effort);
-  if ("error" in resolved) {
-    return Response.json({ error: resolved.error }, { status: 503 });
-  }
-  // Run project save, shop price book, and stored chat lookup in parallel with the already-verified auth gate.
-  const [savedWork, priceBook, storedChatMessages] = await Promise.all([
+  const requestedSkill: SkillId = isSkillId(body.skill)
+    ? body.skill
+    : body.assemble === true
+      ? "assemble"
+      : body.mode === "image"
+        ? "simulation"
+        : body.mode === "price"
+          ? "pricing"
+          : "cut_list";
+  const initialCosting = readCosting(body.costing);
+  const rawMessages = body.messages ?? [];
+  const hasPricedCosts =
+    initialCosting.extras.length > 0 ||
+    Object.keys(initialCosting.overrides).length > 0 ||
+    design.document.parts.length > 0;
+  const hasSimulation = rawMessages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.parts.some((part) => isToolUIPart(part) && part.type === "tool-generateStandImage" && part.state === "output-available"),
+  );
+  // Run project save, shop price book, stored chat lookup, and auto-skill routing in parallel.
+  const [savedWork, priceBook, storedChatMessages, skill] = await Promise.all([
     saveProjectWork(body.projectId, design.document, body.costing, gate),
     loadShopPriceBook(gate),
-    typeof body.chatId === "string" && body.chatId && (body.messages?.length ?? 0) > 1
+    typeof body.chatId === "string" && body.chatId && rawMessages.length > 1
       ? loadStoredChatMessages(gate, body.chatId, body.projectId)
       : Promise.resolve<UIMessage[]>([]),
+    routeSkill({
+      currentSkill: requestedSkill,
+      explicit: body.explicitSkill === true || body.assemble === true || body.mode === "image",
+      document: design.document,
+      hasPricedCosts,
+      hasSimulation,
+      messages: rawMessages,
+    }),
   ]);
   if (!savedWork) {
     return Response.json({ error: "This job is not open." }, { status: 404 });
+  }
+  if (skill !== requestedSkill) {
+    console.info(`[route-skill] ${requestedSkill} -> ${skill}`);
+  }
+  const providerId = DEFAULT_STUDIO_PROVIDER;
+  const modelId = DEFAULT_STUDIO_MODEL;
+  const imageModelId = DEFAULT_IMAGE_MODEL;
+  const effort = effortForSkill(skill);
+  const resolved = resolveLanguageModel(providerId, modelId, effort);
+  if ("error" in resolved) {
+    return Response.json({ error: resolved.error }, { status: 503 });
   }
 
   let current = design.document;
@@ -497,15 +563,6 @@ export async function POST(request: Request) {
     }
   }
 
-  const skill: SkillId = isSkillId(body.skill)
-    ? body.skill
-    : body.assemble === true
-      ? "assemble"
-      : body.mode === "image"
-        ? "simulation"
-        : body.mode === "price"
-          ? "pricing"
-          : "cut_list";
   const assembleMode = skill === "assemble";
   const assistantMode = skill === "assistant";
   const imageMode = skill === "simulation";
@@ -513,7 +570,7 @@ export async function POST(request: Request) {
   const checkMode = skill === "check";
   const buildMode = skill === "cut_list";
   // Simulation skill (or image edits) needs the Google image key.
-  const imageReady = !("error" in resolveImageModel(body.imageModel ?? ""));
+  const imageReady = !("error" in resolveImageModel(imageModelId));
   const pastQuotes = (buildMode || priceMode || assistantMode) && pastQuotesAvailable();
   // Load active client context & learned lessons in parallel alongside stored file expansion (skipped in pure 3D assembly).
   const [activeClient, activeLessons] = assembleMode
@@ -564,6 +621,8 @@ export async function POST(request: Request) {
   let continueTurn = false;
   const budgetReached = () => canContinue && Date.now() - startedAt >= SOFT_LIMIT_MS;
   const heavyBudgetReached = () => canContinue && Date.now() - startedAt >= HEAVY_TOOL_LIMIT_MS;
+  const sectionDeferBudgetReached = () => canContinue && Date.now() - startedAt >= SECTION_DEFER_LIMIT_MS;
+  const finalAssembleBudgetReached = () => canContinue && Date.now() - startedAt >= ASSEMBLE_FINAL_SOFT_LIMIT_MS;
   const workerBudgetReached = () => canContinue && Date.now() - startedAt >= WORKER_BUDGET_MS;
   const pictures = buildMode || priceMode || checkMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
@@ -667,9 +726,14 @@ export async function POST(request: Request) {
     return failed(synced) ? (synced && "error" in synced ? String(synced.error) : "Blender did not update.") : synced.missing.length > 0 ? `${synced.missing.length} imported pieces are not in Blender yet; turn the Blender switch off and on to send them.` : "";
   }
 
+  const assembleFollowUp = assembleMode && isAssembleFollowUp(current, messages);
+  let pendingDeferredZones = assembleMode && !assembleFollowUp ? deferredAssembleZones(messages) : null;
+
   /** What assembly placed and could not place during this reply, across every arrangeParts call. */
   const assembled = {
-    placed: placedIdsFromTrailingAssembly(messages),
+    placed: assembleFollowUp
+      ? new Set(current.parts.filter((part) => !part.locked).map((part) => part.id))
+      : placedIdsFromTrailingAssembly(messages),
     rejected: new Map<string, string>(),
     rejectCounts: new Map<string, number>(),
     issuePartIds: new Set<string>(),
@@ -696,31 +760,45 @@ export async function POST(request: Request) {
   const arrangeTool = tool({
     description:
       "Assembly. Put pieces at absolute positions in millimeters. x, y, z is the minimum corner. To turn a box, send its sizes in a different order. A bent board keeps its width across the curve: its line in the piece list says the two ways to send it. corner sets which corner a quarter-circle piece rounds. tilt slopes a piece seen from the front, such as a roof board on a pitch. A piece that cannot take the sizes sent is left where it was and reported. The result lists pieces that pass through each other or float.",
-    inputSchema: z.object({ pieces: z.array(placementSchema).min(1).max(120) }),
+    inputSchema: workerArrangeSchema,
     execute: async ({ pieces }) =>
       attempt(() => {
-        const arranged = arrangeParts(current, pieces);
+        if (pieces.length === 0) return { error: "Send at least one piece to place." };
+        const parsed: Placement[] = [];
+        const invalid: { id: string; reason: string }[] = [];
+        for (const raw of pieces) {
+          const valid = placementSchema.safeParse(raw);
+          if (valid.success) parsed.push(valid.data);
+          else {
+            invalid.push({
+              id: typeof raw?.id === "string" && raw.id ? raw.id : "unknown",
+              reason: valid.error.issues[0]?.message ?? "invalid placement",
+            });
+          }
+        }
+        const arranged = arrangeParts(current, parsed);
+        const rejected = [...invalid, ...arranged.rejected];
         current = arranged.document;
         for (const id of arranged.placed) {
           assembled.placed.add(id);
           assembled.rejected.delete(id);
           assembled.rejectCounts.delete(id);
         }
-        for (const item of arranged.rejected) {
+        for (const item of rejected) {
           assembled.rejected.set(item.id, item.reason);
           assembled.rejectCounts.set(item.id, (assembled.rejectCounts.get(item.id) ?? 0) + 1);
         }
         const skip = skippedAssemblyIds();
         const waiting = current.parts.filter((part) => !part.locked && !assembled.placed.has(part.id) && !skip.has(part.id)).map((part) => part.id);
-        const batched = (assembleMode || inAssembleTool) && assemblyBatchPlan(current).batched;
+        const batched = ((assembleMode && !assembleFollowUp) || inAssembleTool) && assemblyBatchPlan(current).batched;
         // While assembling a large stand in batches, check only the pieces placed so far so parked unplaced pieces do not cause false clashes.
         const toCheck =
-          (assembleMode || inAssembleTool) && waiting.length > 0
+          ((assembleMode && !assembleFollowUp) || inAssembleTool) && waiting.length > 0
             ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
             : current.parts;
         const check = checkAssembly(toCheck);
         noteAssemblyIssues(check);
-        return { document: current, placed: arranged.placed.length, rejected: arranged.rejected, waiting, batched, check };
+        return { document: current, placed: arranged.placed.length, rejected, waiting, batched, check };
       }),
     toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
   });
@@ -1135,10 +1213,11 @@ export async function POST(request: Request) {
         execute: async ({ zones }, { abortSignal }) => {
           if (current.parts.length === 0) return { error: "There are no pieces to assemble yet." };
           if (zones.length === 0) return { error: "Send at least one section zone." };
-          if (heavyBudgetReached()) {
+          if (sectionDeferBudgetReached()) {
             continueTurn = true;
             return { deferred: true, note: DEFERRED_TOOL_NOTE };
           }
+          pendingDeferredZones = null;
           const sections = buildAssemblySections(current);
           const skip = skippedAssemblyIds();
           const zoneById = new Map(zones.map((zone) => [zone.sectionId, zone]));
@@ -1155,8 +1234,8 @@ export async function POST(request: Request) {
           // Always use the exact model chosen in the chat. Step 1 already read the photos at the user's
           // chosen effort and planned exact millimeter zones, so parallel workers run text-only at low
           // effort on the same model for fast coordinate placement.
-          const workerModelId = body.model ?? "";
-          const workerResolved = resolveLanguageModel(body.provider ?? "", workerModelId, "low");
+          const workerModelId = modelId;
+          const workerResolved = resolveLanguageModel(providerId, workerModelId, "low");
           const workerModel = "error" in workerResolved ? resolved.model : workerResolved.model;
           const workerOptions =
             "error" in workerResolved
@@ -1192,7 +1271,7 @@ export async function POST(request: Request) {
           let nextIndex = 0;
           const parallelStart = Date.now();
           console.info(
-            `[assembleSections] start ${workItems.length} sections (${workItems.reduce((s, w) => s + w.pendingParts.length, 0)} pieces, model ${body.provider}/${workerModelId} low-effort, concurrency ${Math.min(PARALLEL_SECTION_CONCURRENCY, workItems.length)})`,
+            `[assembleSections] start ${workItems.length} sections (${workItems.reduce((s, w) => s + w.pendingParts.length, 0)} pieces, model ${providerId}/${workerModelId} low-effort, concurrency ${Math.min(PARALLEL_SECTION_CONCURRENCY, workItems.length)})`,
           );
 
           function commitBatchPlacements(pieces: Placement[]) {
@@ -1322,7 +1401,7 @@ export async function POST(request: Request) {
               : current.parts;
           const check = checkAssembly(toCheck);
           noteAssemblyIssues(check);
-          const spend = spendFor(body.provider ?? "", workerModelId, {
+          const spend = spendFor(providerId, workerModelId, {
             inputTokens: totalInputTokens,
             outputTokens: totalOutputTokens,
           });
@@ -1379,7 +1458,7 @@ export async function POST(request: Request) {
               tools: {
                 arrangeParts: tool({
                   description: arrangeTool.description,
-                  inputSchema: z.object({ pieces: z.array(placementSchema).min(1).max(120) }),
+                  inputSchema: workerArrangeSchema,
                   execute: (input, options) => arrangeForAssembly(input as never, options as never),
                   toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
                 }),
@@ -1428,7 +1507,7 @@ export async function POST(request: Request) {
             waiting.length > 0
               ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
               : current.parts;
-          const spend = spendFor(body.provider ?? "", body.model ?? "", sub.usage);
+          const spend = spendFor(providerId, modelId, sub.usage);
           const rawNote = sub.text.trim().slice(0, 1200);
           const pausedNote =
             waiting.length > 0 && continueTurn
@@ -1522,7 +1601,7 @@ export async function POST(request: Request) {
         inputSchema: z.object({
           description: z.string().min(20).max(4000),
         }),
-        execute: async ({ description }) => generateStandSimulation(body.imageModel ?? "", description, editFromMessages(messages)),
+        execute: async ({ description }) => generateStandSimulation(imageModelId, description, editFromMessages(messages)),
         toModelOutput: ({ output }) => ({
           type: "text",
           value:
@@ -1639,7 +1718,7 @@ export async function POST(request: Request) {
           if ("error" in outcome) return { error: outcome.error };
           inspections += 1;
           current = setReview(current, outcome.inspection);
-          const spend = spendFor(body.provider ?? "", body.model ?? "", outcome.usage);
+          const spend = spendFor(providerId, modelId, outcome.usage);
           return { document: current, inspection: outcome.inspection, ...(spend ? { spend } : {}) };
         },
         toModelOutput: ({ output }) => ({ type: "text", value: briefInspection(output, { ask: !assembleMode }) }),
@@ -1692,8 +1771,13 @@ export async function POST(request: Request) {
   arrangeForAssembly = tools.arrangeParts.execute as never;
 
   const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
+  const assembleBatched = assembleMode && !assembleFollowUp && assemblePlan?.batched === true;
   const rawOutgoing = assembleMode
-    ? assemblyHistory(messages, { keepContinuation: true, batched: assemblePlan?.batched === true })
+    ? assemblyHistory(withMentions(messages), {
+        keepContinuation: true,
+        batched: assembleBatched,
+        keepFollowUp: assembleFollowUp,
+      })
     : buildMode || priceMode || checkMode || assistantMode
       ? slimQuoteHistory(withMentions(messages))
       : withMentions(messages);
@@ -1717,7 +1801,7 @@ export async function POST(request: Request) {
   // Gemini reads attached pictures at high resolution, so small edges and written sizes stay legible.
   function providerOptions() {
     const options = "providerOptions" in resolved ? resolved.providerOptions : undefined;
-    if (body.provider !== "google" || !pictures.length) return options ? { providerOptions: options } : {};
+    if (providerId !== "google" || !pictures.length) return options ? { providerOptions: options } : {};
     return { providerOptions: { ...options, google: { ...options?.google, mediaResolution: "MEDIA_RESOLUTION_HIGH" } } };
   }
 
@@ -1758,15 +1842,41 @@ export async function POST(request: Request) {
     };
   }
 
-  const assembleSections = assembleMode && assemblePlan?.batched ? buildAssemblySections(current) : null;
+  const assembleSections = assembleBatched ? buildAssemblySections(current) : null;
+  const mentionedIds = new Set<string>([
+    ...selection,
+    ...readMentions(messages.at(-1)?.metadata).flatMap((mention) => mention.ids),
+  ]);
+  const fullProviderOptions = "providerOptions" in resolved ? resolved.providerOptions : undefined;
+  function plannerProviderOptions(deferred: boolean) {
+    const stepEffort = deferred ? "low" : effort === "high" ? "medium" : effort;
+    const stepResolved = resolveLanguageModel(providerId, modelId, stepEffort);
+    if ("error" in stepResolved) return fullProviderOptions;
+    return "providerOptions" in stepResolved ? stepResolved.providerOptions : undefined;
+  }
   function currentAssembleStep() {
+    if (assembleFollowUp) {
+      const check = checkAssembly(current.parts);
+      noteAssemblyIssues(check);
+      const focusIds = new Set<string>([...mentionedIds, ...assembled.issuePartIds]);
+      return {
+        instructions: assembleFollowUpPrompt(current, { check, focusIds }),
+        activeTools: [...ASSEMBLE_ONLY_TOOLS],
+        ...(fullProviderOptions ? { providerOptions: fullProviderOptions } : {}),
+      };
+    }
     const skipIds = skippedAssemblyIds();
     if (assembleSections) {
       const hasUnplaced = current.parts.some((part) => !part.locked && !assembled.placed.has(part.id) && !skipIds.has(part.id));
       if (hasUnplaced) {
+        const stepOpts = plannerProviderOptions(Boolean(pendingDeferredZones?.length));
         return {
-          instructions: masterLayoutPrompt(current, assembleSections, { placedIds: assembled.placed }),
+          instructions: masterLayoutPrompt(current, assembleSections, {
+            placedIds: assembled.placed,
+            deferredZones: pendingDeferredZones,
+          }),
           activeTools: ["assembleSections" as const],
+          ...(stepOpts ? { providerOptions: stepOpts } : {}),
         };
       }
       const check = checkAssembly(current.parts);
@@ -1780,6 +1890,7 @@ export async function POST(request: Request) {
           check,
         }),
         activeTools: [...ASSEMBLE_ONLY_TOOLS],
+        ...(fullProviderOptions ? { providerOptions: fullProviderOptions } : {}),
       };
     }
     return {
@@ -1790,10 +1901,17 @@ export async function POST(request: Request) {
         issuePartIds: assembled.issuePartIds,
       }),
       activeTools: [...ASSEMBLE_ONLY_TOOLS],
+      ...(fullProviderOptions ? { providerOptions: fullProviderOptions } : {}),
     };
   }
   const initialAssemble = assembleMode ? currentAssembleStep() : null;
-  const modelLabel = [body.provider, body.model].filter(Boolean).join("/") || "unknown";
+  const assembleReadyForSummary = () => {
+    if (!assembleMode || assembleFollowUp) return false;
+    const skipIds = skippedAssemblyIds();
+    const hasUnplaced = current.parts.some((part) => !part.locked && !assembled.placed.has(part.id) && !skipIds.has(part.id));
+    return !hasUnplaced && assembled.issuePartIds.size === 0;
+  };
+  const modelLabel = `${providerId}/${modelId}`;
   const stream = streamText({
     model: resolved.model,
     system: initialAssemble
@@ -1807,10 +1925,10 @@ export async function POST(request: Request) {
             : priceMode
               ? priceSystem()
               : quoteSystem(),
-    ...providerOptions(),
+    ...(initialAssemble?.providerOptions ? { providerOptions: initialAssemble.providerOptions } : providerOptions()),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
-    ...(assembleMode && assemblePlan?.batched
+    ...(assembleBatched
       ? {
           prepareStep: () => currentAssembleStep(),
         }
@@ -1818,7 +1936,8 @@ export async function POST(request: Request) {
     stopWhen: [
       stepCountIs(imageMode ? 4 : assembleMode ? 6 : assistantMode ? 8 : checkMode ? 8 : priceMode ? 8 : 12),
       () => {
-        if (continueTurn || budgetReached()) {
+        const hitSoftLimit = assembleReadyForSummary() ? finalAssembleBudgetReached() : budgetReached();
+        if (continueTurn || hitSoftLimit) {
           if (canContinue) continueTurn = true;
           return true;
         }
@@ -1826,7 +1945,7 @@ export async function POST(request: Request) {
       },
     ],
     activeTools: assembleMode
-      ? assemblePlan?.batched
+      ? assembleBatched
         ? [...ASSEMBLE_PARALLEL_TOOLS]
         : [...ASSEMBLE_ONLY_TOOLS]
       : assistantMode
@@ -1851,18 +1970,16 @@ export async function POST(request: Request) {
     onAbort: () => timing.finish(modelLabel, true),
   });
 
-  const providerId = body.provider ?? "";
-  const modelId = body.model ?? "";
   // The browser and the server read their own copy of the reply. The server's copy is read to the end
   // whatever happens to the browser, and it is the one that is stored.
   const replyId = messageId();
   const buildMessageMetadata = ({ part }: { part: { type: string; totalUsage?: Parameters<typeof spendFor>[2] } }) => {
+    if (part.type === "start") return { skill };
     if (part.type !== "finish") return undefined;
     const spend = part.totalUsage ? spendFor(providerId, modelId, part.totalUsage) : undefined;
     const willContinue = continueTurn && !deadline.aborted && !stopper.signal.aborted;
     const cont = continuationMetadata(willContinue, continuationCount);
-    if (!spend && !willContinue && continuationCount === 0) return undefined;
-    return { ...(spend ? { spend } : {}), ...cont };
+    return { ...(spend ? { spend } : {}), ...cont, skill };
   };
   if (run) {
     const work = () => ({ document: current, costing: costingNow });
@@ -1899,7 +2016,7 @@ export async function POST(request: Request) {
               clientName: savedWork.clientName,
               messages: finalMessages,
               existingLessons: activeLessons,
-              preferredProvider: body.provider,
+              preferredProvider: providerId,
             });
             for (const item of extracted) {
               await saveLessonRecord(gate, {

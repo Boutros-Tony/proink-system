@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createEmptyDesign } from "../systems/modular/patch";
-import { defaultSkillForJob, nextSkillAction, storedModeForSkill, workshopKnowledgeSection } from "./skills";
+import { defaultSkillForJob, effortForSkill, nextSkillAction, storedModeForSkill, workshopKnowledgeSection } from "./skills";
 
 describe("skills workflow", () => {
   it("guides Simulation -> Pricing -> Cut List -> Assemble 3D -> Production Check", () => {
@@ -101,5 +101,14 @@ describe("skills workflow", () => {
 
     const counter = workshopKnowledgeSection({ document: empty, jobText: "reception bar counter with foot rail" });
     expect(counter).toContain("foot rail");
+  });
+
+  it("assigns tuned automatic effort levels per skill", () => {
+    expect(effortForSkill("cut_list")).toBe("high");
+    expect(effortForSkill("check")).toBe("high");
+    expect(effortForSkill("pricing")).toBe("medium");
+    expect(effortForSkill("assemble")).toBe("medium");
+    expect(effortForSkill("simulation")).toBe("medium");
+    expect(effortForSkill("assistant")).toBe("low");
   });
 });

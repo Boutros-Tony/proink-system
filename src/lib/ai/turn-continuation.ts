@@ -1,4 +1,5 @@
 import { getToolName, isToolUIPart, type UIMessage } from "ai";
+import type { SectionZone } from "./assemble-prompt";
 
 /**
  * Vercel Hobby caps every function at 300s. A thinking model running addElements, suggestCosts,
@@ -15,7 +16,7 @@ export const RUN_LIMIT_MS_PROD = 285_000;
 export const SOFT_LIMIT_MS_PROD = 120_000;
 
 /**
- * Heavy nested sub-calls (assemble, inspect) can take 2–3+ minutes on high effort.
+ * Heavy nested sub-calls (legacy assemble, inspect) can take 2–3+ minutes on high effort.
  * If this much time has already elapsed in the current request, defer them to a fresh 300s request.
  */
 export const HEAVY_TOOL_LIMIT_MS_PROD = 60_000;
@@ -23,10 +24,25 @@ export const HEAVY_TOOL_LIMIT_MS_PROD = 60_000;
 /** Soft checkpoint for parallel assembly workers inside one Vercel request (~180s leaves >100s headroom before 285s). */
 export const WORKER_BUDGET_MS_PROD = 180_000;
 
+/**
+ * Only defer parallel assembleSections when this much time is already spent in the current request
+ * (leaving <30s before WORKER_BUDGET_MS_PROD). Deferring earlier at 60s traps thinking models that
+ * take >60s on Step 1 into a repeat-deferral loop.
+ */
+export const SECTION_DEFER_LIMIT_MS_PROD = 150_000;
+
+/**
+ * Once all pieces are placed with zero overlaps/floating, only pause before the short summary reply
+ * if we are very close to the hard 285s limit.
+ */
+export const ASSEMBLE_FINAL_SOFT_LIMIT_MS_PROD = 220_000;
+
 export const RUN_LIMIT_MS_LOCAL = 20 * 60_000;
 export const SOFT_LIMIT_MS_LOCAL = 18 * 60_000;
 export const HEAVY_TOOL_LIMIT_MS_LOCAL = 18 * 60_000;
 export const WORKER_BUDGET_MS_LOCAL = 180_000;
+export const SECTION_DEFER_LIMIT_MS_LOCAL = 18 * 60_000;
+export const ASSEMBLE_FINAL_SOFT_LIMIT_MS_LOCAL = 19 * 60_000;
 
 export const DEFERRED_TOOL_NOTE =
   "This request reached its time checkpoint before running this tool. When the user clicks Continue, call this tool immediately to pick up where you left off.";
@@ -153,4 +169,47 @@ export function placedIdsFromTrailingAssembly(messages: UIMessage[]): Set<string
     }
   }
   return placed;
+}
+
+function isSectionZone(value: unknown): value is SectionZone {
+  if (!value || typeof value !== "object") return false;
+  const z = value as Record<string, unknown>;
+  return (
+    typeof z.sectionId === "string" &&
+    z.sectionId.length > 0 &&
+    typeof z.x === "number" &&
+    Number.isFinite(z.x) &&
+    typeof z.y === "number" &&
+    Number.isFinite(z.y) &&
+    typeof z.z === "number" &&
+    Number.isFinite(z.z) &&
+    typeof z.width === "number" &&
+    Number.isFinite(z.width) &&
+    typeof z.height === "number" &&
+    Number.isFinite(z.height) &&
+    typeof z.depth === "number" &&
+    Number.isFinite(z.depth) &&
+    (z.note === undefined || typeof z.note === "string")
+  );
+}
+
+/**
+ * If the trailing assistant message ended with a deferred `assembleSections` tool call,
+ * return the zones the model already planned so the Continue request executes them immediately
+ * instead of discarding them and re-planning from scratch.
+ */
+export function deferredAssembleZones(messages: UIMessage[]): SectionZone[] | null {
+  const last = messages.at(-1);
+  if (last?.role !== "assistant") return null;
+  for (let i = last.parts.length - 1; i >= 0; i -= 1) {
+    const part = last.parts[i];
+    if (!isToolUIPart(part) || getToolName(part) !== "assembleSections" || part.state !== "output-available") continue;
+    const output = part.output as { deferred?: unknown } | undefined;
+    if (output?.deferred !== true) return null;
+    const rawZones = (part.input as { zones?: unknown } | undefined)?.zones;
+    if (!Array.isArray(rawZones) || rawZones.length === 0) return null;
+    const valid = rawZones.filter(isSectionZone);
+    return valid.length > 0 ? valid : null;
+  }
+  return null;
 }

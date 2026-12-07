@@ -4,7 +4,8 @@ import { CheckCircle2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
 import { BrandMark } from "@/components/workspace/brand";
 import { recordSpend } from "@/lib/studio/ai-spend";
-import { getModelEffort, getStudioSettings } from "@/lib/studio/local-booth";
+import { effortForSkill } from "@/lib/ai/skills";
+import { getStudioSettings } from "@/lib/studio/local-booth";
 import { acceptFinding, reviewState } from "@/lib/systems/modular/review";
 import { productionReviewSchema, type DesignDocument } from "@/lib/systems/modular/schema";
 import type { ValidationIssue } from "@/lib/systems/types";
@@ -138,7 +139,7 @@ export function CheckPanel({
           document,
           provider: settings.provider,
           model: settings.model,
-          effort: getModelEffort(settings.provider, settings.model),
+          effort: effortForSkill("check"),
           brief,
           sourceKind,
         }),

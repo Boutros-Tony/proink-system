@@ -147,10 +147,17 @@ export const IMAGE_MODEL_CATALOG: ModelOption[] = [
   },
 ];
 
-export const DEFAULT_IMAGE_MODEL = IMAGE_MODEL_CATALOG[0].model;
+/** Fixed Studio chat/engineering engine and simulation image engine. */
+export const DEFAULT_STUDIO_PROVIDER: ProviderId = "google";
+export const DEFAULT_STUDIO_MODEL = "gemini-4-neon";
+export const DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1";
 
 export function findImageModel(model: string): ModelOption {
-  return IMAGE_MODEL_CATALOG.find((item) => item.model === model) ?? IMAGE_MODEL_CATALOG[0];
+  return (
+    IMAGE_MODEL_CATALOG.find((item) => item.model === model) ??
+    IMAGE_MODEL_CATALOG.find((item) => item.model === DEFAULT_IMAGE_MODEL) ??
+    IMAGE_MODEL_CATALOG[0]
+  );
 }
 
 export function providerById(id: string) {

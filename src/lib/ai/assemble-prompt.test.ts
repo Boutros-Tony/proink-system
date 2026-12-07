@@ -1,10 +1,13 @@
+import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import { createEmptyDesign } from "../systems/modular/patch";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
 import {
+  assembleFollowUpPrompt,
   assemblePrompt,
   assemblyBatchPlan,
   buildAssemblySections,
+  isAssembleFollowUp,
   masterLayoutPrompt,
   nextAssemblyBatch,
   sectionWorkerPrompt,
@@ -122,5 +125,66 @@ describe("assemble-prompt batching & parallel sections", () => {
     expect(worker).toContain("wb-0");
     expect(worker).not.toContain("wb-20");
     expect(worker).not.toContain("ct-0");
+  });
+
+  it("keeps single-unit stands up to 60 pieces single-shot to avoid blind-worker clashes", () => {
+    const parts = Array.from({ length: 55 }, (_, i) => box(`p-${i}`, `Shelf part ${i + 1}`));
+    const doc = { ...createEmptyDesign(), parts };
+    expect(assemblyBatchPlan(doc)).toMatchObject({ batched: false, groupCount: 1, movableCount: 55 });
+    expect(nextAssemblyBatch(doc, new Set())).toBeNull();
+    expect(assemblePrompt(doc)).toContain("Call arrangeParts once with every piece.");
+
+    // Above 60 pieces even a single-unit booth enters batched/parallel mode.
+    const bigSingle = {
+      ...createEmptyDesign(),
+      parts: Array.from({ length: 65 }, (_, i) => box(`p-${i}`, `Panel ${i + 1}`)),
+    };
+    expect(assemblyBatchPlan(bigSingle)).toMatchObject({ batched: true, groupCount: 1, movableCount: 65 });
+  });
+
+  it("reuses deferred zones in masterLayoutPrompt without asking the model to re-plan", () => {
+    const doc = bigBooth();
+    const sections = buildAssemblySections(doc);
+    const deferred = sections.map((section, idx) => ({
+      sectionId: section.id,
+      x: idx * 1000,
+      y: 0,
+      z: 0,
+      width: 1000,
+      height: 2000,
+      depth: 800,
+      note: `Zone ${idx + 1}`,
+    }));
+    const prompt = masterLayoutPrompt(doc, sections, { deferredZones: deferred });
+    expect(prompt).toContain("<planned-zones>");
+    expect(prompt).toContain("Do NOT re-plan them");
+    expect(prompt).toContain(sections[0].id);
+  });
+
+  it("detects follow-up questions/tweaks on already-assembled stands vs fresh assemble requests", () => {
+    const assembledDoc: DesignDocument = {
+      ...createEmptyDesign(),
+      assembled: true,
+      parts: [box("header", "Header"), box("spine", "Center Spine")],
+    };
+    const unassembledDoc: DesignDocument = { ...assembledDoc, assembled: undefined };
+    const userMsg = (text: string): UIMessage => ({ id: "u1", role: "user", parts: [{ type: "text", text }] });
+    const assistantMsg = (): UIMessage => ({ id: "a1", role: "assistant", parts: [{ type: "text", text: "Assembled." }] });
+
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("why didn't you merge those pieces?")])).toBe(true);
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("move the header up 20 mm")])).toBe(true);
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("Assemble the stand from the priced pieces.")])).toBe(false);
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("reassemble from scratch")])).toBe(false);
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("continue")])).toBe(false);
+    expect(isAssembleFollowUp(assembledDoc, [userMsg("Assemble"), assistantMsg()])).toBe(false);
+    expect(isAssembleFollowUp(unassembledDoc, [userMsg("why didn't you merge those pieces?")])).toBe(false);
+
+    const followUp = assembleFollowUpPrompt(assembledDoc, {
+      check: { overlaps: [], floating: [] },
+      focusIds: new Set(["header"]),
+    });
+    expect(followUp).toContain("<focused-pieces>");
+    expect(followUp).toContain("header");
+    expect(followUp).toContain("WITHOUT calling arrangeParts");
   });
 });

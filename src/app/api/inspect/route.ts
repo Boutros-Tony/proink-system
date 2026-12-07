@@ -1,5 +1,7 @@
 import { inspectStand } from "@/lib/ai/inspect";
-import { EFFORTS, resolveLanguageModel } from "@/lib/ai/resolve-model";
+import { DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
+import { resolveLanguageModel } from "@/lib/ai/resolve-model";
+import { effortForSkill } from "@/lib/ai/skills";
 import { spendFor } from "@/lib/ai/spend";
 import { readDesignBody } from "@/lib/files/read-design";
 import { bookForJob } from "@/lib/systems/modular/job-materials";
@@ -26,8 +28,10 @@ export async function POST(request: Request) {
   if ("error" in design) return Response.json({ error: design.error }, { status: design.status });
   if (design.document.parts.length === 0) return Response.json({ error: "There are no pieces to check yet." }, { status: 400 });
 
-  const effort = EFFORTS.find((item) => item === body.effort);
-  const resolved = resolveLanguageModel(body.provider ?? "", body.model ?? "", effort);
+  const providerId = DEFAULT_STUDIO_PROVIDER;
+  const modelId = DEFAULT_STUDIO_MODEL;
+  const effort = effortForSkill("check");
+  const resolved = resolveLanguageModel(providerId, modelId, effort);
   if ("error" in resolved) return Response.json({ error: resolved.error }, { status: 503 });
 
   const sourceKind = body.sourceKind === "simulation" || body.sourceKind === "technical" || body.sourceKind === "3d_file" ? body.sourceKind : "description";
@@ -45,7 +49,7 @@ export async function POST(request: Request) {
     if ("error" in outcome) return Response.json({ error: outcome.error }, { status: 502 });
     const review = setReview(design.document, outcome.inspection).review;
     if (!review) return Response.json({ error: "The production check could not be stored." }, { status: 502 });
-    const spend = spendFor(body.provider ?? "", body.model ?? "", outcome.usage);
+    const spend = spendFor(providerId, modelId, outcome.usage);
     return Response.json({ review, ...(spend ? { spend } : {}) });
   } catch (error) {
     console.error("Production check failed", error);

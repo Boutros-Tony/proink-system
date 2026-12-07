@@ -4,6 +4,7 @@ import {
   canContinueTurn,
   clearContinuationFlag,
   continuationMetadata,
+  deferredAssembleZones,
   isContinuingMessage,
   MAX_CONTINUATIONS,
   placedIdsFromTrailingAssembly,
@@ -96,5 +97,34 @@ describe("turn-continuation", () => {
       } as UIMessage["parts"][number],
     ]);
     expect([...placedIdsFromTrailingAssembly([user(), msg])]).toEqual(["p1", "p2"]);
+  });
+
+  it("extracts planned zones from a trailing deferred assembleSections call", () => {
+    const zones = [{ sectionId: "platform", x: 0, y: 0, z: 0, width: 3000, height: 100, depth: 3000, note: "Floor" }];
+    const deferredMsg = assistant({ continue: { count: 1 } }, [
+      {
+        type: "tool-assembleSections",
+        toolCallId: "s1",
+        state: "output-available",
+        input: { zones },
+        output: { deferred: true, note: "checkpoint" },
+      } as UIMessage["parts"][number],
+    ]);
+    expect(deferredAssembleZones([user(), deferredMsg])).toEqual(zones);
+
+    // Once executed (not deferred), returns null.
+    const completedMsg = assistant(undefined, [
+      {
+        type: "tool-assembleSections",
+        toolCallId: "s2",
+        state: "output-available",
+        input: { zones },
+        output: { placed: 20, placedIds: ["p1"] },
+      } as UIMessage["parts"][number],
+    ]);
+    expect(deferredAssembleZones([user(), completedMsg])).toBeNull();
+
+    // On a fresh user message, returns null.
+    expect(deferredAssembleZones([user(), deferredMsg, user("next")])).toBeNull();
   });
 });

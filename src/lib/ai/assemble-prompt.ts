@@ -1,20 +1,23 @@
+import type { UIMessage } from "ai";
 import { bendProfile, partBounds, unionBounds } from "../systems/modular/geometry";
 import { roundNote } from "../systems/modular/round";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
 
-/** Assembly-only tools for small stands (≤ 25 pieces, single-shot). */
+/** Assembly-only tools for small/single-unit stands (single-shot). */
 export const ASSEMBLE_ONLY_TOOLS = ["arrangeParts"] as const;
-/** Assembly tools for large stands (> 25 pieces): parallel zone assembly + targeted clash fixes. */
+/** Assembly tools for large stands: parallel zone assembly + targeted clash fixes. */
 export const ASSEMBLE_PARALLEL_TOOLS = ["assembleSections", "arrangeParts"] as const;
 /** Assembly + inspect tools (kept for backward compatibility). */
 export const ASSEMBLE_TOOLS = ["arrangeParts", "inspect"] as const;
 
-/** Above this many movable pieces, use parallel section assembly to keep large booths under ~2 minutes. */
+/** Above this many movable pieces across 2+ distinct units/groups, use parallel section assembly. */
 export const BATCHED_ASSEMBLY_THRESHOLD = 25;
+/** Single-unit stands up to this many pieces assemble in one coherent arrangeParts call (no blind-worker joint clashes). */
+export const SINGLE_UNIT_BATCH_THRESHOLD = 60;
 /** Max pieces per single arrangeParts call inside a section worker (fast ~25–45s per call). */
 export const MAX_BATCH_PIECES = 20;
 /** Any single group larger than this is auto-subclustered by piece name prefix so workers stay fast and parallel. */
-const SUBCLUSTER_THRESHOLD = 35;
+const SUBCLUSTER_THRESHOLD = 55;
 /** Cap exact already-placed piece lines inside a group so prompts never bloat to 100+ lines. */
 const MAX_EXACT_PLACED_LINES = 12;
 
@@ -40,7 +43,7 @@ function pieceLine(part: ScenePart, document: DesignDocument, placedIds?: Readon
   const placed = placedIds?.has(part.id)
     ? ` · already placed at (${mm(part.x)}, ${mm(part.y)}, ${mm(part.z)})${part.rotation ? `, rotation ${mm(part.rotation)}°` : ""}`
     : "";
-  return `- ${part.id} · ${part.name} · ${size} · ${part.material ?? "no material"}${item}${placed}${part.locked ? " · locked, leave it" : ""}${fixed}${part.tilt ? ` · tilted ${mm(part.tilt)}°` : ""}${part.curve ? bentNote(part) : ""}${part.outline ? ` · cut to a shape on its ${part.face ?? "front"} face${part.face === "side" ? ", its left edge the front" : ""}; keep its sizes in this order so the shape stays the right way round` : ""}`;
+  return `- ${part.id} · ${part.name} · ${size} · ${part.material ?? "no material"}${item}${placed}${part.locked ? " · locked, leave it" : ""}${fixed}${part.tilt ? ` · tilted ${mm(part.tilt)}°` : ""}${part.curve ? bentNote(part) : ""}${part.outline ? ` · cut to a shape on its ${part.face ?? "front"} face${part.face === "side" ? ", its left edge the front" : ""}; keep height upright (to turn a front-shaped panel into a side panel running front-to-back, swap width and depth — the shape moves to its side face automatically without rotation)` : ""}`;
 }
 
 function pieceLines(parts: ScenePart[], document: DesignDocument, placedIds?: ReadonlySet<string>) {
@@ -98,27 +101,30 @@ function buildBatches(document: DesignDocument): BatchBucket[] {
 
 export function assemblyBatchPlan(document: DesignDocument) {
   const movable = document.parts.filter((part) => !part.locked);
-  const batched = movable.length > BATCHED_ASSEMBLY_THRESHOLD;
+  const groupCount = new Set(movable.map((part) => part.group ?? "")).size;
+  const batched =
+    groupCount > 1
+      ? movable.length > BATCHED_ASSEMBLY_THRESHOLD
+      : movable.length > SINGLE_UNIT_BATCH_THRESHOLD;
   const batches = batched ? buildBatches(document) : [];
   return {
     movableCount: movable.length,
-    groupCount: new Set(movable.map((part) => part.group ?? "")).size,
+    groupCount,
     batched,
     totalBatches: batches.length,
   };
 }
 
 /**
- * For large stands (> 25 pieces), returns the next item batch whose pieces are not yet placed,
- * or null when the stand is small (single-shot) or all batches have been placed.
+ * For large stands (multi-unit > 25 pieces, or single-unit > 60 pieces), returns the next item batch
+ * whose pieces are not yet placed, or null when single-shot or all batches have been placed.
  */
 export function nextAssemblyBatch(
   document: DesignDocument,
   placedIds: ReadonlySet<string>,
   skipIds?: ReadonlySet<string>,
 ): AssemblyBatch | null {
-  const movable = document.parts.filter((part) => !part.locked);
-  if (movable.length <= BATCHED_ASSEMBLY_THRESHOLD) return null;
+  if (!assemblyBatchPlan(document).batched) return null;
   const batches = buildBatches(document);
   const isDone = (part: ScenePart) => placedIds.has(part.id) || (skipIds?.has(part.id) ?? false);
   for (let i = 0; i < batches.length; i += 1) {
@@ -366,13 +372,14 @@ To turn a box, send its same three sizes in a different order. The board it is c
 </how-a-display-goes-together>`;
 
 /**
- * Step 1 prompt for large stands (> 25 pieces): assigns exact non-overlapping millimeter zones
- * so all sections assemble in parallel via assembleSections.
+ * Step 1 prompt for large stands: assigns exact millimeter zones so all sections
+ * assemble in parallel via assembleSections. When `deferredZones` is provided from an
+ * earlier checkpoint, skips re-planning and executes those exact zones immediately.
  */
 export function masterLayoutPrompt(
   document: DesignDocument,
   sections: AssemblySection[],
-  options: { placedIds?: ReadonlySet<string> } = {},
+  options: { placedIds?: ReadonlySet<string>; deferredZones?: SectionZone[] | null } = {},
 ) {
   const placedIds = options.placedIds ?? new Set<string>();
   const remaining = sections
@@ -389,6 +396,24 @@ export function masterLayoutPrompt(
   const sectionLines = remaining.map(
     (section) => `- sectionId "${section.id}" · ${section.title} (${section.pendingCount} pieces): ${section.summary}`,
   );
+  const remainingIds = new Set(remaining.map((section) => section.id));
+  const reusableZones = (options.deferredZones ?? []).filter((zone) => remainingIds.has(zone.sectionId));
+  if (reusableZones.length > 0) {
+    return `${SHARED_ASSEMBLY_RULES}
+
+<booth-sections>
+${frameLine}This stand has ${remaining.reduce((sum, s) => sum + s.pendingCount, 0)} pieces to place across ${remaining.length} sections:
+${sectionLines.join("\n")}
+</booth-sections>
+
+<planned-zones>
+${JSON.stringify(reusableZones)}
+</planned-zones>
+
+<the-ask>
+The zones in <planned-zones> were already worked out before the checkpoint. Do NOT re-plan them: call assembleSections immediately with these exact zones (adding any missing sectionId from <booth-sections> if needed).
+</the-ask>`;
+  }
   return `${SHARED_ASSEMBLY_RULES}
 
 <booth-sections>
@@ -397,9 +422,9 @@ ${sectionLines.join("\n")}
 </booth-sections>
 ${already.length ? `\n<already-placed>\n${already.join("\n")}\n</already-placed>\n` : ""}
 <the-ask>
-1. Look at the photo and the user's messages to work out the exact millimeter bounding box (x, y, z, width, height, depth) for EVERY section in <booth-sections>.
-2. Adjacent sections that join flush must share exact boundary coordinates (e.g. section A ends at x + width = 1650 and section B starts at x = 1650) with zero overlap. Floor/platform sits at y = 0, and sections standing on a platform start at y = platform height.
-3. Keep your thinking short and focused only on the zone coordinates. Call assembleSections ONCE right now with one zone entry for every sectionId listed above. Include a brief note per zone explaining how it faces and how repeated bays/parts split across the zone.
+1. Look at the photo and the user's messages to work out the millimeter bounding box (x, y, z, width, height, depth) for EVERY section in <booth-sections>.
+2. Separate units or bays that join flush must share exact boundary coordinates (e.g. section A ends at x + width = 1650 and section B starts at x = 1650) with zero overlap. Sub-assemblies that belong to the same unit may share that unit's envelope as long as each zone's note states its exact offsets/tiers so pieces do not clash. Floor/platform sits at y = 0, and sections standing on a platform start at y = platform height.
+3. Keep your thinking brief and focused on zone bounding boxes — do NOT calculate every individual piece coordinate here (the parallel workers do that). Call assembleSections ONCE right now with one zone entry for every sectionId listed above, plus a concise layout note per zone.
 </the-ask>`;
 }
 
@@ -549,7 +574,7 @@ ${
 </the-ask>`;
   }
 
-  // Small stand (≤ 25 pieces) — single-shot assembly, unchanged.
+  // Single-unit (≤ 60 pieces) or small multi-unit (≤ 25 pieces) — single-shot assembly.
   return `${SHARED_ASSEMBLY_RULES}
 
 <pieces>
@@ -566,5 +591,62 @@ ${
 5. Reply with one short line on what you assembled and anything you could not place. Then the line "Check:" and one line per finding, starting with a dash, serious ones first, at most six: what is wrong, where, with the numbers, and the fix. When there are none, the single line "Check: no problems found." When there are findings, end with the line "Tell me which fixes to apply."`
       : "4. Reply in one short line: what you assembled, and anything you could not place."
   }
+</the-ask>`;
+}
+
+const FRESH_ASSEMBLE_RE = /^(?:assemble\b|re-?assemble\b|continue\b|try again\b|start over\b)/i;
+
+/**
+ * True when the stand is already assembled in 3D and the user sent a follow-up question or
+ * targeted tweak (rather than clicking Continue or asking for a fresh full assembly).
+ */
+export function isAssembleFollowUp(document: DesignDocument, messages: UIMessage[]): boolean {
+  if (document.assembled !== true || document.parts.length === 0) return false;
+  const last = messages.at(-1);
+  if (last?.role !== "user") return false;
+  const text = last.parts
+    .flatMap((part) => (part.type === "text" ? [part.text.trim()] : []))
+    .join(" ")
+    .trim();
+  if (!text || FRESH_ASSEMBLE_RE.test(text)) return false;
+  return true;
+}
+
+/**
+ * Prompt for follow-up questions or targeted 3D adjustments on a stand that is already assembled.
+ * Keeps existing 3D positions intact and answers questions directly without re-assembling the stand.
+ */
+export function assembleFollowUpPrompt(
+  document: DesignDocument,
+  options: {
+    check?: { overlaps: string[]; floating: string[] };
+    focusIds?: ReadonlySet<string>;
+  } = {},
+) {
+  const allIds = new Set(document.parts.map((part) => part.id));
+  const problems = [...(options.check?.overlaps ?? []), ...(options.check?.floating ?? [])];
+  const checkBlock = options.check
+    ? `\n<assembly-check>\n${problems.length ? problems.map((line) => `- ${line}`).join("\n") : "No piece passes through another and nothing floats."}\n</assembly-check>\n`
+    : "";
+  const compact = document.parts.length > SINGLE_UNIT_BATCH_THRESHOLD;
+  const piecesBlock = compact
+    ? `<already-placed>\nThe stand is already assembled in 3D (${document.parts.length} pieces):\n${placedSummaryLines(document, allIds).join("\n")}\n</already-placed>`
+    : `<already-placed>\nThe stand is already assembled in 3D (${document.parts.length} pieces):\n${pieceLines(document.parts, document, allIds).join("\n")}\n</already-placed>`;
+  const focusParts =
+    options.focusIds && options.focusIds.size > 0
+      ? document.parts.filter((part) => options.focusIds!.has(part.id))
+      : [];
+  const focusLines = focusParts.map((part) => {
+    const box = partBounds(part);
+    return `${pieceLine(part, document, allIds)} · bounds X ${mm(box.minX)}..${mm(box.maxX)}, Y ${mm(box.minY)}..${mm(box.maxY)}, Z ${mm(box.minZ)}..${mm(box.maxZ)}`;
+  });
+  return `${SHARED_ASSEMBLY_RULES}
+
+${piecesBlock}
+${checkBlock}${focusLines.length ? `\n<focused-pieces>\n${focusLines.join("\n")}\n</focused-pieces>\n` : ""}
+<the-ask>
+The stand is already assembled in 3D. Respond strictly to the user's latest message:
+1. If the user is asking a question (e.g. why pieces were kept separate, how pieces sit, or explaining the layout), answer clearly and concisely in plain text WITHOUT calling arrangeParts. Remember that Assemble 3D only positions existing cut-list pieces — if the user wants to merge, split, resize, add, or remove pieces, briefly explain that and let them know they can switch to Cut List for that edit.
+2. If the user asks to move, rotate, flip, or fix specific pieces in 3D, call arrangeParts ONCE with ONLY the pieces that need to move, then reply in one short line confirming what moved. Do NOT re-send unchanged pieces.
 </the-ask>`;
 }

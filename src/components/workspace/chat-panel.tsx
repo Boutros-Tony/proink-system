@@ -39,12 +39,10 @@ import {
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { providerById, type ProviderId } from "@/lib/ai/models";
-import { SKILLS, defaultSkillForJob, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
+import { SKILLS, defaultSkillForJob, effortForSkill, isSkillId, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
 import { BrandMark } from "@/components/workspace/brand";
 import { ASK_USER_CHAT_NOTE, QuestionCard, openAskUserCallIds, type AskUserOutput } from "@/components/workspace/question-card";
 import { ReplyText } from "@/components/workspace/reply-content";
-import { Menu, useCloseMenu } from "@/components/workspace/menu";
-import { ModelPicker } from "@/components/workspace/model-picker";
 import { describeAssets, getAssets } from "@/lib/studio/assets";
 import { formatCents } from "@/lib/format";
 import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
@@ -90,7 +88,7 @@ import { findingIdsToAccept } from "@/lib/ai/kept-findings";
 import { canContinueTurn, clearContinuationFlag } from "@/lib/ai/turn-continuation";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
-import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
+import { getBooth, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
 import { slimOutboundMessages } from "@/lib/studio/transcript";
 import { describeSelection, mentionOptions, readMentions, type Mention, type MentionOption } from "@/lib/studio/mentions";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
@@ -168,6 +166,12 @@ function defaultAttachmentPrompt(skill: SkillId): string {
 
 /** Latest active skill for automatic resends (askUser answers and time-checkpoint continuations). */
 let requestSkill: SkillId = "pricing";
+
+function readMessageSkill(metadata: unknown): SkillId | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const raw = (metadata as { skill?: unknown }).skill;
+  return isSkillId(raw) ? raw : null;
+}
 
 function lastAssistantStep(messages: UIMessage[]) {
   const last = messages.at(-1);
@@ -427,9 +431,10 @@ export function ChatProvider({
             sourceKind: getJob().sourceKind,
             provider: current.provider,
             model: current.model,
-            effort: getModelEffort(current.provider, current.model),
+            effort: effortForSkill(requestSkill),
             imageModel: current.imageModel,
             skill: requestSkill,
+            explicitSkill: true,
             mode: sentLegacyMode(requestSkill),
           };
         },
@@ -565,6 +570,10 @@ export function ChatProvider({
       // Apply finished tool outputs synchronously so subsequent reads see the latest booth/costing.
       applyToolOutputs(history);
       recordSpend(message.metadata);
+      const routedSkill = readMessageSkill(message.metadata);
+      if (routedSkill && routedSkill !== "assistant") {
+        setSkill(routedSkill);
+      }
       if (isAbort && !detaching.current) setStopped(true);
       detaching.current = false;
       if (!isAbort) {
@@ -1020,7 +1029,7 @@ export function ChatProvider({
         submittingRef.current = false;
         return;
       }
-      dispatchSend(undefined, { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } });
+      dispatchSend(undefined, { body: { skill: requestSkill, explicitSkill: true, mode: sentLegacyMode(requestSkill) } });
     } catch (err) {
       setPendingSubmission(null);
       submittingRef.current = false;
@@ -1147,7 +1156,7 @@ export function ChatProvider({
           files,
           ...(mentions.length > 0 ? { metadata: { mentions } } : {}),
         },
-        { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
+        { body: { skill: requestSkill, explicitSkill: requestSkill === "simulation", mode: sentLegacyMode(requestSkill) } },
       );
     } catch (error) {
       restoreDraft(error instanceof Error ? error.message : "Could not send your message.");
@@ -1225,7 +1234,7 @@ export function ChatProvider({
           files,
           metadata: { simulationEdit: { region: edit.region } },
         },
-        { body: { skill: "simulation", mode: "image" } },
+        { body: { skill: "simulation", explicitSkill: true, mode: "image" } },
       );
     } catch (error) {
       setPendingSubmission(null);
@@ -1273,7 +1282,7 @@ export function ChatProvider({
         submittingRef.current = false;
         return;
       }
-      dispatchSend({ text: prompt }, { body: { skill: next, mode: sentLegacyMode(next) } });
+      dispatchSend({ text: prompt }, { body: { skill: next, explicitSkill: true, mode: sentLegacyMode(next) } });
     } catch (error) {
       setPendingSubmission(null);
       submittingRef.current = false;
@@ -1300,7 +1309,7 @@ export function ChatProvider({
       tool: "askUser",
       toolCallId,
       output,
-      options: { body: { skill: requestSkill, mode: sentLegacyMode(requestSkill) } },
+      options: { body: { skill: requestSkill, explicitSkill: true, mode: sentLegacyMode(requestSkill) } },
     });
   }
 
@@ -2038,81 +2047,37 @@ const SKILL_ICON: Record<SkillId, typeof Receipt> = {
   assistant: BookOpen,
 };
 
-function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
-  const close = useCloseMenu();
-  const quotePhase = SKILLS.filter((item) => item.phase === "quote");
-  const engineeringPhase = SKILLS.filter((item) => item.phase === "engineering");
-  const studioPhase = SKILLS.filter((item) => item.phase === "studio");
-  const renderOption = (option: (typeof SKILLS)[number]) => {
-    const selected = skill === option.id;
-    const isSimMissing = option.id === "simulation" && imageKeyMissing;
-    const Icon = SKILL_ICON[option.id];
-    return (
-      <button
-        key={option.id}
-        type="button"
-        onClick={() => {
-          onChange(option.id);
-          close();
-        }}
-        className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-          selected ? "bg-accent-soft font-semibold text-accent" : "text-ink hover:bg-raised"
-        }`}
-      >
-        <span
-          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
-            selected ? "bg-panel text-accent shadow-soft" : "bg-raised text-muted"
-          }`}
-          aria-hidden="true"
-        >
-          <Icon size={13} strokeWidth={2} />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block leading-4">{option.label}</span>
-          <span className="mt-0.5 block text-[10.5px] leading-4 font-normal text-muted">
-            {isSimMissing ? "Needs Google image key in .env.local." : option.detail}
-          </span>
-        </span>
-        {selected ? <Check size={14} strokeWidth={2.5} className="mt-1 shrink-0 text-accent" aria-hidden="true" /> : null}
-      </button>
-    );
-  };
+function SimulationToggle({
+  active,
+  disabled,
+  onToggle,
+}: {
+  active: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <div className="p-2">
-      <p className="eyebrow px-2.5 pt-1 pb-1.5">Client quote</p>
-      <div className="space-y-0.5">{quotePhase.map(renderOption)}</div>
-      <div className="my-2 h-px bg-line" />
-      <p className="eyebrow px-2.5 pt-0.5 pb-1.5">Workshop engineering</p>
-      <div className="space-y-0.5">{engineeringPhase.map(renderOption)}</div>
-      {studioPhase.length > 0 ? (
-        <>
-          <div className="my-2 h-px bg-line" />
-          <p className="eyebrow px-2.5 pt-0.5 pb-1.5">Studio database</p>
-          <div className="space-y-0.5">{studioPhase.map(renderOption)}</div>
-        </>
-      ) : null}
-    </div>
-  );
-}
-
-function SkillMenu({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
-  const info = skillById(skill) ?? SKILLS[0];
-  const Icon = SKILL_ICON[info.id];
-  return (
-    <Menu
-      label={
-        <span className="flex items-center gap-1.5 text-[12px] font-medium">
-          <Icon size={12} strokeWidth={2} className="shrink-0 text-accent" aria-hidden="true" />
-          <span>{info.shortLabel}</span>
-        </span>
+    <button
+      type="button"
+      disabled={disabled}
+      aria-pressed={active}
+      title={
+        disabled
+          ? "Add GOOGLE_GENERATIVE_AI_API_KEY to .env.local to generate simulations"
+          : active
+            ? "Simulation mode on — click to switch back to automatic Studio routing"
+            : "Generate or edit a photoreal stand render"
       }
-      side="top"
-      align="left"
-      width="w-76"
-      variant="pill"
+      onClick={onToggle}
+      className={`flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+        active
+          ? "border-accent-line bg-accent-soft text-accent"
+          : "border-line bg-panel text-muted hover:bg-raised hover:text-ink"
+      }`}
     >
-      <SkillChoices skill={skill} onChange={onChange} imageKeyMissing={imageKeyMissing} />
-    </Menu>
+      <Sparkles size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+      <span>Simulation</span>
+    </button>
   );
 }
 
@@ -2971,19 +2936,11 @@ export function ChatConversation({
           placeholder={
             mentions.length > 0
               ? "Say what to change on the selected piece"
-              : empty
-                ? skillInfo.placeholder
-                : chat.skill === "pricing"
-                  ? "Add a detail, or say what to change in the price…"
-                  : chat.skill === "simulation"
-                    ? "Describe a render or what to adjust in the simulation…"
-                    : chat.skill === "assemble"
-                      ? "Adjust how pieces sit in 3D, or re-run assembly…"
-                      : chat.skill === "check"
-                        ? "Ask the foreman to re-check or focus on a detail…"
-                        : chat.skill === "assistant"
-                          ? "Ask about a client's phone, location, sizes, old chats, or past mistakes…"
-                          : "Add or adjust elements, sizes, materials, or costs. @ to mention a piece"
+              : chat.skill === "simulation"
+                ? "Describe the booth or stand to visualize, or ask for a change to the simulation…"
+                : empty
+                  ? "Attach a file to price, ask for a cut list, or ask about a client or past quote…"
+                  : "Ask to adjust pricing, edit pieces, move in 3D, run a check, or look up a client…"
           }
           aria-describedby="composer-hint"
           className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-[1.5] font-normal text-ink outline-none placeholder:text-subtle"
@@ -3008,14 +2965,23 @@ export function ChatConversation({
                 }}
               />
             </label>
-            <SkillMenu skill={chat.skill} onChange={chat.setSkill} imageKeyMissing={chat.imageKeyMissing} />
+            <SimulationToggle
+              active={chat.skill === "simulation"}
+              disabled={chat.imageKeyMissing}
+              onToggle={() => {
+                if (chat.skill === "simulation") {
+                  chat.setSkill(defaultSkillForJob({ mode: "quote", document: design }));
+                } else {
+                  chat.setSkill("simulation");
+                }
+              }}
+            />
             <ClientPicker
               value={job.client}
               onChange={(client) => setJob({ client, margin: clientMarginFor(client) })}
               side="top"
               variant="composer"
             />
-            <ModelPicker side="top" align="left" variant="ghost" imageFocus={chat.skill === "simulation"} />
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {chat.submitting ? (
@@ -3062,7 +3028,9 @@ export function ChatConversation({
         </p>
       ) : null}
       {!chat.providerReady ? (
-        <p className="mt-2 px-1 text-xs text-muted">The selected model has no key yet. Pick another model, or add its key to .env.local.</p>
+        <p className="mt-2 px-1 text-xs text-muted">
+          Add <span className="font-mono">{providerById("google")?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"}</span> to .env.local and restart to use ProInk Studio AI.
+        </p>
       ) : null}
       {chat.imageKeyMissing && chat.skill === "simulation" ? (
         <p className="mt-2 px-1 text-xs text-muted">
@@ -3124,7 +3092,11 @@ export function ChatConversation({
             ) : null}
           </div>
         </div>
-        <p className={`shrink-0 text-center text-xs text-subtle ${docked ? "px-4 pb-3.5" : "px-6 pb-5"}`}>{skillInfo.emptyHint}</p>
+        <p className={`shrink-0 text-center text-xs text-subtle ${docked ? "px-4 pb-3.5" : "px-6 pb-5"}`}>
+          {chat.skill === "simulation"
+            ? skillInfo.emptyHint
+            : "ProInk Studio automatically handles pricing, cut lists, 3D assembly, production checks, and client lookups."}
+        </p>
         {previewState ? (
           <FilePreviewDialog
             items={previewState.items}
@@ -3507,8 +3479,17 @@ function AssistantMessage({
     else segments.push({ kind: "steps", key: `steps-${index}`, steps: [step] });
   });
   if (segments.length === 0) return null;
+  const msgSkill = readMessageSkill(message.metadata);
+  const msgSkillInfo = msgSkill ? skillById(msgSkill) : null;
+  const MsgSkillIcon = msgSkill ? SKILL_ICON[msgSkill] : null;
   return (
     <article className={`animate-rise space-y-2.5 px-1 font-normal text-ink ${docked ? "text-[13.5px] leading-[1.52]" : "text-[14px] leading-[1.55]"}`}>
+      {msgSkillInfo && MsgSkillIcon ? (
+        <div className="flex items-center gap-1 text-[11px] font-medium text-subtle">
+          <MsgSkillIcon size={11} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+          <span>{msgSkillInfo.label}</span>
+        </div>
+      ) : null}
       {segments.map((segment) => {
         if (segment.kind === "text") return <ReplyText key={segment.key} text={segment.text} docked={docked} />;
         if (segment.kind === "thinking") return <Thinking key={segment.key} text={segment.text} live={segment.live} />;

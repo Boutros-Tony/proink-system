@@ -1,6 +1,6 @@
 import { createEmptyDesign } from "../systems/modular/patch";
 import type { DesignDocument } from "../systems/modular/schema";
-import { DEFAULT_IMAGE_MODEL, findImageModel, providerById, type Effort, type ProviderId } from "../ai/models";
+import { DEFAULT_IMAGE_MODEL, DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER, type Effort, type ProviderId } from "../ai/models";
 import { commitHistory, createHistory, redoHistory, undoHistory, type CommitOptions, type History } from "./history";
 
 const serverBooth = createEmptyDesign();
@@ -71,86 +71,39 @@ export function subscribeBooth(listener: () => void) {
 
 export type StudioSettings = { provider: ProviderId; model: string; imageModel: string };
 
-const serverSettings: StudioSettings = { provider: "openai", model: "gpt-4o", imageModel: DEFAULT_IMAGE_MODEL };
-let settings = serverSettings;
-let settingsHydrated = false;
-const settingsListeners = new Set<() => void>();
-
-// Retired ids move to the current model. Google 2.5 is gone, and the old Fable/Opus row was Opus 4.1.
-function migrateModel(model: string | null) {
-  if (!model) return model;
-  if (model === "claude-opus-4-1") return "claude-opus-5-5";
-  if (model.startsWith("gemini-2.5-pro")) return "gemini-3.5-pro";
-  if (model.startsWith("gemini-2.")) return "gemini-3.8-flash";
-  return model;
-}
-
-function hydrateSettings() {
-  if (settingsHydrated || typeof window === "undefined") return;
-  settingsHydrated = true;
-  const saved = localStorage.getItem("proink-provider");
-  const savedModel = localStorage.getItem("proink-model");
-  const savedImage = localStorage.getItem("proink-image-model");
-  if (saved !== "openai" && saved !== "anthropic" && saved !== "google") {
-    settings = { ...settings, imageModel: findImageModel(savedImage ?? "").model };
-    return;
-  }
-  settings = {
-    provider: saved,
-    model: migrateModel(savedModel) || providerById(saved)?.defaultModel || serverSettings.model,
-    imageModel: findImageModel(savedImage ?? "").model,
-  };
-}
+/** Studio is locked to Gemini 4 Neon + Nano Banana 2.1 with automatic per-skill effort. */
+const fixedSettings: StudioSettings = {
+  provider: DEFAULT_STUDIO_PROVIDER,
+  model: DEFAULT_STUDIO_MODEL,
+  imageModel: DEFAULT_IMAGE_MODEL,
+};
 
 export function getStudioSettings() {
-  hydrateSettings();
-  return settings;
+  return fixedSettings;
 }
 
 export function getServerSettings() {
-  return serverSettings;
-}
-
-export function setStudioSettings(next: StudioSettings) {
-  settings = { ...next, imageModel: findImageModel(next.imageModel).model };
-  localStorage.setItem("proink-provider", settings.provider);
-  localStorage.setItem("proink-model", settings.model);
-  localStorage.setItem("proink-image-model", settings.imageModel);
-  settingsListeners.forEach((listener) => listener());
+  return fixedSettings;
 }
 
 export function subscribeSettings(listener: () => void) {
-  settingsListeners.add(listener);
-  return () => {
-    settingsListeners.delete(listener);
-  };
+  void listener;
+  return () => {};
 }
 
-const serverEffort: Effort = "medium";
-const effortListeners = new Set<() => void>();
+const defaultEffort: Effort = "medium";
 
-function effortStorageKey(provider: string, model: string) {
-  return `proink-effort:${provider}:${model}`;
-}
-
-export function getModelEffort(provider: string, model: string): Effort {
-  if (typeof window === "undefined") return serverEffort;
-  const saved = localStorage.getItem(effortStorageKey(provider, model));
-  return saved === "low" || saved === "high" || saved === "medium" ? saved : serverEffort;
+export function getModelEffort(_provider: string, _model: string): Effort {
+  void _provider;
+  void _model;
+  return defaultEffort;
 }
 
 export function getServerEffort() {
-  return serverEffort;
-}
-
-export function setModelEffort(provider: string, model: string, effort: Effort) {
-  localStorage.setItem(effortStorageKey(provider, model), effort);
-  effortListeners.forEach((listener) => listener());
+  return defaultEffort;
 }
 
 export function subscribeEffort(listener: () => void) {
-  effortListeners.add(listener);
-  return () => {
-    effortListeners.delete(listener);
-  };
+  void listener;
+  return () => {};
 }

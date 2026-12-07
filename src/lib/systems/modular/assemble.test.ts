@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { defaultPriceBook } from "../materials";
 import { seedCatalog } from "../catalog";
 import { arrangeParts, checkAssembly } from "./assemble";
+import { partBounds } from "./geometry";
 import { placeElements } from "./elements";
 import { createEmptyDesign } from "./patch";
 import { produceDesign } from "./produce";
@@ -75,5 +76,43 @@ describe("assembly", () => {
     expect(arranged.document.assembled).toBe(true);
     const more = placeElements(arranged.document, [{ name: "Header", width: 500, height: 200, depth: 18, material: "paint" }]);
     expect(more.document.assembled).toBeUndefined();
+  });
+
+  it("clamps rotated pieces by their actual rotated bounds instead of corrupting negative unrotated corners", () => {
+    const base = placeElements(createEmptyDesign(), [
+      { name: "Shaped side", width: 799, height: 1297, depth: 10, material: "paint", outline: [[0, 0], [799, 0], [799, 1297], [0, 1200]] },
+    ]).document;
+    // Center at X = 5 (-394.5 + 399.5), Z = 505 (500 + 5), rotated 90° -> actual bounds X = 0..10, Z = 105.5..904.5.
+    const arranged = arrangeParts(base, [
+      { id: "shaped-side", x: -394.5, y: 0, z: 500, width: 799, height: 1297, depth: 10, rotation: 90 },
+    ]);
+    const placed = arranged.document.parts[0];
+    const bounds = partBounds(placed);
+    expect(bounds.minX).toBeCloseTo(0, 1);
+    expect(bounds.maxX).toBeCloseTo(10, 1);
+    expect(bounds.minY).toBeCloseTo(0, 1);
+
+    // If rotated bounds would go past X < 0, only shift enough to bring minX back to 0.
+    const pushed = arrangeParts(base, [
+      { id: "shaped-side", x: -450, y: 0, z: 500, width: 799, height: 1297, depth: 10, rotation: 90 },
+    ]);
+    const pushedBounds = partBounds(pushed.document.parts[0]);
+    expect(pushedBounds.minX).toBeCloseTo(0, 1);
+    expect(pushedBounds.maxX).toBeCloseTo(10, 1);
+  });
+
+  it("moves a front outline cleanly onto the side face when width and depth are swapped upright", () => {
+    const outline: [number, number][] = [[0, 0], [799, 0], [799, 1297], [0, 1200]];
+    const base = placeElements(createEmptyDesign(), [
+      { name: "Shaped side", width: 799, height: 1297, depth: 10, material: "paint", outline },
+    ]).document;
+    const arranged = arrangeParts(base, [
+      { id: "shaped-side", x: 0, y: 0, z: 100, width: 10, height: 1297, depth: 799 },
+    ]);
+    const placed = arranged.document.parts[0];
+    expect(placed.face).toBe("side");
+    expect(placed.outline).toEqual(outline);
+    expect([placed.width, placed.height, placed.depth]).toEqual([10, 1297, 799]);
+    expect(partBounds(placed)).toEqual({ minX: 0, maxX: 10, minY: 0, maxY: 1297, minZ: 100, maxZ: 899 });
   });
 });

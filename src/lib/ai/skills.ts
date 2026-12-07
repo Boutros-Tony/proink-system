@@ -1,6 +1,7 @@
 import type { DesignDocument } from "../systems/modular/schema";
 import { rulesSection } from "./build-rules";
 import { footRailSection, plinthSection, standStructureSection } from "./fixtures";
+import type { Effort } from "./models";
 import { signageSection } from "./signage";
 
 export const SKILL_IDS = ["pricing", "cut_list", "assemble", "check", "simulation", "assistant"] as const;
@@ -86,6 +87,18 @@ export function skillById(id: string | undefined): SkillInfo | null {
 
 export function isSkillId(value: unknown): value is SkillId {
   return typeof value === "string" && (SKILL_IDS as readonly string[]).includes(value);
+}
+
+/**
+ * Automatic thinking effort per skill (replaces manual effort picker):
+ * - Cut List & Production Check run at `high` for exact CAD reading and workshop verification.
+ * - Pricing, Assemble 3D, and Simulation run at `medium` for accurate quoting, fast 3D placement, and rich render descriptions.
+ * - Studio Assistant runs at `low` for instant database lookups.
+ */
+export function effortForSkill(skill: SkillId): Effort {
+  if (skill === "cut_list" || skill === "check") return "high";
+  if (skill === "assistant") return "low";
+  return "medium";
 }
 
 /** Map a SkillId to the Supabase studio_chats.mode column so existing DB check constraints stay valid. */

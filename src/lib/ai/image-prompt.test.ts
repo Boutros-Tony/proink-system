@@ -28,10 +28,10 @@ describe("imagePrompt", () => {
 });
 
 describe("image models", () => {
-  it("offers Google's best image models and defaults to the highest quality", () => {
+  it("defaults to Nano Banana 2.1 for studio simulations", () => {
     expect(IMAGE_MODEL_CATALOG.map((item) => item.model)).toEqual(["gemini-3-pro-image", "gemini-nano-banana-2.1"]);
-    expect(DEFAULT_IMAGE_MODEL).toBe("gemini-3-pro-image");
-    expect(findImageModel("unknown").model).toBe("gemini-3-pro-image");
+    expect(DEFAULT_IMAGE_MODEL).toBe("gemini-nano-banana-2.1");
+    expect(findImageModel("unknown").model).toBe("gemini-nano-banana-2.1");
   });
 });
 
