@@ -22,7 +22,6 @@ import {
   Group,
   Image as ImageIcon,
   LayoutTemplate,
-  Loader2,
   Lock,
   LockOpen,
   SlidersHorizontal,
@@ -42,6 +41,7 @@ import { addModelFile } from "@/lib/files/add-model";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { getStudioSettings } from "@/lib/studio/local-booth";
 import { getPriceBook, getServerPriceBook, subscribePriceBook } from "@/lib/studio/price-book";
+import { BrandMark } from "@/components/workspace/brand";
 import { ColorField } from "@/components/workspace/color-field";
 import { NumberField } from "@/components/workspace/fields";
 import { ImagesEditor } from "@/components/workspace/image-section";
@@ -360,7 +360,7 @@ function ImportFile({ busy, onFile, wide = false, compact = false }: { busy: boo
       aria-label="Import a 3D file"
       title="Import a glTF, OBJ, or STL file"
     >
-      {busy ? <Loader2 size={compact ? 15 : 16} className="animate-spin" aria-hidden="true" /> : <Upload size={compact ? 15 : 16} strokeWidth={1.9} aria-hidden="true" />}
+      {busy ? <BrandMark size={compact ? 15 : 16} spinning /> : <Upload size={compact ? 15 : 16} strokeWidth={1.9} aria-hidden="true" />}
       {compact ? null : "Import 3D file"}
       <input
         type="file"
@@ -666,7 +666,7 @@ function Layers({
         <div className="border-b border-accent-line bg-accent-soft/60 px-2 py-1.5">
           <p className="text-[11px] leading-4 text-accent">{unlabeled} {unlabeled === 1 ? "piece has" : "pieces have"} no material.</p>
           <button type="button" onClick={onSuggest} disabled={suggesting} className="mt-1 flex h-6 items-center gap-1 rounded bg-accent px-2 text-[11px] font-medium text-on-accent disabled:opacity-50">
-            {suggesting ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Sparkles size={12} strokeWidth={2.25} aria-hidden="true" />}
+            {suggesting ? <BrandMark size={13} spinning onAccent /> : <Sparkles size={12} strokeWidth={2.25} aria-hidden="true" />}
             Suggest
           </button>
         </div>

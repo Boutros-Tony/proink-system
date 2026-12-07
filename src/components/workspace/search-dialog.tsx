@@ -8,7 +8,6 @@ import {
   CornerDownLeft,
   ExternalLink,
   FileText,
-  Loader2,
   MessageSquare,
   MessageSquarePlus,
   Search,
@@ -17,6 +16,7 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BrandMark } from "@/components/workspace/brand";
 import type { ChatClient } from "@/components/workspace/client-picker";
 import type { StudioModalId } from "@/components/workspace/studio-modal";
 import { formatCents } from "@/lib/format";
@@ -532,7 +532,7 @@ export function SearchDialog({
           />
 
           {loading ? (
-            <Loader2 size={14} className="shrink-0 animate-spin text-subtle" aria-label="Searching" />
+            <BrandMark size={15} spinning label="Searching" />
           ) : query ? (
             <button
               type="button"
@@ -799,7 +799,7 @@ export function SearchDialog({
                                 className="flex items-center gap-1 rounded-md border border-line bg-panel px-1.5 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:border-line-strong hover:text-ink"
                               >
                                 {openingPdf ? (
-                                  <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                                  <BrandMark size={12} spinning />
                                 ) : (
                                   <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
                                 )}

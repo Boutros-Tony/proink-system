@@ -1,8 +1,9 @@
 "use client";
 
-import { Check, Eye, EyeOff, KeyRound, Loader2, Mail, UserRound } from "lucide-react";
+import { Check, Eye, EyeOff, KeyRound, Mail, UserRound } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { BrandMark } from "@/components/workspace/brand";
 import { createClient } from "@/lib/supabase/client";
 
 type AccountSettingsProps = {
@@ -374,7 +375,7 @@ export function AccountSettings({ userId, initialDisplayName, initialEmail, init
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
               <StatusNotice status={nameStatus} />
               <button type="submit" disabled={savingName || !nameChanged} className="btn btn-primary">
-                {savingName ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : null}
+                {savingName ? <BrandMark size={15} spinning onAccent /> : null}
                 {savingName ? "Saving…" : "Save name"}
               </button>
             </div>
@@ -423,7 +424,7 @@ export function AccountSettings({ userId, initialDisplayName, initialEmail, init
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
               <StatusNotice status={emailStatus} />
               <button type="submit" disabled={savingEmail || !emailChanged} className="btn btn-primary">
-                {savingEmail ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : null}
+                {savingEmail ? <BrandMark size={15} spinning onAccent /> : null}
                 {savingEmail ? "Updating…" : "Update email"}
               </button>
             </div>
@@ -492,7 +493,7 @@ export function AccountSettings({ userId, initialDisplayName, initialEmail, init
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
               <StatusNotice status={passwordStatus} />
               <button type="submit" disabled={savingPassword || !passwordReady} className="btn btn-primary">
-                {savingPassword ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : null}
+                {savingPassword ? <BrandMark size={15} spinning onAccent /> : null}
                 {savingPassword ? "Updating…" : "Update password"}
               </button>
             </div>

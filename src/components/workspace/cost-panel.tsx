@@ -17,7 +17,6 @@ import {
   Layers,
   LayoutGrid,
   Lightbulb,
-  Loader2,
   Monitor,
   Package,
   Paintbrush,
@@ -33,6 +32,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { BrandMark } from "@/components/workspace/brand";
 import { QuoteSections } from "@/components/workspace/quote-sections";
 import { dataRefs, type DataRef } from "@/lib/ai/cost-review";
 import { formatCents, formatQuantity } from "@/lib/format";
@@ -695,7 +695,7 @@ export function CostPanel({
                 Preview
               </button>
               <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-primary h-8.5 px-3.5 text-xs">
-                {downloading ? <Loader2 size={13.5} className="animate-spin" aria-hidden="true" /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
+                {downloading ? <BrandMark size={14} spinning onAccent /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
                 {downloading ? "Preparing…" : "PDF"}
               </button>
             </div>

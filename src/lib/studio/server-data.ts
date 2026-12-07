@@ -67,16 +67,22 @@ export async function loadShopPriceBook(existingGate?: StudioGate): Promise<Pric
   });
 }
 
-/** Keep the job's design and its own price edits. Returns false when the job is not one this user can write. */
+/** Keep the job's design and its own price edits. Returns null when the job is not one this user can write. */
 export async function saveProjectWork(projectId: string, document: unknown, costing: unknown, existingGate?: StudioGate) {
   const gate = existingGate ?? (await requireStudio());
-  if (!gate) return false;
+  if (!gate) return null;
   const { data, error } = await gate.supabase
     .from("studio_projects")
     .update({ document, costing: readCosting(costing), updated_at: new Date().toISOString() })
     .eq("id", projectId)
-    .select("id");
-  return !error && (data?.length ?? 0) > 0;
+    .select("id, client_id, client_name");
+  const row = !error && data?.[0] ? data[0] : null;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    clientId: typeof row.client_id === "string" ? row.client_id : null,
+    clientName: typeof row.client_name === "string" ? row.client_name : "",
+  };
 }
 
 export type StudioGate = NonNullable<Awaited<ReturnType<typeof requireStudio>>>;

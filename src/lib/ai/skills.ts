@@ -3,10 +3,10 @@ import { rulesSection } from "./build-rules";
 import { footRailSection, plinthSection, standStructureSection } from "./fixtures";
 import { signageSection } from "./signage";
 
-export const SKILL_IDS = ["pricing", "cut_list", "assemble", "check", "simulation"] as const;
+export const SKILL_IDS = ["pricing", "cut_list", "assemble", "check", "simulation", "assistant"] as const;
 export type SkillId = (typeof SKILL_IDS)[number];
 
-export type SkillPhase = "quote" | "engineering";
+export type SkillPhase = "quote" | "engineering" | "studio";
 
 export type SkillInfo = {
   id: SkillId;
@@ -69,6 +69,15 @@ export const SKILLS: readonly SkillInfo[] = [
     emptyHint: "Engineering 3 · Production Check inspects the assembled stand before Technical PDF & DXF export.",
     step: 3,
   },
+  {
+    id: "assistant",
+    phase: "studio",
+    label: "Studio Assistant",
+    shortLabel: "Assistant",
+    detail: "Look up clients, phone numbers, spot sizes, old chats, and past mistakes.",
+    placeholder: "Ask about a client's phone or spot sizes, search old chats, or review past mistakes.",
+    emptyHint: "Studio Assistant · Live access to clients, locations, contacts, old chats, quotations, and learned lessons.",
+  },
 ] as const;
 
 export function skillById(id: string | undefined): SkillInfo | null {
@@ -81,7 +90,7 @@ export function isSkillId(value: unknown): value is SkillId {
 
 /** Map a SkillId to the Supabase studio_chats.mode column so existing DB check constraints stay valid. */
 export function storedModeForSkill(skill: SkillId): "quote" | "design" | "image" {
-  if (skill === "pricing") return "quote";
+  if (skill === "pricing" || skill === "assistant") return "quote";
   if (skill === "simulation") return "image";
   return "design";
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Loader2, Ruler, Sparkles, Truck } from "lucide-react";
+import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Ruler, Sparkles, Truck } from "lucide-react";
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ImageRegion } from "@/lib/ai/image-edit";
 import { BrandMark } from "@/components/workspace/brand";
@@ -199,7 +199,7 @@ export function QuotePreview({
           onClick={onDownload}
           className="btn btn-primary px-3.5 py-2 text-xs"
         >
-          {pending ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
+          {pending ? <BrandMark size={15} spinning onAccent /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           {pending ? "Preparing PDF…" : "Download PDF"}
         </button>
       </PreviewBar>
@@ -525,7 +525,7 @@ export function DrawingsPreview({
           title={blocked ? blockedHint : hasBoards ? "Cut files for the CNC or laser, one per material" : "Nothing in this stand is cut from board"}
           className="btn btn-secondary px-3 py-2 text-xs"
         >
-          {pending === "dxf" ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
+          {pending === "dxf" ? <BrandMark size={15} spinning /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           CNC files (DXF)
         </button>
         <button
@@ -535,7 +535,7 @@ export function DrawingsPreview({
           onClick={onDownload}
           className="btn btn-primary px-3.5 py-2 text-xs"
         >
-          {pending === "pdf" ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
+          {pending === "pdf" ? <BrandMark size={15} spinning onAccent /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
           {pending === "pdf" ? "Preparing PDF…" : "Download PDF"}
         </button>
       </PreviewBar>

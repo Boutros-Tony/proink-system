@@ -2,10 +2,10 @@
 
 import {
   BookOpen,
+  Brain,
   ChevronsUpDown,
   FileClock,
   Gauge,
-  Loader2,
   LogOut,
   SunMoon,
   UserRound,
@@ -15,6 +15,7 @@ import {
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { BrandMark } from "@/components/workspace/brand";
 import type { StudioModalId } from "@/components/workspace/studio-modal";
 import { ThemeToggle } from "@/components/workspace/theme-toggle";
 import { createClient } from "@/lib/supabase/client";
@@ -29,6 +30,7 @@ const MENU_LINKS: NavModalItem[] = [
   { id: "account", label: "Account", Icon: UserRound },
   { id: "materials", label: "Price book", Icon: BookOpen },
   { id: "clients", label: "Clients", Icon: Users },
+  { id: "lessons", label: "Agent memory", Icon: Brain },
   { id: "past-quotes", label: "Past quotes", Icon: FileClock },
   { id: "usage", label: "Usage", Icon: Gauge },
 ];
@@ -236,7 +238,7 @@ export function ProfileMenu({
                 className="flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-ink/85 transition-colors hover:bg-danger-soft hover:text-danger disabled:opacity-50"
               >
                 {signingOut ? (
-                  <Loader2 size={15} className="shrink-0 animate-spin" aria-hidden="true" />
+                  <BrandMark size={15} spinning />
                 ) : (
                   <LogOut size={15} strokeWidth={1.9} aria-hidden="true" className="shrink-0 text-muted" />
                 )}

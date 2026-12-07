@@ -7,6 +7,7 @@ import {
   Aperture,
   ArrowRight,
   ArrowUp,
+  BookOpen,
   Box,
   Brain,
   Check,
@@ -142,7 +143,7 @@ export type ChatMode = "design" | "quote" | "image";
 
 /** Legacy mode string sent alongside `skill` for backward compatibility. */
 function sentLegacyMode(skill: SkillId): "price" | "quote" | "image" {
-  if (skill === "pricing") return "price";
+  if (skill === "pricing" || skill === "assistant") return "price";
   if (skill === "simulation") return "image";
   return "quote";
 }
@@ -160,6 +161,8 @@ function defaultAttachmentPrompt(skill: SkillId): string {
       return "Run the production check on the stand and ask me about any findings to decide.";
     case "simulation":
       return "Generate a photoreal stand simulation based on the attached reference.";
+    case "assistant":
+      return "Check the attached file and tell me how it relates to our clients or past chats.";
   }
 }
 
@@ -2032,12 +2035,14 @@ const SKILL_ICON: Record<SkillId, typeof Receipt> = {
   cut_list: Scissors,
   assemble: Box,
   check: ListChecks,
+  assistant: BookOpen,
 };
 
 function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; onChange: (skill: SkillId) => void; imageKeyMissing: boolean }) {
   const close = useCloseMenu();
   const quotePhase = SKILLS.filter((item) => item.phase === "quote");
   const engineeringPhase = SKILLS.filter((item) => item.phase === "engineering");
+  const studioPhase = SKILLS.filter((item) => item.phase === "studio");
   const renderOption = (option: (typeof SKILLS)[number]) => {
     const selected = skill === option.id;
     const isSimMissing = option.id === "simulation" && imageKeyMissing;
@@ -2079,6 +2084,13 @@ function SkillChoices({ skill, onChange, imageKeyMissing }: { skill: SkillId; on
       <div className="my-2 h-px bg-line" />
       <p className="eyebrow px-2.5 pt-0.5 pb-1.5">Workshop engineering</p>
       <div className="space-y-0.5">{engineeringPhase.map(renderOption)}</div>
+      {studioPhase.length > 0 ? (
+        <>
+          <div className="my-2 h-px bg-line" />
+          <p className="eyebrow px-2.5 pt-0.5 pb-1.5">Studio database</p>
+          <div className="space-y-0.5">{studioPhase.map(renderOption)}</div>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -2274,6 +2286,11 @@ function emptyChatGreeting(input: { skill: SkillId; userName?: string; seed: num
       name ? `Ready for the foreman check, ${name}?` : "Ready for the foreman check?",
       name ? `Let's inspect the build, ${name}.` : "Let's inspect the build.",
       name ? `Double-checking before the cut, ${name}?` : "Double-checking before the cut?",
+    ],
+    assistant: [
+      name ? `Need a client number or spot size, ${name}?` : "Need a client number or spot size?",
+      name ? `Which client or past job should I check, ${name}?` : "Which client or past job should I check?",
+      name ? `Ask me about any client, location, or old chat, ${name}.` : "Ask me about any client, location, or old chat.",
     ],
   };
 
@@ -2964,7 +2981,9 @@ export function ChatConversation({
                       ? "Adjust how pieces sit in 3D, or re-run assembly…"
                       : chat.skill === "check"
                         ? "Ask the foreman to re-check or focus on a detail…"
-                        : "Add or adjust elements, sizes, materials, or costs. @ to mention a piece"
+                        : chat.skill === "assistant"
+                          ? "Ask about a client's phone, location, sizes, old chats, or past mistakes…"
+                          : "Add or adjust elements, sizes, materials, or costs. @ to mention a piece"
           }
           aria-describedby="composer-hint"
           className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-[1.5] font-normal text-ink outline-none placeholder:text-subtle"
@@ -3328,6 +3347,10 @@ const WORKING_LABEL: Record<string, string> = {
   groupSections: "Building the quotation…",
   nameItems: "Renaming items…",
   generateStandImage: "Generating the simulation…",
+  lookupClient: "Looking up client in database…",
+  searchPastChats: "Searching past chats…",
+  readPastChat: "Reading past chat…",
+  saveLesson: "Saving lesson to studio memory…",
 };
 
 /** If nothing new arrives for this long, the user is reminded they can stop. */
@@ -3397,6 +3420,36 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
     const input = part.input as { name?: unknown } | undefined;
     const material = typeof input?.name === "string" && input.name.trim() ? input.name.trim() : "new sheet";
     return { label: `Material added by estimate · ${material}`, state: "done" };
+  }
+  if (name === "lookupClient") {
+    const raw = part.output as { clients?: Array<{ name?: string }> } | undefined;
+    const count = Array.isArray(raw?.clients) ? raw.clients.length : 0;
+    const label =
+      count === 1 && raw?.clients?.[0]?.name
+        ? `Checked client · ${raw.clients[0].name}`
+        : count > 1
+          ? `Checked ${count} clients`
+          : "Checked clients database";
+    return { label, state: "done" };
+  }
+  if (name === "searchPastChats") {
+    const raw = part.output as { chats?: unknown[]; quotations?: unknown[] } | undefined;
+    const chatCount = Array.isArray(raw?.chats) ? raw.chats.length : 0;
+    const quoteCount = Array.isArray(raw?.quotations) ? raw.quotations.length : 0;
+    const bits = [
+      chatCount > 0 ? plural(chatCount, "past chat") : "",
+      quoteCount > 0 ? plural(quoteCount, "quotation") : "",
+    ].filter(Boolean);
+    return { label: bits.length ? `Found ${bits.join(" · ")}` : "Searched past chats", state: "done" };
+  }
+  if (name === "readPastChat") {
+    const raw = part.output as { title?: string } | undefined;
+    return { label: raw?.title ? `Read past chat · ${raw.title}` : "Read past chat", state: "done" };
+  }
+  if (name === "saveLesson") {
+    const raw = part.output as { duplicate?: boolean; lesson?: { scope?: string; clientName?: string } } | undefined;
+    const scopeLabel = raw?.lesson?.scope === "client" && raw.lesson.clientName ? raw.lesson.clientName : "shop memory";
+    return { label: raw?.duplicate ? `Already in ${scopeLabel}` : `Saved lesson to ${scopeLabel}`, state: "done" };
   }
   const labels = DOCUMENT_TOOLS[name];
   if (!labels) return null;

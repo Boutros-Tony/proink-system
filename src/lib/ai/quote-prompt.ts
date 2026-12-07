@@ -5,6 +5,13 @@ import { flatPiece } from "../systems/modular/geometry";
 import { rolledFromSheet, roundNote, tubeLength } from "../systems/modular/round";
 import type { DesignDocument } from "../systems/modular/schema";
 import { templateCatalog } from "../systems/templates";
+import {
+  formatClientContext,
+  formatLessonsSection,
+  STUDIO_LOOKUP_GUIDANCE,
+  type ClientProfile,
+  type StudioLesson,
+} from "../studio/memory";
 import type { DataRef } from "./cost-review";
 import { workshopKnowledgeSection } from "./skills";
 
@@ -88,11 +95,17 @@ export function quotePrompt(input: {
   image?: boolean;
   /** Staged Cut List skill: build elements, boards, and costs only — assembly and production check run as separate next steps. */
   staged?: boolean;
+  /** Assigned client details (contacts + saved location sizes) when linked to a client. */
+  client?: ClientProfile | null;
+  /** Active shop-wide and client-specific lessons learned from past chats. */
+  lessons?: StudioLesson[];
 }) {
   const { document, book, refs, costed, staged = false } = input;
   const elements = elementLines(document, book);
   const covered = costed.lines.slice(0, 80).map((line) => `- key ${line.key} · ${line.description} · ${line.quantity} ${line.unit} × ${dollars(line.unitCostCents)} = ${dollars(line.totalCents)}${line.excluded ? " [left out]" : ""}`);
   const data = refs.map((item) => `${item.ref} | ${item.name} | ${item.group} | per ${item.unit} | ${dollars(item.unitCents)}`);
+  const clientBlock = formatClientContext(input.client ?? null);
+  const lessonsBlock = formatLessonsSection(input.lessons ?? [], input.client?.name);
 
   const booth = document.walls.some((wall) => wall.bays.length > 0)
     ? `Modular booth frame, ${mm(document.envelope.width)} × ${mm(document.envelope.depth)} × ${mm(document.envelope.height)} mm. The engine prices this frame itself.`
@@ -167,6 +180,8 @@ ${data.join("\n")}
 </shop-prices>
 ${input.hasFiles ? "" : "No file is attached. Work from the conversation, and ask for what is missing."}
 </background-data>
+${clientBlock ? `\n${clientBlock}\n` : ""}${lessonsBlock ? `\n${lessonsBlock}\n` : ""}
+${STUDIO_LOOKUP_GUIDANCE}
 
 ${workshopKnowledgeSection({ document, jobText: input.jobText })}
 <conversation-history>

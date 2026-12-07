@@ -1,9 +1,10 @@
 "use client";
 
-import { ArrowLeft, Boxes, FileClock, Gauge, HardDrive, Loader2, LogOut, UserRound, Users, type LucideIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, Boxes, FileClock, Gauge, HardDrive, LogOut, UserRound, Users, type LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import { BrandMark } from "@/components/workspace/brand";
 import { ThemeToggle } from "@/components/workspace/theme-toggle";
 import { loadShop, startCloudSync } from "@/lib/studio/cloud";
 import { createClient } from "@/lib/supabase/client";
@@ -16,6 +17,7 @@ const SECTIONS: Section[] = [
   { href: "/settings/usage", label: "Usage", detail: "Credits left on each model", Icon: Gauge },
   { href: "/settings/materials", label: "Price book", detail: "Boards, items, and prices", Icon: Boxes },
   { href: "/settings/clients", label: "Clients", detail: "Who you build stands for", Icon: Users },
+  { href: "/settings/lessons", label: "Agent memory", detail: "Lessons learned from old chats", Icon: BookOpen },
   { href: "/settings/past-quotes", label: "Past quotes", detail: "Proformas from the mailbox", Icon: FileClock },
 ];
 
@@ -96,7 +98,7 @@ export function SettingsShell({ children }: { children: ReactNode }) {
           children
         ) : (
           <div className="flex h-full items-center justify-center gap-3 text-sm text-muted" aria-busy="true">
-            <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+            <BrandMark size={18} spinning />
             Loading…
           </div>
         )}

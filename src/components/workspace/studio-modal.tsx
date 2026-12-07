@@ -1,15 +1,17 @@
 "use client";
 
-import { BookOpen, FileClock, Gauge, Loader2, UserRound, Users, X, type LucideIcon } from "lucide-react";
+import { BookOpen, Brain, FileClock, Gauge, UserRound, Users, X, type LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AccountSettings } from "@/components/settings/account-settings";
 import { ClientsSettings } from "@/components/settings/clients-settings";
+import { LessonsSettings } from "@/components/settings/lessons-settings";
 import { MaterialsSettings } from "@/components/settings/materials-settings";
 import { PastQuotesSettings } from "@/components/settings/past-quotes-settings";
 import { UsageSettings } from "@/components/settings/usage-settings";
+import { BrandMark } from "@/components/workspace/brand";
 import type { PastQuote } from "@/lib/archive/past-quotes";
 
-export type StudioModalId = "account" | "materials" | "clients" | "past-quotes" | "usage";
+export type StudioModalId = "account" | "materials" | "clients" | "lessons" | "past-quotes" | "usage";
 
 export type StudioUserAccount = {
   userId: string;
@@ -44,6 +46,12 @@ const MODAL_CONFIG: Record<StudioModalId, ModalConfig> = {
     subtitle: "Companies, contacts, and stand locations",
     Icon: Users,
     widthClass: "max-w-[820px]",
+  },
+  lessons: {
+    title: "Agent memory",
+    subtitle: "Workshop lessons and client rules learned from old chats",
+    Icon: Brain,
+    widthClass: "max-w-[860px]",
   },
   "past-quotes": {
     title: "Past quotes",
@@ -89,7 +97,7 @@ function PastQuotesBody() {
   if (state.status === "loading") {
     return (
       <div className="flex items-center justify-center gap-2 py-20 text-xs text-muted">
-        <Loader2 size={15} className="animate-spin text-accent" aria-hidden="true" />
+        <BrandMark size={16} spinning />
         <span>Loading past quotes…</span>
       </div>
     );
@@ -189,6 +197,7 @@ export function StudioModal({
               }
             />
           ) : null}
+          {modal === "lessons" ? <LessonsSettings embedded /> : null}
           {modal === "usage" ? <UsageSettings embedded /> : null}
           {modal === "past-quotes" ? <PastQuotesBody /> : null}
           {modal === "account" && account ? (

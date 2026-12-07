@@ -1,7 +1,8 @@
 "use client";
 
-import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
+import { CheckCircle2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
+import { BrandMark } from "@/components/workspace/brand";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { getModelEffort, getStudioSettings } from "@/lib/studio/local-booth";
 import { acceptFinding, reviewState } from "@/lib/systems/modular/review";
@@ -117,7 +118,7 @@ export function CheckPanel({
           on ? "border-success/30 bg-success-soft text-success" : "border-line bg-panel text-subtle hover:border-success/30 hover:bg-success-soft hover:text-success"
         }`}
       >
-        {loading ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <CedarIcon size={14} />}
+        {loading ? <BrandMark size={14} spinning /> : <CedarIcon size={14} />}
       </button>
     );
   }
@@ -161,7 +162,7 @@ export function CheckPanel({
     <div>
       <div className="border-b border-line px-4 py-4">
         <button type="button" onClick={() => void runCheck()} disabled={running || blockedReason !== ""} className="btn btn-secondary w-full py-2 text-xs">
-          {running ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : null}
+          {running ? <BrandMark size={14} spinning /> : null}
           Run production check
         </button>
         {blockedReason && !running ? <p className="mt-2 text-xs text-muted">{blockedReason}</p> : null}

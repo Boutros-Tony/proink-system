@@ -1,5 +1,12 @@
 import { roundNote, tubeLength } from "../systems/modular/round";
 import type { DesignDocument } from "../systems/modular/schema";
+import {
+  formatClientContext,
+  formatLessonsSection,
+  STUDIO_LOOKUP_GUIDANCE,
+  type ClientProfile,
+  type StudioLesson,
+} from "../studio/memory";
 import { rulesSection } from "./build-rules";
 import { regionLine, type ImageRegion } from "./image-edit";
 
@@ -65,7 +72,12 @@ function jobLines(document: DesignDocument) {
   return [booth, ...lines].filter(Boolean).join("\n");
 }
 
-export function imagePrompt(document: DesignDocument) {
+export function imagePrompt(
+  document: DesignDocument,
+  extra?: { client?: ClientProfile | null; lessons?: StudioLesson[] },
+) {
+  const clientBlock = formatClientContext(extra?.client ?? null);
+  const lessonsBlock = formatLessonsSection(extra?.lessons ?? [], extra?.client?.name);
   return `<task-context>
 You are the visualization designer at a stand-building workshop, working in IMAGE MODE. You produce one photoreal simulation of the stand, the same kind of picture the studio Render view makes. You do not price the job and you do not edit the 3D model.
 </task-context>
@@ -93,6 +105,8 @@ Pieces already in this job. When this list is not empty, the picture is of these
 ${jobLines(document)}
 </job>
 </background-data>
+${clientBlock ? `\n${clientBlock}\n` : ""}${lessonsBlock ? `\n${lessonsBlock}\n` : ""}
+${STUDIO_LOOKUP_GUIDANCE}
 
 ${rulesSection()}
 

@@ -16,7 +16,6 @@ import {
   LayoutTemplate,
   Lightbulb,
   ListChecks,
-  Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -1222,7 +1221,7 @@ function Workspace({
 
                         {loadState.meshesLoading ? (
                           <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-line bg-panel/92 px-2.5 py-1.5 text-[11px] font-medium text-muted shadow-soft backdrop-blur-md">
-                            <Loader2 size={12} className="animate-spin text-accent" aria-hidden="true" />
+                            <BrandMark size={13} spinning />
                             Loading 3D meshes…
                           </div>
                         ) : null}
@@ -1457,8 +1456,8 @@ function Workspace({
                       <div className="mx-1.5 my-1 h-px bg-line" aria-hidden="true" />
                     )}
                     <RailTabButton
-                      icon={(loadState.workLoading || !prodIsCurrent) && (chat.activeHasPrice || isPriced) ? Loader2 : Receipt}
-                      spin={(loadState.workLoading || !prodIsCurrent) && (chat.activeHasPrice || isPriced)}
+                      icon={Receipt}
+                      brandSpin={(loadState.workLoading || !prodIsCurrent) && (chat.activeHasPrice || isPriced)}
                       label="Price"
                       badge={!loadState.workLoading && prodIsCurrent && isPriced ? String(costed.lines.length) : undefined}
                       active={activeTab === "price"}
@@ -1467,8 +1466,8 @@ function Workspace({
                       onClick={() => toggleTab("price")}
                     />
                     <RailTabButton
-                      icon={filePending === "quote" ? Loader2 : FileText}
-                      spin={filePending === "quote"}
+                      icon={FileText}
+                      brandSpin={filePending === "quote"}
                       label="Quotation"
                       tone={blocked ? "danger" : undefined}
                       badge={blocked ? "!" : undefined}
@@ -1479,9 +1478,8 @@ function Workspace({
                       onClick={() => (activeTab === "quote" ? backToChat() : openQuote())}
                     />
                     <RailTabButton
-                      icon={loadState.simulationLoading || (loadState.workLoading && chat.activeHasSimulation) ? Loader2 : Aperture}
-                      spin={loadState.simulationLoading || (loadState.workLoading && chat.activeHasSimulation)}
-                      brandSpin={generating}
+                      icon={Aperture}
+                      brandSpin={generating || loadState.simulationLoading || (loadState.workLoading && chat.activeHasSimulation)}
                       label="Simulation"
                       badge={generating ? "…" : hasSimulation ? "Ready" : undefined}
                       active={activeTab === "simulation"}
@@ -1501,8 +1499,8 @@ function Workspace({
                       <div className="mx-1.5 my-1 h-px bg-line" aria-hidden="true" />
                     )}
                     <RailTabButton
-                      icon={(loadState.workLoading && chat.activePartCount > 0) || loadState.meshesLoading ? Loader2 : Box}
-                      spin={(loadState.workLoading && chat.activePartCount > 0) || loadState.meshesLoading}
+                      icon={Box}
+                      brandSpin={(loadState.workLoading && chat.activePartCount > 0) || loadState.meshesLoading}
                       label="3D & Edit"
                       badge={
                         document.parts.length > 0
@@ -1820,10 +1818,10 @@ function RailTabButton({
       {active ? (
         <span className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-r-full bg-accent" aria-hidden="true" />
       ) : null}
-      {brandSpin ? (
+      {brandSpin || spin ? (
         <BrandMark size={15} spinning />
       ) : (
-        <Icon size={15} strokeWidth={1.9} aria-hidden="true" className={`shrink-0 ${spin ? "animate-spin" : ""} ${active ? "text-accent" : "text-muted"}`} />
+        <Icon size={15} strokeWidth={1.9} aria-hidden="true" className={`shrink-0 ${active ? "text-accent" : "text-muted"}`} />
       )}
       {!compact ? <span className="min-w-0 flex-1 truncate text-left">{label}</span> : null}
       {!compact && badge ? (

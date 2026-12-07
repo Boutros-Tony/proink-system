@@ -1,6 +1,7 @@
 import type { PriceBook } from "../systems/materials";
 import { partBounds } from "../systems/modular/geometry";
 import type { DesignDocument, ScenePart } from "../systems/modular/schema";
+import { formatClientContext, formatLessonsSection, type ClientProfile, type StudioLesson } from "../studio/memory";
 
 /**
  * The production check: a second look at the finished job by someone whose only task is to find what will
@@ -97,6 +98,9 @@ export function inspectBrief(input: {
   views: boolean;
   /** The client's file is attached after this text. */
   file: boolean;
+  /** Optional assigned client profile (locations/sizes) and learned lessons from past mistakes. */
+  client?: ClientProfile | null;
+  lessons?: StudioLesson[];
 }) {
   const { document, book } = input;
   const assembled = document.assembled === true;
@@ -105,6 +109,8 @@ export function inspectBrief(input: {
   const stock = book.items.filter((item) => item.group === "hardware" || item.group === "lighting" || item.group === "electrical").map((item) => `- ${item.name}`);
   const boards = [...new Set(book.materials.map((material) => material.name))];
   const booth = document.walls.some((wall) => wall.bays.length > 0);
+  const clientBlock = formatClientContext(input.client ?? null);
+  const lessonsBlock = formatLessonsSection(input.lessons ?? [], input.client?.name);
 
   return [
     "JOB BRIEF (the user's own words and answers)",
@@ -131,6 +137,8 @@ export function inspectBrief(input: {
     ...(stock.length ? stock : ["- none listed"]),
     "",
     `Boards and sheets the shop keeps: ${boards.join(", ") || "none listed"}.`,
+    clientBlock ? `\n${clientBlock}` : "",
+    lessonsBlock ? `\n${lessonsBlock}` : "",
   ]
     .filter((line, index, all) => line !== "" || all[index - 1] !== "")
     .join("\n");

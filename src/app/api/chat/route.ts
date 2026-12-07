@@ -18,11 +18,13 @@ import { dataRefs, equipmentSuggestions, resolveSuggestions } from "@/lib/ai/cos
 import { editFromMessages } from "@/lib/ai/image-edit";
 import { generateStandSimulation, resolveImageModel } from "@/lib/ai/generate-stand-image";
 import { IMAGE_TOOLS, imagePrompt, SIMULATION_TOOLS } from "@/lib/ai/image-prompt";
+import { ASSISTANT_TOOLS, assistantPrompt } from "@/lib/ai/assistant-prompt";
 import { briefInspection } from "@/lib/ai/brief-inspection";
 import { CHECK_TOOLS, checkPrompt } from "@/lib/ai/check-prompt";
 import { createChatLog, readStepCount } from "@/lib/ai/chat-timing";
 import { inspectionFiles, jobBrief } from "@/lib/ai/job-brief";
 import { inspectStand } from "@/lib/ai/inspect";
+import { extractLessonsFromChat, hasCorrectionSignal } from "@/lib/ai/learn-lessons";
 import { createToolGate, runGated, type GateMode } from "@/lib/ai/tool-gate";
 import { briefPriceBoards, priceBoardPieces, rememberItem } from "@/lib/ai/price-boards";
 import { PRICE_TOOLS, pricePrompt } from "@/lib/ai/price-prompt";
@@ -33,6 +35,17 @@ import { EFFORTS, resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { addExtras, applyCostEdits, applyCosting, dropCutExtras, extraKey, isCutExtraKey, readCosting, replaceCutExtras, type CostEdit, type ExtraLine } from "@/lib/systems/costing";
 import { applyPriceBook } from "@/lib/systems/materials";
+import {
+  LESSON_CATEGORIES,
+  LESSON_SCOPES,
+  loadActiveClientContext,
+  loadRelevantLessons,
+  lookupClients,
+  readPastChat,
+  saveLessonRecord,
+  searchPastChats,
+  STUDIO_MEMORY_TOOLS,
+} from "@/lib/studio/memory";
 import { chatRun, expandStoredFiles, loadProjectSimulation, loadShopPriceBook, loadStoredChatMessages, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
 import { rehydrateProviderMetadata } from "@/lib/studio/transcript";
 import { changeReport, describePart } from "@/lib/systems/modular/change-report";
@@ -494,13 +507,21 @@ export async function POST(request: Request) {
           ? "pricing"
           : "cut_list";
   const assembleMode = skill === "assemble";
+  const assistantMode = skill === "assistant";
   const imageMode = skill === "simulation";
   const priceMode = skill === "pricing";
   const checkMode = skill === "check";
   const buildMode = skill === "cut_list";
   // Simulation skill (or image edits) needs the Google image key.
   const imageReady = !("error" in resolveImageModel(body.imageModel ?? ""));
-  const pastQuotes = (buildMode || priceMode) && pastQuotesAvailable();
+  const pastQuotes = (buildMode || priceMode || assistantMode) && pastQuotesAvailable();
+  // Load active client context & learned lessons in parallel alongside stored file expansion (skipped in pure 3D assembly).
+  const [activeClient, activeLessons] = assembleMode
+    ? [null, []]
+    : await Promise.all([
+        loadActiveClientContext(gate, savedWork),
+        loadRelevantLessons(gate, { skill, clientId: savedWork.clientId, clientName: savedWork.clientName }),
+      ]);
   // Restore server-held provider metadata (e.g. Gemini thoughtSignature) stripped from slim UI loads.
   const incomingMessages = rehydrateProviderMetadata(storedChatMessages, body.messages ?? []);
   // Links are read back here. The chat row keeps the slim sb:// messages in originalMessages.
@@ -582,6 +603,8 @@ export async function POST(request: Request) {
       pictures: pictureList(pictures),
       image: false,
       staged: true,
+      client: activeClient,
+      lessons: activeLessons,
     });
     return blenderMode ? `${prompt}\n\n${BLENDER_SECTION}` : prompt;
   }
@@ -600,6 +623,8 @@ export async function POST(request: Request) {
       pastQuotes,
       jobText: userJobText(),
       pictures: pictureList(pictures),
+      client: activeClient,
+      lessons: activeLessons,
     });
   }
 
@@ -612,6 +637,16 @@ export async function POST(request: Request) {
       costed,
       sourceKind,
       pictures: pictureList(pictures),
+      client: activeClient,
+      lessons: activeLessons,
+    });
+  }
+
+  function assistantSystem() {
+    return assistantPrompt({
+      client: activeClient,
+      lessons: activeLessons,
+      pastQuotes,
     });
   }
 
@@ -886,6 +921,99 @@ export async function POST(request: Request) {
         execute: async ({ query }) => {
           const jobs = searchPastJobs(query);
           return jobs.length > 0 ? { jobs } : { jobs, note: "No similar past job." };
+        },
+      }),
+      lookupClient: tool({
+        description:
+          "Look up clients in the studio database. Searches by client name, contact name, phone number, email, or location/spot name. Pass an empty string to list all clients. Returns each matched client's contacts (name, role, phone, email), saved locations with spot sizes (width/height/depth in mm), recent chats, and issued quotations.",
+        inputSchema: z.object({
+          query: z.string().max(160).default("").describe("Client name, contact name, phone, email, or location/place. Empty string lists all clients."),
+          clientId: z.string().max(80).optional().describe("Optional exact client UUID if already known."),
+        }),
+        execute: async ({ query, clientId }) => {
+          const found = await lookupClients(gate, { query, clientId });
+          if (found.clients.length === 0) {
+            return {
+              totalClients: found.totalClients,
+              clients: [],
+              note: found.totalClients === 0 ? "No clients are saved in the database yet." : `No client matched "${query}". Try a shorter keyword or an empty query to list all ${found.totalClients} clients.`,
+            };
+          }
+          return found;
+        },
+      }),
+      searchPastChats: tool({
+        description:
+          "Search older studio chats and issued quotations in the database by keyword and/or client name. Returns matching chat titles, snippets, dates, and chatIds (which you can open with readPastChat) plus matching quotations.",
+        inputSchema: z.object({
+          query: z.string().max(200).default("").describe("Keywords to search (e.g. stand type, material, issue, client, PI number). Empty string returns most recent chats."),
+          clientName: z.string().max(120).optional().describe("Optional exact client name to filter by."),
+          limit: z.number().int().min(1).max(16).optional(),
+        }),
+        execute: async ({ query, clientName, limit }) => {
+          const result = await searchPastChats(gate, {
+            query,
+            clientName,
+            excludeChatId: typeof body.chatId === "string" ? body.chatId : undefined,
+            limit,
+          });
+          if (result.chats.length === 0 && result.quotations.length === 0) {
+            return { ...result, note: "No matching past chats or quotations found." };
+          }
+          return result;
+        },
+      }),
+      readPastChat: tool({
+        description:
+          "Read a compact transcript and final cost/quotation summary of a specific past chat by its chatId (from searchPastChats or lookupClient). Use this to inspect past mistakes, corrections, dimensions, or pricing decisions.",
+        inputSchema: z.object({
+          chatId: z.string().min(1).max(80),
+        }),
+        execute: async ({ chatId }) => {
+          const digest = await readPastChat(gate, chatId);
+          if (!digest) return { error: "Could not find or open that past chat." };
+          return digest;
+        },
+      }),
+      saveLesson: tool({
+        description:
+          "Save a reusable workshop rule or client preference into the studio's permanent memory (active immediately). Call this ONLY when the user explicitly tells you to remember a rule/preference or corrects a clear reusable mistake for future jobs. Never save one-off measurements for a single job.",
+        inputSchema: z.object({
+          scope: z.enum(LESSON_SCOPES).describe("'shop' for a general workshop rule, or 'client' for a rule specific to one client."),
+          category: z.enum(LESSON_CATEGORIES).describe("Which part of the workflow this lesson applies to."),
+          clientName: z.string().max(120).optional().describe("Required when scope is 'client'."),
+          mistake: z.string().max(400).optional().describe("Short summary of what went wrong before (if applicable)."),
+          rule: z.string().min(6).max(500).describe("Clear, concise actionable rule to follow in future jobs."),
+        }),
+        execute: async ({ scope, category, clientName, mistake, rule }) => {
+          const resolvedClientName = scope === "client" ? clientName?.trim() || savedWork.clientName : "";
+          const resolvedClientId =
+            scope === "client" && (!clientName?.trim() || clientName.trim().toLowerCase() === savedWork.clientName.toLowerCase())
+              ? savedWork.clientId
+              : null;
+          const saved = await saveLessonRecord(gate, {
+            scope,
+            clientId: resolvedClientId,
+            clientName: resolvedClientName,
+            category,
+            mistake,
+            rule,
+            status: "active",
+            source: "chat_tool",
+            sourceChatId: typeof body.chatId === "string" ? body.chatId : null,
+          });
+          if (!saved.ok) return { error: saved.error };
+          return {
+            saved: true,
+            duplicate: Boolean(saved.duplicate),
+            lesson: {
+              id: saved.lesson.id,
+              scope: saved.lesson.scope,
+              category: saved.lesson.category,
+              clientName: saved.lesson.clientName,
+              rule: saved.lesson.rule,
+            },
+          };
         },
       }),
       groupSections: tool({
@@ -1504,6 +1632,8 @@ export async function POST(request: Request) {
             model: resolved.model,
             ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
             files: inspectionFiles(messages),
+            client: activeClient,
+            lessons: activeLessons,
             abortSignal,
           });
           if ("error" in outcome) return { error: outcome.error };
@@ -1564,7 +1694,7 @@ export async function POST(request: Request) {
   const assemblePlan = assembleMode ? assemblyBatchPlan(current) : null;
   const rawOutgoing = assembleMode
     ? assemblyHistory(messages, { keepContinuation: true, batched: assemblePlan?.batched === true })
-    : buildMode || priceMode || checkMode
+    : buildMode || priceMode || checkMode || assistantMode
       ? slimQuoteHistory(withMentions(messages))
       : withMentions(messages);
   const outgoing = sanitizeDanglingToolCalls(rawOutgoing);
@@ -1668,13 +1798,15 @@ export async function POST(request: Request) {
     model: resolved.model,
     system: initialAssemble
       ? initialAssemble.instructions
-      : imageMode
-        ? imagePrompt(current)
-        : checkMode
-          ? checkSystem()
-          : priceMode
-            ? priceSystem()
-            : quoteSystem(),
+      : assistantMode
+        ? assistantSystem()
+        : imageMode
+          ? imagePrompt(current, { client: activeClient, lessons: activeLessons })
+          : checkMode
+            ? checkSystem()
+            : priceMode
+              ? priceSystem()
+              : quoteSystem(),
     ...providerOptions(),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,
@@ -1684,7 +1816,7 @@ export async function POST(request: Request) {
         }
       : {}),
     stopWhen: [
-      stepCountIs(imageMode ? 4 : assembleMode ? 6 : checkMode ? 8 : priceMode ? 8 : 12),
+      stepCountIs(imageMode ? 4 : assembleMode ? 6 : assistantMode ? 8 : checkMode ? 8 : priceMode ? 8 : 12),
       () => {
         if (continueTurn || budgetReached()) {
           if (canContinue) continueTurn = true;
@@ -1697,15 +1829,15 @@ export async function POST(request: Request) {
       ? assemblePlan?.batched
         ? [...ASSEMBLE_PARALLEL_TOOLS]
         : [...ASSEMBLE_ONLY_TOOLS]
-      : imageMode
-        ? imageReady
-          ? [...SIMULATION_TOOLS]
-          : [...IMAGE_TOOLS]
-        : checkMode
-          ? [...CHECK_TOOLS, ...(pictures.length ? ["zoomFile" as const] : [])]
-          : priceMode
-            ? [...PRICE_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(pictures.length ? ["zoomFile" as const] : [])]
-            : [...CUT_LIST_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(blenderMode ? BLENDER_TOOLS : []), ...(pictures.length ? ["zoomFile" as const] : [])],
+      : assistantMode
+        ? [...ASSISTANT_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : [])]
+        : imageMode
+          ? [...(imageReady ? SIMULATION_TOOLS : IMAGE_TOOLS), ...STUDIO_MEMORY_TOOLS]
+          : checkMode
+            ? [...CHECK_TOOLS, ...STUDIO_MEMORY_TOOLS, ...(pictures.length ? ["zoomFile" as const] : [])]
+            : priceMode
+              ? [...PRICE_TOOLS, ...STUDIO_MEMORY_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(pictures.length ? ["zoomFile" as const] : [])]
+              : [...CUT_LIST_TOOLS, ...STUDIO_MEMORY_TOOLS, ...(pastQuotes ? ["findPastQuotes" as const] : []), ...(blenderMode ? BLENDER_TOOLS : []), ...(pictures.length ? ["zoomFile" as const] : [])],
     // A reload or a closed tab does not end the reply. Only Stop does, through the chat's stop flag, or the time limit.
     abortSignal: AbortSignal.any([run ? stopper.signal : request.signal, deadline]),
     ...(process.env.NODE_ENV === "development" && process.env.AI_DEVTOOLS === "1" ? { include: { requestBody: true } } : {}),
@@ -1734,6 +1866,7 @@ export async function POST(request: Request) {
   };
   if (run) {
     const work = () => ({ document: current, costing: costingNow });
+    let finalMessages: UIMessage[] | null = null;
     const stored = toUIMessageStream({
       stream: stream.stream,
       tools,
@@ -1741,11 +1874,51 @@ export async function POST(request: Request) {
       generateMessageId: () => replyId,
       messageMetadata: buildMessageMetadata,
       onStepEnd: ({ messages: saved }) => void run.save(saved, work()),
-      onEnd: ({ messages: saved }) => run.save(deadline.aborted ? withNote(saved, tooLong, replyId) : saved, work()),
+      onEnd: ({ messages: saved }) => {
+        finalMessages = saved;
+        return run.save(deadline.aborted ? withNote(saved, tooLong, replyId) : saved, work());
+      },
     });
     const done = drain(stored)
       .catch((error: unknown) => console.error("The reply could not be stored", error))
-      .finally(() => run.finish());
+      .finally(async () => {
+        await run.finish();
+        // Silently extract candidate mistake/correction lessons as drafts in the background (zero latency to the user).
+        if (
+          finalMessages &&
+          !assembleMode &&
+          !imageMode &&
+          !deadline.aborted &&
+          !stopper.signal.aborted &&
+          typeof body.chatId === "string" &&
+          hasCorrectionSignal(finalMessages)
+        ) {
+          try {
+            const extracted = await extractLessonsFromChat({
+              title: costingNow.quote.title || savedWork.clientName || "Studio chat",
+              clientName: savedWork.clientName,
+              messages: finalMessages,
+              existingLessons: activeLessons,
+              preferredProvider: body.provider,
+            });
+            for (const item of extracted) {
+              await saveLessonRecord(gate, {
+                scope: item.scope,
+                clientId: item.scope === "client" && item.clientName.toLowerCase() === savedWork.clientName.toLowerCase() ? savedWork.clientId : null,
+                clientName: item.clientName,
+                category: item.category,
+                mistake: item.mistake,
+                rule: item.rule,
+                status: "draft",
+                source: "auto_extract",
+                sourceChatId: body.chatId,
+              });
+            }
+          } catch (error: unknown) {
+            console.warn("Background lesson extraction skipped:", error);
+          }
+        }
+      });
     after(() => done);
   }
 

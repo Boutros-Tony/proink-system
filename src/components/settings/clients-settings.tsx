@@ -12,7 +12,6 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
-  Loader2,
   MapPin,
   Plus,
   Search,
@@ -22,6 +21,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
 import { createPortal } from "react-dom";
+import { BrandMark } from "@/components/workspace/brand";
 import { QuotePaper } from "@/components/workspace/preview";
 import { formatCents } from "@/lib/format";
 import { loadClientFiles, resolveClientFileUrl, type ClientFileEntry } from "@/lib/studio/client-files";
@@ -501,7 +501,7 @@ function ClientFilePreviewDialog({
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-45"
               >
                 {downloading ? (
-                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                  <BrandMark size={13} spinning />
                 ) : (
                   <Download size={13} strokeWidth={2} aria-hidden="true" />
                 )}
@@ -540,7 +540,7 @@ function ClientFilePreviewDialog({
             />
           ) : loading ? (
             <div className="flex items-center gap-2 text-xs text-muted">
-              <Loader2 size={15} className="animate-spin text-accent" aria-hidden="true" />
+              <BrandMark size={16} spinning />
               <span>Loading preview…</span>
             </div>
           ) : failed || !url ? (
@@ -705,7 +705,7 @@ function ClientFilesSection({
 
       {state.status === "loading" ? (
         <div className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-panel px-3.5 py-4 text-xs text-muted">
-          <Loader2 size={13} className="animate-spin text-accent" aria-hidden="true" />
+          <BrandMark size={14} spinning />
           <span>Loading files…</span>
         </div>
       ) : state.status === "error" ? (
@@ -809,7 +809,7 @@ function ClientFilesSection({
                             className="flex h-7 w-7 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink disabled:opacity-45"
                           >
                             {downloading ? (
-                              <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                              <BrandMark size={13} spinning />
                             ) : (
                               <Download size={12.5} strokeWidth={2} aria-hidden="true" />
                             )}

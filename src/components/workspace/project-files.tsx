@@ -1,7 +1,8 @@
 "use client";
 
-import { Download, FolderOpen, Loader2, TriangleAlert } from "lucide-react";
+import { Download, FolderOpen, TriangleAlert } from "lucide-react";
 import { useState } from "react";
+import { BrandMark } from "@/components/workspace/brand";
 import { buildExportScene, exportGlb } from "@/lib/files/export-glb";
 import { loadLetterFont } from "@/lib/files/letter-geometry";
 import { buildProjectZip, openDesignFile, openProjectArchive, projectKind, type OpenedProject } from "@/lib/files/project-file";
@@ -111,14 +112,14 @@ export function ProjectFiles({
     <section className="space-y-2 border-t border-line pt-4">
       <p className="eyebrow">Stand file</p>
       <button type="button" disabled={busy !== null} onClick={() => void exportFolder()} className="btn btn-secondary w-full py-2.5">
-        {busy === "export" ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Download size={15} strokeWidth={2.25} aria-hidden="true" />}
+        {busy === "export" ? <BrandMark size={15} spinning /> : <Download size={15} strokeWidth={2.25} aria-hidden="true" />}
         {busy === "export" ? "Saving" : "Save stand (.zip)"}
       </button>
       <label
         className={`btn btn-secondary w-full cursor-pointer py-2.5 ${busy !== null ? "pointer-events-none opacity-50" : ""}`}
         title="Open a saved folder (.zip), a design file (.json), or add a 3D file"
       >
-        {busy === "open" ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <FolderOpen size={15} strokeWidth={2.25} aria-hidden="true" />}
+        {busy === "open" ? <BrandMark size={15} spinning /> : <FolderOpen size={15} strokeWidth={2.25} aria-hidden="true" />}
         Open file
         <input
           type="file"

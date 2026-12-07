@@ -4,6 +4,7 @@ import { generateText, type FilePart, type LanguageModel, type LanguageModelUsag
 import type { PriceBook } from "../systems/materials";
 import { measureStand } from "../systems/modular/measure";
 import type { DesignDocument, Finding } from "../systems/modular/schema";
+import type { ClientProfile, StudioLesson } from "../studio/memory";
 import { INSPECT_PROMPT, inspectBrief } from "./inspect-prompt";
 import { standViews } from "./stand-views";
 
@@ -134,6 +135,8 @@ export async function inspectStand(input: {
   model: LanguageModel;
   providerOptions?: SharedV4ProviderOptions;
   files?: ClientFile[];
+  client?: ClientProfile | null;
+  lessons?: StudioLesson[];
   abortSignal?: AbortSignal;
 }): Promise<{ inspection: Inspection; usage: LanguageModelUsage } | { error: string }> {
   try {
@@ -147,6 +150,8 @@ export async function inspectStand(input: {
       measured: measureStand(input.document),
       views: views !== null,
       file: files.length > 0,
+      client: input.client,
+      lessons: input.lessons,
     });
     const content: Array<TextPart | FilePart> = [{ type: "text", text }];
     if (views) content.push({ type: "file", mediaType: views.mediaType, data: views.base64, filename: "stand.png" });

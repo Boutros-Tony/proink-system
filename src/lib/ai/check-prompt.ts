@@ -1,6 +1,13 @@
 import type { CostedJob } from "../systems/costing";
 import type { PriceBook } from "../systems/materials";
 import type { DesignDocument } from "../systems/modular/schema";
+import {
+  formatClientContext,
+  formatLessonsSection,
+  STUDIO_LOOKUP_GUIDANCE,
+  type ClientProfile,
+  type StudioLesson,
+} from "../studio/memory";
 import type { DataRef } from "./cost-review";
 import { materialLines, sheetLines, SOURCE_NOTE, type QuoteSource } from "./quote-prompt";
 
@@ -39,6 +46,8 @@ export function checkPrompt(input: {
   costed: CostedJob;
   sourceKind?: QuoteSource;
   pictures?: string;
+  client?: ClientProfile | null;
+  lessons?: StudioLesson[];
 }) {
   const { document, book, refs, costed } = input;
   const elements = elementSummary(document, book);
@@ -46,6 +55,8 @@ export function checkPrompt(input: {
     .slice(0, 80)
     .map((line) => `- key ${line.key} · ${line.description} · ${line.quantity} ${line.unit} × ${dollars(line.unitCostCents)} = ${dollars(line.totalCents)}${line.excluded ? " [left out]" : ""}`);
   const data = refs.map((item) => `${item.ref} | ${item.name} | ${item.group} | per ${item.unit} | ${dollars(item.unitCents)}`);
+  const clientBlock = formatClientContext(input.client ?? null);
+  const lessonsBlock = formatLessonsSection(input.lessons ?? [], input.client?.name);
   const status =
     document.parts.length === 0
       ? "No pieces are drawn yet. Tell the user to build the Cut List first."
@@ -85,6 +96,8 @@ Shop prices:
 ${data.join("\n")}
 </shop-prices>
 ${input.pictures ? `Attached pictures:\n${input.pictures}\nUse zoomFile when you need to verify a small detail.\n` : ""}</background-data>
+${clientBlock ? `\n${clientBlock}\n` : ""}${lessonsBlock ? `\n${lessonsBlock}\n` : ""}
+${STUDIO_LOOKUP_GUIDANCE}
 
 <the-ask>
 1. If there are no pieces yet, reply in one short sentence telling the user to run Cut List first. Do not invent pieces here.

@@ -4,17 +4,25 @@
 export function BrandMark({
   size = 18,
   spinning = false,
+  onAccent = false,
+  label,
   className = "",
 }: {
   size?: number;
   spinning?: boolean;
+  onAccent?: boolean;
+  label?: string;
   className?: string;
 }) {
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center rounded-full dark:bg-white/92 dark:p-[2px] ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-full ${
+        onAccent ? "bg-white/95 p-[1.5px]" : "dark:bg-white/92 dark:p-[2px]"
+      } ${className}`}
       style={{ width: size, height: size }}
-      aria-hidden="true"
+      aria-hidden={label ? undefined : true}
+      aria-label={label}
+      role={label ? "status" : undefined}
     >
       {/* Static brand asset served from /public/brand/Proink-symbol.png */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -24,7 +32,7 @@ export function BrandMark({
         width={size}
         height={size}
         draggable={false}
-        className={`h-full w-full object-contain select-none ${spinning ? "animate-brand-spin" : ""}`}
+        className={`h-full w-full object-contain select-none ${spinning ? "animate-brand-spin will-change-transform" : ""}`}
       />
     </span>
   );

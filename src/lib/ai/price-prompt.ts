@@ -2,6 +2,13 @@ import { QUOTE_GROUPS } from "../systems/types";
 import type { CostedJob } from "../systems/costing";
 import type { PriceBook } from "../systems/materials";
 import type { DesignDocument } from "../systems/modular/schema";
+import {
+  formatClientContext,
+  formatLessonsSection,
+  STUDIO_LOOKUP_GUIDANCE,
+  type ClientProfile,
+  type StudioLesson,
+} from "../studio/memory";
 import type { DataRef } from "./cost-review";
 import { SOURCE_NOTE, materialLines, sheetLines, type QuoteSource } from "./quote-prompt";
 import { workshopKnowledgeSection } from "./skills";
@@ -26,11 +33,17 @@ export function pricePrompt(input: {
   jobText?: string;
   /** The attached pictures, one numbered line each, when zoomFile can look at them. */
   pictures?: string;
+  /** Assigned client details (contacts + saved location sizes) when linked to a client. */
+  client?: ClientProfile | null;
+  /** Active shop-wide and client-specific lessons learned from past chats. */
+  lessons?: StudioLesson[];
 }) {
   const { document, book, refs, costed } = input;
   const covered = costed.lines.slice(0, 120).map((line) => `- key ${line.key} · ${line.description} · ${line.quantity} ${line.unit} × ${dollars(line.unitCostCents)} = ${dollars(line.totalCents)}${line.item ? ` · item ${document.groups?.[line.item] ?? line.item}` : ""}${line.excluded ? " [left out]" : ""}`);
   const data = refs.map((item) => `${item.ref} | ${item.name} | ${item.group} | per ${item.unit} | ${dollars(item.unitCents)}`);
   const items = Object.values(document.groups ?? {});
+  const clientBlock = formatClientContext(input.client ?? null);
+  const lessonsBlock = formatLessonsSection(input.lessons ?? [], input.client?.name);
 
   return `<task-context>
 You are the estimator at a stand-building workshop. You price a job and the studio turns your price into the client's quotation. The job can be anything the shop builds: a shelf, a sign, a counter, a gondola, a retail stand, or a complete exhibition booth. It comes as a technical sheet, a 3D simulation or render, views of a 3D model, or only a description in the chat.
@@ -91,6 +104,8 @@ ${data.join("\n")}
 </shop-prices>
 ${input.hasFiles ? "" : "No file is attached. Work from the conversation, and ask for what is missing."}
 </background-data>
+${clientBlock ? `\n${clientBlock}\n` : ""}${lessonsBlock ? `\n${lessonsBlock}\n` : ""}
+${STUDIO_LOOKUP_GUIDANCE}
 
 ${workshopKnowledgeSection({ document, jobText: input.jobText })}
 
