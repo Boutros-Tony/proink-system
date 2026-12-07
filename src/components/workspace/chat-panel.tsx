@@ -79,7 +79,7 @@ import {
   uploadAttachment,
   type SavedJob,
 } from "@/lib/studio/cloud";
-import { addClient, getClients, getServerClients, subscribeClients } from "@/lib/studio/clients";
+import { addClient, clientMarginFor, getClients, getServerClients, subscribeClients } from "@/lib/studio/clients";
 import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
 import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
@@ -880,7 +880,7 @@ export function ChatProvider({
     workLoadRef.current = null;
     leaveCurrent();
     const targetClient = initialClient ?? NO_CLIENT;
-    enterDraftJob({ client: targetClient, margin: 20, sourceKind: "description" });
+    enterDraftJob({ client: targetClient, margin: clientMarginFor(targetClient), sourceKind: "description" });
     setOpening(false);
     setStopped(false);
     setDraftSkill("pricing");
@@ -3011,7 +3011,7 @@ export function ChatConversation({
             <SkillMenu skill={chat.skill} onChange={chat.setSkill} imageKeyMissing={chat.imageKeyMissing} />
             <ClientPicker
               value={job.client}
-              onChange={(client) => setJob({ client })}
+              onChange={(client) => setJob({ client, margin: clientMarginFor(client) })}
               side="top"
               variant="composer"
             />

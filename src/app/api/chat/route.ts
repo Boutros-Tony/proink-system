@@ -925,7 +925,7 @@ export async function POST(request: Request) {
       }),
       lookupClient: tool({
         description:
-          "Look up clients in the studio database. Searches by client name, contact name, phone number, email, or location/spot name. Pass an empty string to list all clients. Returns each matched client's contacts (name, role, phone, email), saved locations with spot sizes (width/height/depth in mm), recent chats, and issued quotations.",
+          "Look up clients in the studio database. Searches by client name, contact name, phone number, email, or location/spot/notes. Pass an empty string to list all clients. Returns each matched client's default margin %, contacts (name, role, phone, email), saved locations with spot sizes (width/height/depth in mm), site notes, location photo counts, recent chats, and issued quotations.",
         inputSchema: z.object({
           query: z.string().max(160).default("").describe("Client name, contact name, phone, email, or location/place. Empty string lists all clients."),
           clientId: z.string().max(80).optional().describe("Optional exact client UUID if already known."),

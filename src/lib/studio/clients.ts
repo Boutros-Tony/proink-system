@@ -1,12 +1,14 @@
 /**
- * The shop's clients, kept on this device for now, the same way the price book is.
- * Settings edits the list and every new chat picks from it. When accounts arrive this file is the only place that changes.
+ * The shop's clients, cached locally for instant UI and synced with Supabase via cloud.ts.
+ * Settings edits the list and every new chat picks from it.
  */
+
+export const DEFAULT_CLIENT_MARGIN = 20;
 
 /** Someone to talk to at the client. */
 export type ClientContact = { id: string; name: string; role: string; phone: string; email: string };
 
-/** A place where the client's stands go, and how much room there is. Sizes are millimeters and only tracked for now. */
+/** A place where the client's stands go, and how much room there is. Sizes are millimeters. */
 export type ClientLocation = {
   id: string;
   /** The site, for example "Spinneys Dbayeh". */
@@ -16,11 +18,15 @@ export type ClientLocation = {
   widthMm: number;
   heightMm: number;
   depthMm: number;
+  /** Extra site details (ceiling clearance, power outlets, pillars, access hours). */
+  notes: string;
 };
 
 export type Client = {
   id: string;
   name: string;
+  /** Default margin % applied to jobs for this client (0–100, default 20). */
+  marginPercent: number;
   contacts: ClientContact[];
   locations: ClientLocation[];
   createdAt: number;
@@ -36,6 +42,14 @@ const listeners = new Set<() => void>();
 const text = (value: unknown, max = 160) => (typeof value === "string" ? value.slice(0, max) : "");
 const mm = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0);
 
+export function clampClientMargin(value: unknown): number {
+  if (value === null || value === undefined || value === "") return DEFAULT_CLIENT_MARGIN;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_CLIENT_MARGIN;
+  const clamped = Math.min(100, Math.max(0, numeric));
+  return Math.round(clamped * 10) / 10;
+}
+
 function readContacts(value: unknown): ClientContact[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item, index) => {
@@ -50,7 +64,17 @@ function readLocations(value: unknown): ClientLocation[] {
   return value.flatMap((item, index) => {
     if (!item || typeof item !== "object") return [];
     const raw = item as Record<string, unknown>;
-    return [{ id: text(raw.id) || `location-${index}`, place: text(raw.place), spot: text(raw.spot), widthMm: mm(raw.widthMm), heightMm: mm(raw.heightMm), depthMm: mm(raw.depthMm) }];
+    return [
+      {
+        id: text(raw.id) || `location-${index}`,
+        place: text(raw.place),
+        spot: text(raw.spot),
+        widthMm: mm(raw.widthMm),
+        heightMm: mm(raw.heightMm),
+        depthMm: mm(raw.depthMm),
+        notes: text(raw.notes, 500),
+      },
+    ];
   });
 }
 
@@ -67,6 +91,7 @@ function read(value: unknown): Client[] {
     result.push({
       id: raw.id,
       name,
+      marginPercent: clampClientMargin(raw.marginPercent),
       contacts: readContacts(raw.contacts),
       locations: readLocations(raw.locations),
       createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
@@ -129,13 +154,38 @@ export function findClientByName(name: string) {
   return getClients().find((client) => client.name.toLowerCase() === wanted);
 }
 
+/** Resolve the default margin for a picked client (falls back to DEFAULT_CLIENT_MARGIN when none selected). */
+export function clientMarginFor(ref: { id: string | null; name: string } | null | undefined): number {
+  if (!ref) return DEFAULT_CLIENT_MARGIN;
+  const list = getClients();
+  const byId = ref.id ? list.find((item) => item.id === ref.id) : undefined;
+  if (byId) return clampClientMargin(byId.marginPercent);
+  const byName = ref.name ? findClientByName(ref.name) : undefined;
+  return byName ? clampClientMargin(byName.marginPercent) : DEFAULT_CLIENT_MARGIN;
+}
+
+/** Generate a stable UUID (falls back to a prefixed string only if crypto.randomUUID is unavailable). */
+export function newId(prefix: string) {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
 /** Creates the client right away. A name that already exists gives back the existing client. */
 export function addClient(name: string): Client {
   hydrate();
   const trimmed = name.trim().replace(/\s+/g, " ").slice(0, 120);
   const existing = findClientByName(trimmed);
   if (existing) return existing;
-  const client: Client = { id: `client-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name: trimmed, contacts: [], locations: [], createdAt: Date.now() };
+  const client: Client = {
+    id: newId("client"),
+    name: trimmed,
+    marginPercent: DEFAULT_CLIENT_MARGIN,
+    contacts: [],
+    locations: [],
+    createdAt: Date.now(),
+  };
   clients = [...clients, client];
   publish();
   return client;
@@ -155,11 +205,6 @@ export function removeClient(id: string) {
   publish();
 }
 
-export function newId(prefix: string) {
-  return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-}
-
-/** Change anything on a client except its name, which has its own check for duplicates. */
 /** Replace the whole list, used when the saved clients are loaded from the database. */
 export function replaceClients(next: Client[]) {
   hydrate();
@@ -167,6 +212,7 @@ export function replaceClients(next: Client[]) {
   publish();
 }
 
+/** Change anything on a client except its name, which has its own check for duplicates. */
 export function updateClient(id: string, change: (client: Client) => Client) {
   hydrate();
   clients = clients.map((client) => (client.id === id ? change(client) : client));

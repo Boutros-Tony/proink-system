@@ -7,7 +7,7 @@ import { produceDesign } from "@/lib/systems/modular/produce";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 import { clientSections, quoteTotals, type QuoteMeta, type QuoteSection } from "@/lib/systems/sections";
 
-export type ClientFileKind = "quotation" | "attachment" | "simulation";
+export type ClientFileKind = "quotation" | "attachment" | "simulation" | "location_photo";
 
 export type ClientDraftQuote = {
   projectId: string;
@@ -80,6 +80,20 @@ type QuotationRow = {
   issued_at: string | null;
 };
 
+type ClientPhotoRow = {
+  id: string;
+  location_id: string | null;
+  bucket: string | null;
+  path: string;
+  filename: string | null;
+  mime: string | null;
+  bytes: number | null;
+  caption: string | null;
+  created_at: string | null;
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function escapeIlike(value: string) {
   return value.replace(/[%_\\]/g, "\\$&");
 }
@@ -145,27 +159,42 @@ function buildDraftQuote(project: ProjectRow, fallbackClientName: string): { dra
 
 /**
  * Loads all files associated with a client:
+ * - Client location photos (`studio_client_photos`)
  * - Chat attachments (`studio_attachments`) across all of the client's projects
  * - Generated stand simulations (`studio_projects.simulation_path`)
  * - Issued quotation PDFs (`studio_quotations`)
  * - Live priced quotations on the client's projects (`studio_projects`) not yet downloaded as PDF
  */
-export async function loadClientFiles(client: { id: string; name: string }): Promise<ClientFileEntry[]> {
+export async function loadClientFiles(client: {
+  id: string;
+  name: string;
+  locations?: Array<{ id: string; place: string; spot: string }>;
+}): Promise<ClientFileEntry[]> {
   const supabase = createClient();
   const trimmedName = client.name.trim();
+  const hasUuid = UUID_RE.test(client.id);
   const projectSelect = "id, title, client_name, simulation_path, margin_percent, document, costing, updated_at, studio_chats(id, title)";
 
-  // 1. Find every project linked by client_id or client_name.
-  const projectQueries = [
-    supabase.from("studio_projects").select(projectSelect).eq("client_id", client.id),
-  ];
+  // 1. Find every project linked by client_id or client_name, plus uploaded location photos in parallel.
+  const projectQueries = [];
+  if (hasUuid) {
+    projectQueries.push(supabase.from("studio_projects").select(projectSelect).eq("client_id", client.id));
+  }
   if (trimmedName) {
     projectQueries.push(
       supabase.from("studio_projects").select(projectSelect).ilike("client_name", escapeIlike(trimmedName)),
     );
   }
 
-  const projectResults = await Promise.all(projectQueries);
+  const photosPromise = hasUuid
+    ? supabase
+        .from("studio_client_photos")
+        .select("id, location_id, bucket, path, filename, mime, bytes, caption, created_at")
+        .eq("client_id", client.id)
+        .order("created_at", { ascending: false })
+    : Promise.resolve({ data: [] as ClientPhotoRow[], error: null });
+
+  const [photosRes, ...projectResults] = await Promise.all([photosPromise, ...projectQueries]);
   const projectMap = new Map<string, ProjectRow>();
   for (const res of projectResults) {
     for (const row of (res.data ?? []) as ProjectRow[]) {
@@ -173,6 +202,12 @@ export async function loadClientFiles(client: { id: string; name: string }): Pro
     }
   }
   const projectIds = Array.from(projectMap.keys());
+
+  const locationLabelById = new Map<string, string>();
+  for (const loc of client.locations ?? []) {
+    const label = [loc.place, loc.spot].filter(Boolean).join(" · ");
+    if (label) locationLabelById.set(loc.id, label);
+  }
 
   // 2. Fetch chat attachments and issued quotations in parallel.
   const attachmentPromise =
@@ -207,6 +242,23 @@ export async function loadClientFiles(client: { id: string; name: string }): Pro
   const [attachmentRes, ...quotationResults] = await Promise.all([attachmentPromise, ...quotationPromises]);
 
   const entries: ClientFileEntry[] = [];
+
+  // Client location photos
+  for (const row of (photosRes.data ?? []) as ClientPhotoRow[]) {
+    const locLabel = row.location_id ? locationLabelById.get(row.location_id) : undefined;
+    const detail = [locLabel || "Unassigned location", row.caption?.trim() || ""].filter(Boolean).join(" — ");
+    entries.push({
+      id: `locphoto:${row.id}`,
+      kind: "location_photo",
+      name: row.filename?.trim() || filenameFromPath(row.path),
+      bucket: row.bucket || "studio-client-photos",
+      path: row.path,
+      mime: row.mime || "image/jpeg",
+      bytes: typeof row.bytes === "number" ? row.bytes : null,
+      projectTitle: detail,
+      date: row.created_at || "",
+    });
+  }
 
   // Chat attachments
   for (const row of (attachmentRes.data ?? []) as AttachmentRow[]) {

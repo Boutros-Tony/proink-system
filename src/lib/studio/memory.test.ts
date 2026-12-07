@@ -17,32 +17,40 @@ const SAMPLE_CLIENTS: ClientProfile[] = [
   {
     id: "c-1",
     name: "Spinneys Lebanon",
+    marginPercent: 25,
+    photoCount: 3,
+    unassignedPhotoCount: 1,
     contacts: [
       { name: "Samir Haddad", role: "Operations Manager", phone: "+961 3 123 456", email: "samir@spinneys.com" },
     ],
     locations: [
-      { place: "Dbayeh", spot: "Main Entrance", widthMm: 1200, heightMm: 2200, depthMm: 500 },
+      { place: "Dbayeh", spot: "Main Entrance", widthMm: 1200, heightMm: 2200, depthMm: 500, notes: "Power outlet on left pillar", photoCount: 2 },
       { place: "Hazmieh", spot: "Aisle 4", widthMm: 800, heightMm: 1800, depthMm: 400 },
     ],
   },
   {
     id: "c-2",
     name: "Café Krönung",
+    marginPercent: 20,
     contacts: [{ name: "Maya Karam", role: "Brand Lead", phone: "70-987-654", email: "maya@kronung.lb" }],
     locations: [{ place: "ABC Verdun", spot: "Ground Floor Kiosk", widthMm: 3000, heightMm: 2500, depthMm: 2000 }],
   },
 ];
 
 describe("studio memory helpers", () => {
-  it("formats client context with contacts and location sizes in mm and cm", () => {
+  it("formats client context with margin, contacts, notes, photo counts, and location sizes in mm and cm", () => {
     expect(formatClientContext(null)).toBe("");
     const text = formatClientContext(SAMPLE_CLIENTS[0]);
     expect(text).toContain("<client-context>");
     expect(text).toContain("Spinneys Lebanon");
+    expect(text).toContain("Default margin: 25%");
     expect(text).toContain("Samir Haddad");
     expect(text).toContain("+961 3 123 456");
     expect(text).toContain("Dbayeh — Main Entrance");
     expect(text).toContain("W 1200 mm (120 cm)");
+    expect(text).toContain("notes: Power outlet on left pillar");
+    expect(text).toContain("2 site photos");
+    expect(text).toContain("Unassigned location photos on file: 1 photo");
     expect(formatLocationSize({ widthMm: 0, heightMm: 0, depthMm: 0 })).toBe("size not recorded");
   });
 

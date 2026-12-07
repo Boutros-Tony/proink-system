@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -12,21 +13,34 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  ImagePlus,
   MapPin,
+  Percent,
   Plus,
   Search,
   Trash2,
+  Upload,
   UserRound,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { BrandMark } from "@/components/workspace/brand";
 import { QuotePaper } from "@/components/workspace/preview";
 import { formatCents } from "@/lib/format";
 import { loadClientFiles, resolveClientFileUrl, type ClientFileEntry } from "@/lib/studio/client-files";
 import {
+  clientPhotoLink,
+  deleteClientPhoto,
+  loadClientPhotos,
+  updateClientPhoto,
+  uploadClientPhoto,
+  type ClientLocationPhoto,
+} from "@/lib/studio/client-photos";
+import {
+  DEFAULT_CLIENT_MARGIN,
   addClient,
+  clampClientMargin,
   findClientByName,
   getClients,
   getServerClients,
@@ -39,6 +53,7 @@ import {
   type ClientContact,
   type ClientLocation,
 } from "@/lib/studio/clients";
+import { preloadAttachmentUrls, resolveAttachmentUrl } from "@/lib/studio/cloud";
 
 // --- What the copy buttons put on the clipboard ----------------------------------------------
 
@@ -48,9 +63,30 @@ function sizeText(location: ClientLocation) {
   return `Width ${widthMm} × Height ${heightMm} × Depth ${depthMm} mm`;
 }
 
+function locationLabel(location: ClientLocation) {
+  return [location.place, location.spot].filter(Boolean).join(" · ") || "Unnamed location";
+}
+
 function locationText(location: ClientLocation) {
   const head = [location.place, location.spot].filter(Boolean).join(" · ");
-  return [head, sizeText(location)].filter(Boolean).join("\n");
+  const note = location.notes.trim() ? `Notes: ${location.notes.trim()}` : "";
+  return [head, sizeText(location), note].filter(Boolean).join("\n");
+}
+
+function photoToFileEntry(photo: ClientLocationPhoto, locations: ClientLocation[]): ClientFileEntry {
+  const loc = photo.locationId ? locations.find((item) => item.id === photo.locationId) : undefined;
+  const detail = [loc ? locationLabel(loc) : "Unassigned location", photo.caption.trim()].filter(Boolean).join(" — ");
+  return {
+    id: `locphoto:${photo.id}`,
+    kind: "location_photo",
+    name: photo.filename,
+    bucket: photo.bucket,
+    path: photo.path,
+    mime: photo.mime,
+    bytes: photo.bytes || null,
+    projectTitle: detail,
+    date: photo.createdAt,
+  };
 }
 
 function CopyButton({ text, label, compact = false }: { text: string; label: string; compact?: boolean }) {
@@ -132,6 +168,50 @@ function SizeCell({ value, onCommit, label }: { value: number; onCommit: (value:
   );
 }
 
+function PhotoThumb({
+  photo,
+  className = "h-full w-full object-cover",
+}: {
+  photo: ClientLocationPhoto;
+  className?: string;
+}) {
+  const link = clientPhotoLink(photo);
+  const [resolved, setResolved] = useState<{ link: string; url: string | null } | null>(null);
+  const [imgBroken, setImgBroken] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void resolveAttachmentUrl(link).then((url) => {
+      if (live) {
+        setResolved({ link, url });
+        setImgBroken(false);
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, [link]);
+
+  const url = resolved?.link === link ? resolved.url : null;
+  if (!url || imgBroken) {
+    return (
+      <span className="flex h-full w-full items-center justify-center bg-raised/70 text-subtle">
+        <ImageIcon size={16} strokeWidth={1.75} aria-hidden="true" />
+      </span>
+    );
+  }
+  return (
+    /* eslint-disable-next-line @next/next/no-img-element */
+    <img
+      src={url}
+      alt={photo.caption || photo.filename}
+      loading="lazy"
+      onError={() => setImgBroken(true)}
+      className={className}
+    />
+  );
+}
+
 // --- One client, opened ----------------------------------------------------------------------
 
 function ClientDetail({
@@ -141,6 +221,68 @@ function ClientDetail({
   client: Client;
   onOpenQuotation?: (chatId: string) => void;
 }) {
+  const [photosState, setPhotosState] = useState<{
+    clientId: string;
+    status: "ready" | "error";
+    items: ClientLocationPhoto[];
+  } | null>(null);
+  const [photoFilter, setPhotoFilter] = useState<string>("all");
+  const [uploadingTarget, setUploadingTarget] = useState<{ locationId: string | null; done: number; total: number } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [deletingPhotoId, setDeletingPhotoId] = useState<string | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<{ entries: ClientFileEntry[]; index: number } | null>(null);
+  const [photosVersion, setPhotosVersion] = useState(0);
+  const bulkFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let live = true;
+    void loadClientPhotos(client.id)
+      .then((items) => {
+        if (!live) return;
+        setPhotosState({ clientId: client.id, status: "ready", items });
+        if (items.length > 0) {
+          void preloadAttachmentUrls(items.map((item) => clientPhotoLink(item)));
+        }
+      })
+      .catch(() => {
+        if (live) setPhotosState({ clientId: client.id, status: "error", items: [] });
+      });
+    return () => {
+      live = false;
+    };
+  }, [client.id]);
+
+  const photosLoading = photosState?.clientId !== client.id;
+  const photosError = photosState?.clientId === client.id && photosState.status === "error";
+  const photos = useMemo(
+    () => (photosState?.clientId === client.id ? photosState.items : []),
+    [photosState, client.id],
+  );
+
+  const photosByLocation = useMemo(() => {
+    const map = new Map<string, ClientLocationPhoto[]>();
+    for (const photo of photos) {
+      if (!photo.locationId) continue;
+      const list = map.get(photo.locationId) ?? [];
+      list.push(photo);
+      map.set(photo.locationId, list);
+    }
+    return map;
+  }, [photos]);
+
+  const unassignedCount = useMemo(() => photos.filter((photo) => !photo.locationId).length, [photos]);
+  const activePhotoFilter =
+    photoFilter === "all" || photoFilter === "unassigned" || client.locations.some((loc) => loc.id === photoFilter)
+      ? photoFilter
+      : "all";
+
+  const visiblePhotos = useMemo(() => {
+    if (activePhotoFilter === "unassigned") return photos.filter((photo) => !photo.locationId);
+    if (activePhotoFilter !== "all") return photos.filter((photo) => photo.locationId === activePhotoFilter);
+    return photos;
+  }, [photos, activePhotoFilter]);
+
   function change(next: (current: Client) => Client) {
     updateClient(client.id, next);
   }
@@ -153,8 +295,186 @@ function ClientDetail({
     change((current) => ({ ...current, locations: current.locations.map((item) => (item.id === id ? { ...item, ...patch } : item)) }));
   }
 
+  function removeLocation(locationId: string) {
+    change((current) => ({ ...current, locations: current.locations.filter((item) => item.id !== locationId) }));
+    // Removing a location unlinks its photos on the server (ON DELETE SET NULL); mirror immediately in UI.
+    setPhotosState((prev) =>
+      prev && prev.clientId === client.id
+        ? { ...prev, items: prev.items.map((item) => (item.locationId === locationId ? { ...item, locationId: null } : item)) }
+        : prev,
+    );
+    setPhotosVersion((v) => v + 1);
+  }
+
+  async function handleUploadFiles(fileList: File[], locationId: string | null) {
+    const picked = fileList.filter((file) => file.size > 0);
+    if (picked.length === 0 || uploadingTarget) return;
+    setUploadError(null);
+    setUploadingTarget({ locationId, done: 0, total: picked.length });
+    const uploaded: ClientLocationPhoto[] = [];
+    const errors: string[] = [];
+
+    for (let i = 0; i < picked.length; i += 1) {
+      try {
+        const created = await uploadClientPhoto({
+          clientId: client.id,
+          clientName: client.name,
+          locationId,
+          file: picked[i],
+        });
+        uploaded.push(created);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : `Failed to upload "${picked[i].name}".`);
+      }
+      setUploadingTarget({ locationId, done: i + 1, total: picked.length });
+    }
+
+    if (uploaded.length > 0) {
+      void preloadAttachmentUrls(uploaded.map((item) => clientPhotoLink(item)));
+      setPhotosState((prev) => {
+        const existing = prev && prev.clientId === client.id ? prev.items : [];
+        return { clientId: client.id, status: "ready", items: [...uploaded.reverse(), ...existing] };
+      });
+      setPhotosVersion((v) => v + 1);
+    }
+    if (errors.length > 0) {
+      setUploadError(errors.length === 1 ? errors[0] : `${errors.length} photos failed: ${errors[0]}`);
+    }
+    setUploadingTarget(null);
+  }
+
+  async function handleAssignPhoto(photo: ClientLocationPhoto, nextLocationId: string | null) {
+    setUploadError(null);
+    const previous = photo.locationId;
+    setPhotosState((prev) =>
+      prev && prev.clientId === client.id
+        ? { ...prev, items: prev.items.map((item) => (item.id === photo.id ? { ...item, locationId: nextLocationId } : item)) }
+        : prev,
+    );
+    try {
+      await updateClientPhoto(photo.id, { locationId: nextLocationId });
+      setPhotosVersion((v) => v + 1);
+    } catch (err) {
+      setPhotosState((prev) =>
+        prev && prev.clientId === client.id
+          ? { ...prev, items: prev.items.map((item) => (item.id === photo.id ? { ...item, locationId: previous } : item)) }
+          : prev,
+      );
+      setUploadError(err instanceof Error ? err.message : "Could not update photo location.");
+    }
+  }
+
+  async function handleCaptionCommit(photo: ClientLocationPhoto, nextCaption: string) {
+    if (nextCaption === photo.caption) return;
+    setUploadError(null);
+    const previous = photo.caption;
+    setPhotosState((prev) =>
+      prev && prev.clientId === client.id
+        ? { ...prev, items: prev.items.map((item) => (item.id === photo.id ? { ...item, caption: nextCaption } : item)) }
+        : prev,
+    );
+    try {
+      await updateClientPhoto(photo.id, { caption: nextCaption });
+      setPhotosVersion((v) => v + 1);
+    } catch (err) {
+      setPhotosState((prev) =>
+        prev && prev.clientId === client.id
+          ? { ...prev, items: prev.items.map((item) => (item.id === photo.id ? { ...item, caption: previous } : item)) }
+          : prev,
+      );
+      setUploadError(err instanceof Error ? err.message : "Could not save photo caption.");
+    }
+  }
+
+  async function handleDeletePhoto(photo: ClientLocationPhoto) {
+    if (deletingPhotoId) return;
+    setDeletingPhotoId(photo.id);
+    setUploadError(null);
+    try {
+      await deleteClientPhoto(photo);
+      setPhotosState((prev) =>
+        prev && prev.clientId === client.id
+          ? { ...prev, items: prev.items.filter((item) => item.id !== photo.id) }
+          : prev,
+      );
+      setPhotosVersion((v) => v + 1);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Could not delete photo.");
+    } finally {
+      setDeletingPhotoId(null);
+    }
+  }
+
+  function openPhotoLightbox(list: ClientLocationPhoto[], startId: string) {
+    const entries = list.map((item) => photoToFileEntry(item, client.locations));
+    const idx = list.findIndex((item) => item.id === startId);
+    if (idx >= 0) setPhotoPreview({ entries, index: idx });
+  }
+
+  function onDropBulk(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragActive(false);
+    const dropped = Array.from(event.dataTransfer.files ?? []);
+    if (dropped.length === 0) return;
+    const targetLocationId = activePhotoFilter !== "all" && activePhotoFilter !== "unassigned" ? activePhotoFilter : null;
+    void handleUploadFiles(dropped, targetLocationId);
+  }
+
+  const bulkUploadLocationId = activePhotoFilter !== "all" && activePhotoFilter !== "unassigned" ? activePhotoFilter : null;
+
   return (
     <div className="space-y-6 border-t border-line bg-raised/30 px-5 py-5">
+      {/* Default client margin */}
+      <section aria-label="Default margin" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5">
+        <div className="min-w-0">
+          <h4 className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+            <Percent size={13.5} className="text-muted" aria-hidden="true" />
+            Default margin
+          </h4>
+          <p className="mt-0.5 text-[11.5px] text-muted">
+            Applied automatically whenever you pick this client in a chat. You can still override it per job.
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="inline-flex items-center rounded-lg border border-line bg-raised/50 px-2 py-1 focus-within:border-accent focus-within:bg-panel">
+            <input
+              key={client.marginPercent}
+              type="number"
+              min={0}
+              max={100}
+              step="0.5"
+              defaultValue={client.marginPercent}
+              aria-label={`Default margin for ${client.name}`}
+              onFocus={(event) => event.currentTarget.select()}
+              onBlur={(event) => {
+                const raw = event.currentTarget.value.trim();
+                if (raw === "") {
+                  event.currentTarget.value = String(client.marginPercent);
+                  return;
+                }
+                const next = clampClientMargin(raw);
+                if (next !== client.marginPercent) change((current) => ({ ...current, marginPercent: next }));
+                else event.currentTarget.value = String(client.marginPercent);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+              className="w-12 bg-transparent text-right font-mono text-[13px] font-semibold text-ink outline-none"
+            />
+            <span className="ml-1 text-xs font-medium text-muted">%</span>
+          </span>
+          {client.marginPercent !== DEFAULT_CLIENT_MARGIN ? (
+            <button
+              type="button"
+              onClick={() => change((current) => ({ ...current, marginPercent: DEFAULT_CLIENT_MARGIN }))}
+              className="text-[11px] text-muted underline-offset-2 transition-colors hover:text-ink hover:underline"
+            >
+              Reset to {DEFAULT_CLIENT_MARGIN}%
+            </button>
+          ) : null}
+        </div>
+      </section>
+
       <section aria-label="Contacts">
         <div className="flex items-center justify-between">
           <h4 className="flex items-center gap-1.5 text-[13px] font-medium">
@@ -214,7 +534,12 @@ function ClientDetail({
           </h4>
           <button
             type="button"
-            onClick={() => change((current) => ({ ...current, locations: [...current.locations, { id: newId("location"), place: "", spot: "", widthMm: 0, heightMm: 0, depthMm: 0 }] }))}
+            onClick={() =>
+              change((current) => ({
+                ...current,
+                locations: [...current.locations, { id: newId("location"), place: "", spot: "", widthMm: 0, heightMm: 0, depthMm: 0, notes: "" }],
+              }))
+            }
             className="btn btn-secondary px-2.5 py-1 text-xs"
           >
             <Plus size={13} strokeWidth={2.5} aria-hidden="true" />
@@ -222,10 +547,12 @@ function ClientDetail({
           </button>
         </div>
         {client.locations.length === 0 ? (
-          <p className="mt-2 text-xs text-muted">No locations yet. Add each place a stand goes, and how much room there is.</p>
+          <p className="mt-2 text-xs text-muted">
+            No locations yet. Add each place a stand goes, or bulk-upload site photos below first.
+          </p>
         ) : (
           <div className="mt-2 overflow-hidden rounded-lg border border-line bg-panel">
-            <div className="grid grid-cols-[1.3fr_1.2fr_4.5rem_4.5rem_4.5rem_4.5rem] gap-1 border-b border-line bg-raised/50 px-2 py-1.5 text-[11px] text-subtle">
+            <div className="grid grid-cols-[1.3fr_1.2fr_4.5rem_4.5rem_4.5rem_6.25rem] gap-1 border-b border-line bg-raised/50 px-2 py-1.5 text-[11px] text-subtle">
               <span className="px-2">Place</span>
               <span className="px-2">Where inside</span>
               <span className="px-2 text-right">Width mm</span>
@@ -234,33 +561,329 @@ function ClientDetail({
               <span />
             </div>
             <ul className="divide-y divide-line">
-              {client.locations.map((location) => (
-                <li key={location.id} className="grid grid-cols-[1.3fr_1.2fr_4.5rem_4.5rem_4.5rem_4.5rem] items-center gap-1 px-2 py-1">
-                  <TextCell value={location.place} label="Place" placeholder="Dbayeh" onCommit={(place) => editLocation(location.id, { place })} />
-                  <TextCell value={location.spot} label="Where inside" placeholder="Next to the entrance" onCommit={(spot) => editLocation(location.id, { spot })} />
-                  <SizeCell value={location.widthMm} label="Width" onCommit={(widthMm) => editLocation(location.id, { widthMm })} />
-                  <SizeCell value={location.heightMm} label="Height" onCommit={(heightMm) => editLocation(location.id, { heightMm })} />
-                  <SizeCell value={location.depthMm} label="Depth" onCommit={(depthMm) => editLocation(location.id, { depthMm })} />
-                  <span className="flex items-center justify-end">
-                    <CopyButton compact text={locationText(location)} label="Copy this location" />
-                    <button
-                      type="button"
-                      onClick={() => change((current) => ({ ...current, locations: current.locations.filter((item) => item.id !== location.id) }))}
-                      aria-label="Remove this location"
-                      title="Remove"
-                      className="flex h-7 w-7 items-center justify-center rounded-md text-subtle transition-colors hover:bg-danger-soft hover:text-danger"
-                    >
-                      <Trash2 size={14} aria-hidden="true" />
-                    </button>
-                  </span>
-                </li>
-              ))}
+              {client.locations.map((location) => {
+                const locPhotos = photosByLocation.get(location.id) ?? [];
+                const isUploadingHere = uploadingTarget?.locationId === location.id;
+                return (
+                  <li key={location.id} className="px-2 py-1.5">
+                    <div className="grid grid-cols-[1.3fr_1.2fr_4.5rem_4.5rem_4.5rem_6.25rem] items-center gap-1">
+                      <TextCell value={location.place} label="Place" placeholder="Dbayeh" onCommit={(place) => editLocation(location.id, { place })} />
+                      <TextCell value={location.spot} label="Where inside" placeholder="Next to the entrance" onCommit={(spot) => editLocation(location.id, { spot })} />
+                      <SizeCell value={location.widthMm} label="Width" onCommit={(widthMm) => editLocation(location.id, { widthMm })} />
+                      <SizeCell value={location.heightMm} label="Height" onCommit={(heightMm) => editLocation(location.id, { heightMm })} />
+                      <SizeCell value={location.depthMm} label="Depth" onCommit={(depthMm) => editLocation(location.id, { depthMm })} />
+                      <span className="flex items-center justify-end gap-0.5">
+                        <label
+                          title="Upload photos for this location"
+                          aria-label={`Upload photos for ${locationLabel(location)}`}
+                          className={`flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 text-xs transition-colors hover:bg-raised hover:text-ink ${
+                            locPhotos.length > 0 ? "text-accent" : "text-muted"
+                          } ${uploadingTarget ? "pointer-events-none opacity-45" : ""}`}
+                        >
+                          {isUploadingHere ? (
+                            <BrandMark size={13} spinning />
+                          ) : (
+                            <ImagePlus size={14} aria-hidden="true" />
+                          )}
+                          {locPhotos.length > 0 ? <span className="font-mono text-[11px]">{locPhotos.length}</span> : null}
+                          <input
+                            type="file"
+                            multiple
+                            accept="image/*,.heic,.heif"
+                            disabled={Boolean(uploadingTarget)}
+                            className="sr-only"
+                            onChange={(event) => {
+                              const picked = Array.from(event.target.files ?? []);
+                              event.currentTarget.value = "";
+                              void handleUploadFiles(picked, location.id);
+                            }}
+                          />
+                        </label>
+                        <CopyButton compact text={locationText(location)} label="Copy this location" />
+                        <button
+                          type="button"
+                          onClick={() => removeLocation(location.id)}
+                          aria-label="Remove this location"
+                          title="Remove"
+                          className="flex h-7 w-7 items-center justify-center rounded-md text-subtle transition-colors hover:bg-danger-soft hover:text-danger"
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      </span>
+                    </div>
+
+                    {/* Site notes + attached location photo thumbnails */}
+                    <div className="mt-1 flex flex-wrap items-center gap-2 px-1">
+                      <input
+                        key={location.notes}
+                        type="text"
+                        defaultValue={location.notes}
+                        aria-label={`Notes for ${locationLabel(location)}`}
+                        placeholder="Notes (ceiling height, power outlet, obstacles…)"
+                        maxLength={500}
+                        onBlur={(event) => {
+                          const trimmed = event.currentTarget.value.trim();
+                          if (trimmed !== location.notes) editLocation(location.id, { notes: trimmed });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        className="min-w-44 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-[12px] text-muted outline-none transition-colors placeholder:text-subtle/75 hover:bg-raised focus:border-line-strong focus:bg-raised focus:text-ink"
+                      />
+                      {locPhotos.length > 0 ? (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {locPhotos.slice(0, 5).map((photo) => (
+                            <button
+                              key={photo.id}
+                              type="button"
+                              onClick={() => openPhotoLightbox(locPhotos, photo.id)}
+                              title={photo.caption || photo.filename}
+                              className="h-8 w-8 overflow-hidden rounded-md border border-line bg-raised transition-transform hover:scale-105 hover:border-accent"
+                            >
+                              <PhotoThumb photo={photo} />
+                            </button>
+                          ))}
+                          {locPhotos.length > 5 ? (
+                            <button
+                              type="button"
+                              onClick={() => setPhotoFilter(location.id)}
+                              className="flex h-8 items-center justify-center rounded-md border border-line bg-raised px-1.5 font-mono text-[10.5px] text-muted hover:text-ink"
+                            >
+                              +{locPhotos.length - 5}
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
       </section>
 
-      <ClientFilesSection client={client} onOpenQuotation={onOpenQuotation} />
+      {/* Bulk & per-location site photo gallery */}
+      <section aria-label="Location photos">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h4 className="flex items-center gap-1.5 text-[13px] font-medium">
+              <Camera size={14} className="text-muted" aria-hidden="true" />
+              Location photos
+              {!photosLoading && photos.length > 0 ? (
+                <span className="font-mono text-[11px] font-normal text-subtle">{photos.length}</span>
+              ) : null}
+            </h4>
+            {uploadingTarget ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-accent">
+                <BrandMark size={12} spinning />
+                Uploading {uploadingTarget.done}/{uploadingTarget.total}…
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {photos.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-panel p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPhotoFilter("all")}
+                  className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    activePhotoFilter === "all" ? "bg-accent-soft text-accent" : "text-muted hover:text-ink"
+                  }`}
+                >
+                  All<span className="ml-1 font-mono text-[10px] opacity-75">{photos.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPhotoFilter("unassigned")}
+                  className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    activePhotoFilter === "unassigned" ? "bg-accent-soft text-accent" : "text-muted hover:text-ink"
+                  }`}
+                >
+                  Unassigned
+                  {unassignedCount > 0 ? <span className="ml-1 font-mono text-[10px] opacity-75">{unassignedCount}</span> : null}
+                </button>
+                {client.locations.length > 0 ? (
+                  <select
+                    aria-label="Filter photos by location"
+                    value={activePhotoFilter === "all" || activePhotoFilter === "unassigned" ? "" : activePhotoFilter}
+                    onChange={(event) => setPhotoFilter(event.target.value || "all")}
+                    className="max-w-36 rounded-md bg-transparent px-1.5 py-0.5 text-[11px] text-muted outline-none hover:text-ink"
+                  >
+                    <option value="">By location…</option>
+                    {client.locations.map((loc) => {
+                      const count = photosByLocation.get(loc.id)?.length ?? 0;
+                      return (
+                        <option key={loc.id} value={loc.id}>
+                          {locationLabel(loc)} ({count})
+                        </option>
+                      );
+                    })}
+                  </select>
+                ) : null}
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              disabled={Boolean(uploadingTarget)}
+              onClick={() => bulkFileInputRef.current?.click()}
+              className="btn btn-secondary px-2.5 py-1 text-xs disabled:opacity-45"
+            >
+              <Upload size={13} strokeWidth={2.2} aria-hidden="true" />
+              Upload photos
+            </button>
+            <input
+              ref={bulkFileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.heic,.heif"
+              className="sr-only"
+              onChange={(event) => {
+                const picked = Array.from(event.target.files ?? []);
+                event.currentTarget.value = "";
+                void handleUploadFiles(picked, bulkUploadLocationId);
+              }}
+            />
+          </div>
+        </div>
+
+        {uploadError ? (
+          <p className="mt-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">{uploadError}</p>
+        ) : null}
+
+        <div
+          onDragOver={(event) => {
+            event.preventDefault();
+            if (!dragActive) setDragActive(true);
+          }}
+          onDragLeave={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget as Node)) return;
+            setDragActive(false);
+          }}
+          onDrop={onDropBulk}
+          className={`mt-2 rounded-xl border transition-colors ${
+            dragActive
+              ? "border-dashed border-accent bg-accent-soft/35"
+              : photos.length === 0
+                ? "border-dashed border-line bg-panel/70"
+                : "border-transparent"
+          }`}
+        >
+          {photosLoading ? (
+            <div className="flex items-center gap-2 rounded-lg border border-line bg-panel px-3.5 py-4 text-xs text-muted">
+              <BrandMark size={14} spinning />
+              <span>Loading location photos…</span>
+            </div>
+          ) : photosError ? (
+            <p className="px-3 py-3 text-xs text-muted">Could not load location photos for this client.</p>
+          ) : photos.length === 0 ? (
+            <button
+              type="button"
+              disabled={Boolean(uploadingTarget)}
+              onClick={() => bulkFileInputRef.current?.click()}
+              className="flex w-full flex-col items-center justify-center gap-1.5 px-4 py-6 text-center transition-colors hover:bg-raised/40"
+            >
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-raised text-muted">
+                <Camera size={16} strokeWidth={1.8} aria-hidden="true" />
+              </span>
+              <span className="text-xs font-medium text-ink">
+                Drop site photos here or click to upload
+              </span>
+              <span className="max-w-md text-[11px] text-muted">
+                Upload multiple real location photos at once—even before adding locations. Original resolution is preserved so written sizes stay sharp.
+              </span>
+            </button>
+          ) : visiblePhotos.length === 0 ? (
+            <p className="rounded-lg border border-line bg-panel px-3.5 py-4 text-xs text-muted">
+              No photos in this filter. Drop photos here to upload directly.
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4">
+              {visiblePhotos.map((photo) => {
+                const isDeleting = deletingPhotoId === photo.id;
+                return (
+                  <div
+                    key={photo.id}
+                    className="group flex flex-col overflow-hidden rounded-xl border border-line bg-panel transition-colors hover:border-line-strong"
+                  >
+                    <div className="relative aspect-[4/3] w-full overflow-hidden bg-raised">
+                      <button
+                        type="button"
+                        onClick={() => openPhotoLightbox(visiblePhotos, photo.id)}
+                        aria-label={`Preview ${photo.filename}`}
+                        className="block h-full w-full cursor-pointer"
+                      >
+                        <PhotoThumb photo={photo} className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => {
+                          if (window.confirm(`Delete photo "${photo.filename}"?`)) void handleDeletePhoto(photo);
+                        }}
+                        aria-label={`Delete ${photo.filename}`}
+                        title="Delete photo"
+                        className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white opacity-0 backdrop-blur-[2px] transition-opacity hover:bg-danger group-hover:opacity-100 focus:opacity-100 disabled:opacity-40"
+                      >
+                        {isDeleting ? <BrandMark size={11} spinning /> : <Trash2 size={12} aria-hidden="true" />}
+                      </button>
+                      {photo.widthPx && photo.heightPx ? (
+                        <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white/90 backdrop-blur-[2px]">
+                          {photo.widthPx}×{photo.heightPx}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="flex flex-1 flex-col gap-1 p-2">
+                      <select
+                        aria-label={`Location for ${photo.filename}`}
+                        value={photo.locationId ?? ""}
+                        onChange={(event) => void handleAssignPhoto(photo, event.target.value || null)}
+                        className="w-full truncate rounded-md border border-line bg-raised/50 px-1.5 py-1 text-[11px] font-medium text-ink outline-none transition-colors hover:bg-raised focus:border-accent"
+                      >
+                        <option value="">Unassigned</option>
+                        {client.locations.map((loc) => (
+                          <option key={loc.id} value={loc.id}>
+                            {locationLabel(loc)}
+                          </option>
+                        ))}
+                      </select>
+
+                      <input
+                        key={`${photo.id}:${photo.caption}`}
+                        type="text"
+                        defaultValue={photo.caption}
+                        aria-label={`Caption for ${photo.filename}`}
+                        placeholder="Add caption…"
+                        maxLength={300}
+                        onBlur={(event) => void handleCaptionCommit(photo, event.currentTarget.value.trim())}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        className="w-full rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-[11.5px] text-muted outline-none transition-colors placeholder:text-subtle/75 hover:bg-raised focus:border-line-strong focus:bg-raised focus:text-ink"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      <ClientFilesSection client={client} photosVersion={photosVersion} onOpenQuotation={onOpenQuotation} />
+
+      {photoPreview && photoPreview.entries[photoPreview.index] ? (
+        <ClientFilePreviewDialog
+          entries={photoPreview.entries}
+          index={photoPreview.index}
+          onNavigate={(nextIndex) => setPhotoPreview((current) => (current ? { ...current, index: nextIndex } : null))}
+          onOpenQuotation={onOpenQuotation}
+          onClose={() => setPhotoPreview(null)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -301,7 +924,12 @@ function downloadNameFor(entry: ClientFileEntry) {
 }
 
 function isImageEntry(entry: ClientFileEntry) {
-  return entry.kind === "simulation" || entry.mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name);
+  return (
+    entry.kind === "simulation" ||
+    entry.kind === "location_photo" ||
+    entry.mime.startsWith("image/") ||
+    /\.(png|jpe?g|webp|gif|svg|heic|heif)$/i.test(entry.name)
+  );
 }
 
 function isPdfEntry(entry: ClientFileEntry) {
@@ -597,13 +1225,15 @@ function ClientFilePreviewDialog({
   );
 }
 
-type FileFilter = "all" | "quotations" | "chat";
+type FileFilter = "all" | "quotations" | "photos" | "chat";
 
 function ClientFilesSection({
   client,
+  photosVersion,
   onOpenQuotation,
 }: {
   client: Client;
+  photosVersion: number;
   onOpenQuotation?: (chatId: string) => void;
 }) {
   const [state, setState] = useState<
@@ -617,7 +1247,7 @@ function ClientFilesSection({
 
   useEffect(() => {
     let live = true;
-    void loadClientFiles({ id: client.id, name: client.name })
+    void loadClientFiles({ id: client.id, name: client.name, locations: client.locations })
       .then((files) => {
         if (live) setState({ status: "ready", files });
       })
@@ -627,14 +1257,19 @@ function ClientFilesSection({
     return () => {
       live = false;
     };
-  }, [client.id, client.name]);
+  }, [client.id, client.name, client.locations, photosVersion]);
 
   const files = useMemo(() => (state.status === "ready" ? state.files : []), [state]);
   const quotationCount = useMemo(() => files.filter((file) => file.kind === "quotation").length, [files]);
-  const chatFileCount = useMemo(() => files.filter((file) => file.kind !== "quotation").length, [files]);
+  const locationPhotoCount = useMemo(() => files.filter((file) => file.kind === "location_photo").length, [files]);
+  const chatFileCount = useMemo(
+    () => files.filter((file) => file.kind !== "quotation" && file.kind !== "location_photo").length,
+    [files],
+  );
   const shown = useMemo(() => {
     if (filter === "quotations") return files.filter((file) => file.kind === "quotation");
-    if (filter === "chat") return files.filter((file) => file.kind !== "quotation");
+    if (filter === "photos") return files.filter((file) => file.kind === "location_photo");
+    if (filter === "chat") return files.filter((file) => file.kind !== "quotation" && file.kind !== "location_photo");
     return files;
   }, [files, filter]);
 
@@ -678,6 +1313,7 @@ function ClientFilesSection({
               [
                 { id: "all", label: "All", count: files.length },
                 { id: "quotations", label: "Quotations", count: quotationCount },
+                { id: "photos", label: "Location photos", count: locationPhotoCount },
                 { id: "chat", label: "Chat files", count: chatFileCount },
               ] as const
             ).map((tab) => {
@@ -772,6 +1408,11 @@ function ClientFilesSection({
                             Simulation
                           </span>
                         ) : null}
+                        {entry.kind === "location_photo" ? (
+                          <span className="shrink-0 rounded-md bg-raised px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                            Site photo
+                          </span>
+                        ) : null}
                       </span>
                       <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
                         {entry.kind === "quotation" && typeof entry.grandTotalCents === "number" && entry.grandTotalCents > 0 ? (
@@ -858,9 +1499,13 @@ export function ClientsSettings({
     const needle = search.trim().toLowerCase();
     const sorted = [...clients].sort((a, b) => a.name.localeCompare(b.name));
     if (!needle) return sorted;
-    // Search finds a client by name, contact, phone, email, or place.
+    // Search finds a client by name, contact, phone, email, or place/spot/notes.
     return sorted.filter((client) =>
-      [client.name, ...client.contacts.flatMap((item) => [item.name, item.phone, item.email]), ...client.locations.map((item) => item.place)].some((value) => value.toLowerCase().includes(needle)),
+      [
+        client.name,
+        ...client.contacts.flatMap((item) => [item.name, item.phone, item.email]),
+        ...client.locations.flatMap((item) => [item.place, item.spot, item.notes]),
+      ].some((value) => value.toLowerCase().includes(needle)),
     );
   }, [clients, search]);
 
@@ -955,6 +1600,16 @@ export function ClientsSettings({
                       }}
                       className="min-w-0 flex-1 rounded-md bg-transparent px-2 py-1.5 text-[13px] font-medium outline-none transition-colors hover:bg-raised focus:bg-raised"
                     />
+                    <span
+                      title={`Default margin ${client.marginPercent}%`}
+                      className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
+                        client.marginPercent !== DEFAULT_CLIENT_MARGIN
+                          ? "bg-accent-soft font-medium text-accent"
+                          : "bg-raised/70 text-subtle"
+                      }`}
+                    >
+                      {client.marginPercent}%
+                    </span>
                     <span className="shrink-0 text-xs text-subtle">
                       {client.contacts.length} {client.contacts.length === 1 ? "contact" : "contacts"} · {client.locations.length} {client.locations.length === 1 ? "location" : "locations"}
                     </span>

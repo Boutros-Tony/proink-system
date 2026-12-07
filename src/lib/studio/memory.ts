@@ -24,18 +24,24 @@ export type ClientContactInfo = {
 };
 
 export type ClientLocationInfo = {
+  id?: string;
   place: string;
   spot: string;
   widthMm: number;
   heightMm: number;
   depthMm: number;
+  notes?: string;
+  photoCount?: number;
 };
 
 export type ClientProfile = {
   id: string;
   name: string;
+  marginPercent?: number;
   contacts: ClientContactInfo[];
   locations: ClientLocationInfo[];
+  photoCount?: number;
+  unassignedPhotoCount?: number;
 };
 
 export type ClientLookupItem = ClientProfile & {
@@ -133,10 +139,13 @@ export function formatLocationSize(loc: Pick<ClientLocationInfo, "widthMm" | "he
   return parts.join(" × ");
 }
 
-/** Compact prompt block for the currently selected job's client (contacts + locations/sizes). */
+/** Compact prompt block for the currently selected job's client (margin, contacts, locations/sizes & site photo counts). */
 export function formatClientContext(profile: ClientProfile | null): string {
   if (!profile) return "";
   const lines: string[] = [`Client: ${profile.name}`];
+  if (typeof profile.marginPercent === "number" && Number.isFinite(profile.marginPercent)) {
+    lines.push(`Default margin: ${profile.marginPercent}%`);
+  }
   if (profile.contacts.length > 0) {
     lines.push("Contacts:");
     for (const c of profile.contacts.slice(0, 10)) {
@@ -148,8 +157,19 @@ export function formatClientContext(profile: ClientProfile | null): string {
     lines.push("Saved locations and available spot sizes:");
     for (const loc of profile.locations.slice(0, 20)) {
       const place = [loc.place, loc.spot].filter(Boolean).join(" — ") || "Unnamed spot";
-      lines.push(`- ${place}: ${formatLocationSize(loc)}`);
+      const extras: string[] = [];
+      if (loc.notes?.trim()) extras.push(`notes: ${loc.notes.trim()}`);
+      if (loc.photoCount && loc.photoCount > 0) {
+        extras.push(`${loc.photoCount} site ${loc.photoCount === 1 ? "photo" : "photos"}`);
+      }
+      const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
+      lines.push(`- ${place}: ${formatLocationSize(loc)}${suffix}`);
     }
+  }
+  if (profile.unassignedPhotoCount && profile.unassignedPhotoCount > 0) {
+    lines.push(
+      `Unassigned location photos on file: ${profile.unassignedPhotoCount} ${profile.unassignedPhotoCount === 1 ? "photo" : "photos"}`,
+    );
   }
   return `<client-context>\n${lines.join("\n")}\n</client-context>`;
 }
@@ -212,48 +232,67 @@ function normalizeRowLesson(row: Record<string, unknown>): StudioLesson {
   };
 }
 
-/** Load the open job's client profile (contacts & locations) from Supabase. */
+/** Load the open job's client profile (margin, contacts, locations & site photo counts) from Supabase. */
 export async function loadActiveClientContext(
   gate: StudioGate,
   ref: { clientId?: string | null; clientName?: string | null },
 ): Promise<ClientProfile | null> {
   const trimmedName = ref.clientName?.trim() ?? "";
-  let clientRow: { id: string; name: string } | null = null;
+  let clientRow: { id: string; name: string; marginPercent: number } | null = null;
+
+  const parseMargin = (val: unknown) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n * 10) / 10)) : 20;
+  };
 
   if (isUuid(ref.clientId)) {
     const { data } = await gate.supabase
       .from("studio_clients")
-      .select("id, name")
+      .select("id, name, margin_percent")
       .eq("id", ref.clientId)
       .maybeSingle();
-    if (data) clientRow = { id: String(data.id), name: String(data.name) };
+    if (data) clientRow = { id: String(data.id), name: String(data.name), marginPercent: parseMargin(data.margin_percent) };
   }
 
   if (!clientRow && trimmedName) {
     const { data } = await gate.supabase
       .from("studio_clients")
-      .select("id, name")
+      .select("id, name, margin_percent")
       .ilike("name", escapeIlike(trimmedName))
       .limit(1)
       .maybeSingle();
-    if (data) clientRow = { id: String(data.id), name: String(data.name) };
+    if (data) clientRow = { id: String(data.id), name: String(data.name), marginPercent: parseMargin(data.margin_percent) };
   }
 
   if (!clientRow) {
-    return trimmedName ? { id: "", name: trimmedName, contacts: [], locations: [] } : null;
+    return trimmedName ? { id: "", name: trimmedName, marginPercent: 20, contacts: [], locations: [] } : null;
   }
 
-  const [contactsRes, locationsRes] = await Promise.all([
+  const [contactsRes, locationsRes, photosRes] = await Promise.all([
     gate.supabase.from("studio_client_contacts").select("name, role, phone, email").eq("client_id", clientRow.id),
     gate.supabase
       .from("studio_client_locations")
-      .select("place, spot, width_mm, height_mm, depth_mm")
+      .select("id, place, spot, width_mm, height_mm, depth_mm, notes")
       .eq("client_id", clientRow.id),
+    gate.supabase.from("studio_client_photos").select("location_id").eq("client_id", clientRow.id),
   ]);
+
+  const photoCountsByLoc = new Map<string, number>();
+  let totalPhotos = 0;
+  let unassignedPhotos = 0;
+  for (const row of photosRes.data ?? []) {
+    totalPhotos += 1;
+    const lid = typeof row.location_id === "string" && row.location_id ? row.location_id : null;
+    if (lid) photoCountsByLoc.set(lid, (photoCountsByLoc.get(lid) ?? 0) + 1);
+    else unassignedPhotos += 1;
+  }
 
   return {
     id: clientRow.id,
     name: clientRow.name,
+    marginPercent: clientRow.marginPercent,
+    photoCount: totalPhotos,
+    unassignedPhotoCount: unassignedPhotos,
     contacts: (contactsRes.data ?? []).map((c) => ({
       name: String(c.name ?? ""),
       role: String(c.role ?? ""),
@@ -261,11 +300,14 @@ export async function loadActiveClientContext(
       email: String(c.email ?? ""),
     })),
     locations: (locationsRes.data ?? []).map((loc) => ({
+      id: String(loc.id ?? ""),
       place: String(loc.place ?? ""),
       spot: String(loc.spot ?? ""),
       widthMm: Number(loc.width_mm) || 0,
       heightMm: Number(loc.height_mm) || 0,
       depthMm: Number(loc.depth_mm) || 0,
+      notes: String(loc.notes ?? ""),
+      photoCount: photoCountsByLoc.get(String(loc.id ?? "")) ?? 0,
     })),
   };
 }
@@ -283,7 +325,7 @@ export function matchClients(profiles: ClientProfile[], rawQuery: string): Clien
       const contactsBlob = foldText(
         profile.contacts.map((c) => `${c.name} ${c.role} ${c.phone} ${c.email}`).join(" "),
       );
-      const locationsBlob = foldText(profile.locations.map((l) => `${l.place} ${l.spot}`).join(" "));
+      const locationsBlob = foldText(profile.locations.map((l) => `${l.place} ${l.spot} ${l.notes ?? ""}`).join(" "));
       const fullBlob = `${nameFold} ${contactsBlob} ${locationsBlob}`;
       const phonesDigits = profile.contacts.map((c) => c.phone.replace(/\D+/g, "")).join(" ");
 
@@ -324,10 +366,11 @@ export async function lookupClients(
 ): Promise<{ totalClients: number; clients: ClientLookupItem[] }> {
   const limit = Math.min(Math.max(input.limit ?? 8, 1), 25);
 
-  const [clientsRes, contactsRes, locationsRes] = await Promise.all([
-    gate.supabase.from("studio_clients").select("id, name").order("name"),
+  const [clientsRes, contactsRes, locationsRes, photosRes] = await Promise.all([
+    gate.supabase.from("studio_clients").select("id, name, margin_percent").order("name"),
     gate.supabase.from("studio_client_contacts").select("client_id, name, role, phone, email"),
-    gate.supabase.from("studio_client_locations").select("client_id, place, spot, width_mm, height_mm, depth_mm"),
+    gate.supabase.from("studio_client_locations").select("id, client_id, place, spot, width_mm, height_mm, depth_mm, notes"),
+    gate.supabase.from("studio_client_photos").select("client_id, location_id"),
   ]);
 
   const contactsByClient = new Map<string, ClientContactInfo[]>();
@@ -343,26 +386,51 @@ export async function lookupClients(
     contactsByClient.set(cid, list);
   }
 
+  const photosByClient = new Map<string, { total: number; unassigned: number }>();
+  const photosByLocation = new Map<string, number>();
+  for (const row of photosRes.data ?? []) {
+    const cid = String(row.client_id);
+    const stats = photosByClient.get(cid) ?? { total: 0, unassigned: 0 };
+    stats.total += 1;
+    const lid = typeof row.location_id === "string" && row.location_id ? row.location_id : null;
+    if (lid) photosByLocation.set(lid, (photosByLocation.get(lid) ?? 0) + 1);
+    else stats.unassigned += 1;
+    photosByClient.set(cid, stats);
+  }
+
   const locationsByClient = new Map<string, ClientLocationInfo[]>();
   for (const row of locationsRes.data ?? []) {
     const cid = String(row.client_id);
+    const lid = String(row.id ?? "");
     const list = locationsByClient.get(cid) ?? [];
     list.push({
+      id: lid,
       place: String(row.place ?? ""),
       spot: String(row.spot ?? ""),
       widthMm: Number(row.width_mm) || 0,
       heightMm: Number(row.height_mm) || 0,
       depthMm: Number(row.depth_mm) || 0,
+      notes: String(row.notes ?? ""),
+      photoCount: photosByLocation.get(lid) ?? 0,
     });
     locationsByClient.set(cid, list);
   }
 
-  const allProfiles: ClientProfile[] = (clientsRes.data ?? []).map((row) => ({
-    id: String(row.id),
-    name: String(row.name ?? ""),
-    contacts: contactsByClient.get(String(row.id)) ?? [],
-    locations: locationsByClient.get(String(row.id)) ?? [],
-  }));
+  const allProfiles: ClientProfile[] = (clientsRes.data ?? []).map((row) => {
+    const cid = String(row.id);
+    const parsedMargin = Number(row.margin_percent);
+    const marginPercent = Number.isFinite(parsedMargin) ? Math.min(100, Math.max(0, Math.round(parsedMargin * 10) / 10)) : 20;
+    const photoStats = photosByClient.get(cid) ?? { total: 0, unassigned: 0 };
+    return {
+      id: cid,
+      name: String(row.name ?? ""),
+      marginPercent,
+      photoCount: photoStats.total,
+      unassignedPhotoCount: photoStats.unassigned,
+      contacts: contactsByClient.get(cid) ?? [],
+      locations: locationsByClient.get(cid) ?? [],
+    };
+  });
 
   let matched: ClientProfile[];
   if (isUuid(input.clientId)) {

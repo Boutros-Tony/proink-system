@@ -2,7 +2,7 @@
 
 import { Check, ChevronDown, Plus, UserRound } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
-import { addClient, findClientByName, getClients, getServerClients, subscribeClients, type Client } from "@/lib/studio/clients";
+import { DEFAULT_CLIENT_MARGIN, addClient, findClientByName, getClients, getServerClients, subscribeClients, type Client } from "@/lib/studio/clients";
 
 export type ChatClient = { id: string | null; name: string };
 
@@ -162,6 +162,11 @@ export function ClientPicker({
                 className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors ${index === activeIndex ? "bg-raised" : ""}`}
               >
                 <span className="min-w-0 flex-1 truncate">{client.name}</span>
+                {client.marginPercent !== DEFAULT_CLIENT_MARGIN ? (
+                  <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-muted tabular-nums">
+                    {client.marginPercent}%
+                  </span>
+                ) : null}
                 {client.id === value.id ? <Check size={14} strokeWidth={2.5} className="shrink-0 text-accent" aria-hidden="true" /> : null}
               </button>
             </li>

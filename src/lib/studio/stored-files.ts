@@ -1,10 +1,10 @@
 /** Buckets a chat may read back. Any other name in an sb:// link is refused. */
-const STUDIO_FILE_BUCKETS = new Set(["studio-attachments", "studio-simulations"]);
+const STUDIO_FILE_BUCKETS = new Set(["studio-attachments", "studio-simulations", "studio-client-photos"]);
 
 /** A stored file larger than this is not loaded into the model request. */
 export const MAX_STORED_FILE_BYTES = 12_000_000;
 
-export type StudioFileBucket = "studio-attachments" | "studio-simulations";
+export type StudioFileBucket = "studio-attachments" | "studio-simulations" | "studio-client-photos";
 
 /** An sb:// link for one of the studio buckets. Anything else is refused. */
 export function readStoredFileLink(url: string): { bucket: StudioFileBucket; path: string } | null {

@@ -5,7 +5,7 @@ import { readPriceBook, type PriceBook, type PriceItem } from "@/lib/systems/mat
 import { createEmptyDesign } from "@/lib/systems/modular/patch";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 import { installAssets, localAssets, onAssetSaved, type StudioAsset } from "./assets";
-import { getClients, replaceClients, subscribeClients, type Client } from "./clients";
+import { clampClientMargin, getClients, replaceClients, subscribeClients, type Client } from "./clients";
 import { getCosting, setCosting, subscribeCosting } from "./costing";
 import { getJob, setJob, subscribeJob, type SourceKind } from "./job";
 import { getBooth, replaceBooth, subscribeBooth } from "./local-booth";
@@ -346,7 +346,7 @@ export async function loadStudio(): Promise<SavedJob[]> {
       sourceKind: row.source_kind,
       clientId: row.client_id,
       clientName: row.client_name ?? "",
-      margin: Number(row.margin_percent) || 20,
+      margin: clampClientMargin(row.margin_percent),
       document: createEmptyDesign(),
       costing: readCosting(null),
       messages: [],
@@ -609,7 +609,7 @@ export async function loadProjectWork(targetProjectId: string): Promise<LoadedPr
     clientId: (data.client_id as string | null) ?? null,
     clientName: (data.client_name as string | null) ?? "",
     sourceKind: (data.source_kind as SourceKind) ?? "description",
-    margin: Number(data.margin_percent) || 20,
+    margin: clampClientMargin(data.margin_percent),
   };
 }
 
@@ -853,42 +853,153 @@ async function pullClients(supabase: ReturnType<typeof client>) {
       clients.data.map((row) => ({
         id: row.id,
         name: row.name,
+        marginPercent: clampClientMargin(row.margin_percent),
         createdAt: Date.parse(row.created_at) || 0,
-        contacts: (contacts.data ?? []).filter((item) => item.client_id === row.id).map((item) => ({ id: item.id, name: item.name, role: item.role, phone: item.phone, email: item.email })),
-        locations: (locations.data ?? []).filter((item) => item.client_id === row.id).map((item) => ({
-          id: item.id,
-          place: item.place,
-          spot: item.spot,
-          widthMm: item.width_mm,
-          heightMm: item.height_mm,
-          depthMm: item.depth_mm,
-        })),
+        contacts: (contacts.data ?? [])
+          .filter((item) => item.client_id === row.id)
+          .map((item) => ({ id: item.id, name: item.name, role: item.role, phone: item.phone, email: item.email })),
+        locations: (locations.data ?? [])
+          .filter((item) => item.client_id === row.id)
+          .map((item) => ({
+            id: item.id,
+            place: item.place,
+            spot: item.spot,
+            widthMm: item.width_mm,
+            heightMm: item.height_mm,
+            depthMm: item.depth_mm,
+            notes: typeof item.notes === "string" ? item.notes : "",
+          })),
       })),
     ),
   );
 }
 
+let clientsWriteChain: Promise<void> = Promise.resolve();
+
 async function saveClients() {
-  await writeClients(getClients());
+  clientsWriteChain = clientsWriteChain.then(() => writeClients(getClients())).catch(fail);
+  return clientsWriteChain;
+}
+
+/** Flush any pending client/location changes immediately so photo uploads have valid foreign keys. */
+export async function ensureClientsSynced() {
+  cancelScheduled("clients");
+  await saveClients();
 }
 
 async function writeClients(list: Client[]) {
   const supabase = client();
-  const next = list.map((item) => ({ ...item, id: UUID.test(item.id) ? item.id : crypto.randomUUID() }));
-  if (next.some((item, index) => item.id !== list[index]?.id)) apply(() => replaceClients(next));
-  const { error } = await supabase.from("studio_clients").upsert(next.map((item) => ({ id: item.id, name: item.name, created_at: new Date(item.createdAt || Date.now()).toISOString() })));
-  if (error) return fail(error);
+  let idsUpgraded = false;
+  const next: Client[] = list.map((item) => {
+    const id = UUID.test(item.id) ? item.id : crypto.randomUUID();
+    if (id !== item.id) idsUpgraded = true;
+    const contacts = item.contacts.map((contact) => {
+      const cid = UUID.test(contact.id) ? contact.id : crypto.randomUUID();
+      if (cid !== contact.id) idsUpgraded = true;
+      return cid === contact.id ? contact : { ...contact, id: cid };
+    });
+    const locations = item.locations.map((location) => {
+      const lid = UUID.test(location.id) ? location.id : crypto.randomUUID();
+      if (lid !== location.id) idsUpgraded = true;
+      return lid === location.id ? location : { ...location, id: lid };
+    });
+    return {
+      ...item,
+      id,
+      marginPercent: clampClientMargin(item.marginPercent),
+      contacts,
+      locations,
+    };
+  });
+  if (idsUpgraded) apply(() => replaceClients(next));
+
+  if (next.length > 0) {
+    const { error } = await supabase.from("studio_clients").upsert(
+      next.map((item) => ({
+        id: item.id,
+        name: item.name,
+        margin_percent: item.marginPercent,
+        created_at: new Date(item.createdAt || Date.now()).toISOString(),
+      })),
+    );
+    if (error) return fail(error);
+  }
+
   for (const item of next) {
-    await supabase.from("studio_client_contacts").delete().eq("client_id", item.id);
-    await supabase.from("studio_client_locations").delete().eq("client_id", item.id);
-    if (item.contacts.length) {
-      await supabase.from("studio_client_contacts").insert(item.contacts.map((contact) => ({ id: UUID.test(contact.id) ? contact.id : crypto.randomUUID(), client_id: item.id, name: contact.name, role: contact.role, phone: contact.phone, email: contact.email })));
+    const contactRows = item.contacts.map((contact) => ({
+      id: contact.id,
+      client_id: item.id,
+      name: contact.name,
+      role: contact.role,
+      phone: contact.phone,
+      email: contact.email,
+    }));
+    if (contactRows.length > 0) {
+      const { error } = await supabase.from("studio_client_contacts").upsert(contactRows);
+      if (error) return fail(error);
+      const { error: delErr } = await supabase
+        .from("studio_client_contacts")
+        .delete()
+        .eq("client_id", item.id)
+        .not("id", "in", `(${contactRows.map((row) => `"${row.id}"`).join(",")})`);
+      if (delErr) return fail(delErr);
+    } else {
+      const { error: delErr } = await supabase.from("studio_client_contacts").delete().eq("client_id", item.id);
+      if (delErr) return fail(delErr);
     }
-    if (item.locations.length) {
-      await supabase.from("studio_client_locations").insert(item.locations.map((location) => ({ id: UUID.test(location.id) ? location.id : crypto.randomUUID(), client_id: item.id, place: location.place, spot: location.spot, width_mm: location.widthMm, height_mm: location.heightMm, depth_mm: location.depthMm })));
+
+    const locationRows = item.locations.map((location) => ({
+      id: location.id,
+      client_id: item.id,
+      place: location.place,
+      spot: location.spot,
+      width_mm: location.widthMm,
+      height_mm: location.heightMm,
+      depth_mm: location.depthMm,
+      notes: location.notes,
+    }));
+    if (locationRows.length > 0) {
+      const { error } = await supabase.from("studio_client_locations").upsert(locationRows);
+      if (error) return fail(error);
+      const { error: delErr } = await supabase
+        .from("studio_client_locations")
+        .delete()
+        .eq("client_id", item.id)
+        .not("id", "in", `(${locationRows.map((row) => `"${row.id}"`).join(",")})`);
+      if (delErr) return fail(delErr);
+    } else {
+      const { error: delErr } = await supabase.from("studio_client_locations").delete().eq("client_id", item.id);
+      if (delErr) return fail(delErr);
     }
   }
-  await dropMissing(supabase, "studio_clients", "id", next.map((item) => item.id));
+
+  // Clean up any removed clients along with their stored location photos.
+  const keepIds = new Set(next.map((item) => item.id));
+  const { data: existingClients, error: listErr } = await supabase.from("studio_clients").select("id");
+  if (listErr) return fail(listErr);
+  const removedClientIds = (existingClients ?? [])
+    .map((row) => String(row.id))
+    .filter((id) => !keepIds.has(id));
+  if (removedClientIds.length > 0) {
+    const { data: orphanPhotos } = await supabase
+      .from("studio_client_photos")
+      .select("bucket, path")
+      .in("client_id", removedClientIds);
+    const byBucket = new Map<string, string[]>();
+    for (const photo of orphanPhotos ?? []) {
+      const bucket = String(photo.bucket || "studio-client-photos");
+      const path = String(photo.path || "");
+      if (!path) continue;
+      const bucketPaths = byBucket.get(bucket) ?? [];
+      bucketPaths.push(path);
+      byBucket.set(bucket, bucketPaths);
+    }
+    if (byBucket.size > 0) {
+      await Promise.all([...byBucket.entries()].map(([bucket, paths]) => supabase.storage.from(bucket).remove(paths)));
+    }
+    const { error: dropErr } = await supabase.from("studio_clients").delete().in("id", removedClientIds);
+    if (dropErr) fail(dropErr);
+  }
 }
 
 async function saveCostingFor(targetProjectId: string, costing: Costing) {
@@ -987,7 +1098,7 @@ function readJob(row: ChatRow): SavedJob[] {
       sourceKind: project.source_kind,
       clientId: project.client_id,
       clientName: project.client_name ?? "",
-      margin: Number(project.margin_percent) || 20,
+      margin: clampClientMargin(project.margin_percent),
       document,
       costing,
       messages: Array.isArray(row.messages) ? (row.messages as UIMessage[]) : [],

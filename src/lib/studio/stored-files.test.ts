@@ -4,9 +4,10 @@ import { expandStoredFiles, type StudioGate } from "./server-data";
 import { MAX_STORED_FILE_BYTES, readStoredFileLink, storedFileFailure } from "./stored-files";
 
 describe("stored file links", () => {
-  it("accepts the two studio buckets and refuses anything else", () => {
+  it("accepts the studio buckets and refuses anything else", () => {
     expect(readStoredFileLink("sb://studio-attachments/p1/sheet.png")).toEqual({ bucket: "studio-attachments", path: "p1/sheet.png" });
     expect(readStoredFileLink("sb://studio-simulations/p1/sim.png")).toEqual({ bucket: "studio-simulations", path: "p1/sim.png" });
+    expect(readStoredFileLink("sb://studio-client-photos/c1/loc.jpg")).toEqual({ bucket: "studio-client-photos", path: "c1/loc.jpg" });
     expect(readStoredFileLink("sb://other-bucket/p1/sheet.png")).toBeNull();
     expect(readStoredFileLink("sb://studio-attachments")).toBeNull();
     expect(readStoredFileLink("https://example.com/sheet.png")).toBeNull();

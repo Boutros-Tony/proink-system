@@ -61,7 +61,7 @@ import {
   type ChatComposerHandle,
   type ChatPanel,
 } from "@/components/workspace/chat-panel";
-import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
+import { ClientPicker, type ChatClient } from "@/components/workspace/client-picker";
 import { CuttingPreview } from "@/components/workspace/cutting-preview";
 import { EditPanel } from "@/components/workspace/edit-panel";
 import { ProfileMenu } from "@/components/workspace/profile-menu";
@@ -78,6 +78,7 @@ import { providerById } from "@/lib/ai/models";
 import { addModelFile } from "@/lib/files/add-model";
 import type { OpenedProject } from "@/lib/files/project-file";
 import { getAssets, restoreAssets } from "@/lib/studio/assets";
+import { clientMarginFor } from "@/lib/studio/clients";
 import {
   ensureSimulationLoaded,
   getActiveProjectId,
@@ -379,7 +380,7 @@ function Workspace({
   const job = useSyncExternalStore(subscribeJob, getJob, getServerJob);
   const client = job.client;
   const margin = job.margin;
-  const setClient = (next: ChatClient) => setJob({ client: next });
+  const setClient = (next: ChatClient) => setJob({ client: next, margin: clientMarginFor(next) });
   const setMargin = (next: number) => setJob({ margin: next });
   const jobTitle = client.name || "Exhibition booth";
   const [fileError, setFileError] = useState<string | null>(null);
@@ -634,7 +635,6 @@ function Workspace({
         }
       },
       newChat: () => {
-        setJob({ client: NO_CLIENT, margin: 20, sourceKind: "description" });
         setActiveTab(null);
         setRailPinned(false);
         setUpdatedTabs(new Set());
