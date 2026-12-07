@@ -83,6 +83,7 @@ import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
 import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
+import { extractTitleSignals } from "@/lib/ai/chat-title-context";
 import { inspectionLine, withDuration } from "@/lib/ai/chat-timing";
 import { findingIdsToAccept } from "@/lib/ai/kept-findings";
 import { canContinueTurn, clearContinuationFlag } from "@/lib/ai/turn-continuation";
@@ -380,6 +381,8 @@ export function ChatProvider({
   const creatingDraftRef = useRef<Promise<SavedJob> | null>(null);
   /** Last saved chat metadata per chatId so opening/switching a chat never triggers redundant DB writes. */
   const savedMetaRef = useRef(new Map<string, { title: string; mode: ChatMode }>());
+  /** Chats that already have a finalized title (loaded existing chats or newly auto-titled chats). */
+  const titledChatsRef = useRef(new Set<string>());
   /** Set while the tab lets go of a reply to open another chat, so that is not shown as a stop. */
   const detaching = useRef(false);
   const readyRef = useRef(true);
@@ -518,6 +521,37 @@ export function ChatProvider({
     [onDocument],
   );
 
+  /** Generate a crisp short title once in the background after the first reply finishes, without blocking or surfacing errors. */
+  async function requestAutoTitle(targetChatId: string, targetProjectId: string, history: UIMessage[]) {
+    if (titledChatsRef.current.has(targetChatId)) return;
+    const signals = extractTitleSignals(history, {
+      clientName: getJob().client.name,
+      partNames: getBooth().parts.slice(0, 10).map((part) => part.name),
+      mode: storedModeForSkill(skillRef.current),
+    });
+    if (signals.userTexts.length === 0 && signals.assistantTexts.length === 0 && signals.filenames.length === 0) return;
+    titledChatsRef.current.add(targetChatId);
+    try {
+      const response = await fetch("/api/chat/title", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chatId: targetChatId, projectId: targetProjectId, signals }),
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => null)) as { title?: unknown; spend?: unknown } | null;
+      if (!payload) return;
+      recordSpend(payload);
+      const nextTitle = typeof payload.title === "string" ? payload.title.trim() : "";
+      if (!nextTitle) return;
+      const prevMeta = savedMetaRef.current.get(targetChatId);
+      savedMetaRef.current.set(targetChatId, { title: nextTitle, mode: prevMeta?.mode ?? storedModeForSkill(skillRef.current) });
+      jobs.current = jobs.current.map((job) => (job.chatId === targetChatId ? { ...job, title: nextTitle } : job));
+      setThreads((current) => current.map((thread) => (thread.id === targetChatId ? { ...thread, title: nextTitle } : thread)));
+    } catch {
+      // Non-critical background enhancement: keep the placeholder title silently.
+    }
+  }
+
   const { messages, sendMessage, status, error, setMessages, clearError, stop, addToolOutput } = useChat({
     transport,
     // Continues only after the user explicitly submits/skips an askUser card. Time-checkpoint continuations wait for the user's Continue click.
@@ -530,6 +564,13 @@ export function ChatProvider({
       recordSpend(message.metadata);
       if (isAbort && !detaching.current) setStopped(true);
       detaching.current = false;
+      if (!isAbort) {
+        const targetChatId = getActiveChatId();
+        const targetProjectId = getActiveProjectId();
+        if (targetChatId && targetProjectId && !titledChatsRef.current.has(targetChatId)) {
+          void requestAutoTitle(targetChatId, targetProjectId, history);
+        }
+      }
     },
   });
   useLayoutEffect(() => {
@@ -587,6 +628,10 @@ export function ChatProvider({
       if (!state.running) {
         setBackground(false);
         void reloadJobWork();
+        const targetProjectId = getActiveProjectId();
+        if (targetProjectId && !titledChatsRef.current.has(id) && state.messages.length >= 2) {
+          void requestAutoTitle(id, targetProjectId, state.messages);
+        }
       }
     };
     void poll();
@@ -615,6 +660,7 @@ export function ChatProvider({
         if (cancel) return;
         for (const job of loaded) {
           savedMetaRef.current.set(job.chatId, { title: job.title, mode: job.mode });
+          titledChatsRef.current.add(job.chatId);
         }
         // Preserve any job created during this visit while the sidebar list was still loading.
         const existingIds = new Set(jobs.current.map((job) => job.chatId));
@@ -673,8 +719,11 @@ export function ChatProvider({
     const mode = storedModeForSkill(skill);
     const prev = savedMetaRef.current.get(activeId);
     if (prev && prev.title === activeTitle && prev.mode === mode) return;
+    const patch: { title?: string; mode?: ChatMode } = {};
+    if (!prev || prev.title !== activeTitle) patch.title = activeTitle;
+    if (!prev || prev.mode !== mode) patch.mode = mode;
     savedMetaRef.current.set(activeId, { title: activeTitle, mode });
-    scheduleChatMeta(activeId, { title: activeTitle, mode });
+    if (Object.keys(patch).length > 0) scheduleChatMeta(activeId, patch);
   }, [ready, isDraft, activeId, activeTitle, skill]);
 
   useEffect(() => {
@@ -857,6 +906,7 @@ export function ChatProvider({
       return;
     }
     savedMetaRef.current.delete(id);
+    titledChatsRef.current.delete(id);
     jobs.current = jobs.current.filter((job) => job.chatId !== id);
     const remaining = threads.filter((thread) => thread.id !== id);
     setThreads(remaining);
@@ -1408,7 +1458,7 @@ function ChatRow({
   onDelete: () => void;
 }) {
   const fullTitle = formatChatTitle(thread.title);
-  const displayTitle = formatChatTitle(thread.title, nested ? 20 : 24);
+  const displayTitle = fullTitle;
   return (
     <li className="group min-w-0">
       <div

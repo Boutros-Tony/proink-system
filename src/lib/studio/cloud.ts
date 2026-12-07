@@ -550,12 +550,16 @@ export async function deleteJob(id: string) {
 }
 
 /** The chat's name and mode. Messages are stored by the server after each reply, never from the browser. */
-export async function saveChatMeta(id: string, meta: { title: string; mode: ChatMode }) {
-  const { error } = await client().from("studio_chats").update(meta).eq("id", id);
+export async function saveChatMeta(id: string, meta: { title?: string; mode?: ChatMode }) {
+  const patch: { title?: string; mode?: ChatMode } = {};
+  if (meta.title !== undefined) patch.title = meta.title;
+  if (meta.mode !== undefined) patch.mode = meta.mode;
+  if (Object.keys(patch).length === 0) return;
+  const { error } = await client().from("studio_chats").update(patch).eq("id", id);
   if (error) fail(error);
 }
 
-export function scheduleChatMeta(id: string, meta: { title: string; mode: ChatMode }) {
+export function scheduleChatMeta(id: string, meta: { title?: string; mode?: ChatMode }) {
   schedule(`chat:${id}`, () => saveChatMeta(id, meta), 400);
 }
 

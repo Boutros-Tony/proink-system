@@ -52,7 +52,9 @@ const RATES: Record<ProviderId, Rate[]> = {
     // Placeholder: Pro-tier rate until the published price is confirmed.
     { prefix: "gemini-4-argon", input: 1.25, output: 10 },
     { prefix: "gemini-3.8-flash", input: 0.3, output: 2.5 },
+    { prefix: "gemini-3.5-flash-lite", input: 0.1, output: 0.4 },
     { prefix: "gemini-3.5-pro", input: 1.25, output: 10 },
+    { prefix: "gemini-2.5-flash-lite", input: 0.1, output: 0.4 },
     { prefix: "gemini-2.5-flash", input: 0.3, output: 2.5 },
     { prefix: "gemini-2.5-pro", input: 1.25, output: 10 },
     { prefix: "gemini-2.0-flash", input: 0.1, output: 0.4 },
