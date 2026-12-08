@@ -83,7 +83,15 @@ import { validateDesign } from "@/lib/systems/modular/validate";
 import { QUOTE_GROUPS } from "@/lib/systems/types";
 import { applyTemplate, getTemplate, templateCatalog } from "@/lib/systems/templates";
 import { readDesignBody } from "@/lib/files/read-design";
-import { spendFor } from "@/lib/ai/spend";
+import {
+  addTokenCounts,
+  countsToTokenUsage,
+  extractTokenCounts,
+  spendFor,
+  type TokenCounts,
+  type TokenUsage,
+} from "@/lib/ai/spend";
+import { recordAiRun } from "@/lib/studio/ai-runs";
 import { mentionNote, readMentions } from "@/lib/studio/mentions";
 import { BLENDER_SECTION, BLENDER_TOOLS } from "@/lib/ai/blender-prompt";
 import { blenderAllowed, failed, lookInBlender, pullFromBlender, pushToBlender, runInBlender } from "@/lib/blender/bridge";
@@ -497,12 +505,15 @@ export async function POST(request: Request) {
       message.role === "assistant" &&
       message.parts.some((part) => isToolUIPart(part) && part.type === "tool-generateStandImage" && part.state === "output-available"),
   );
+  const activeChatId = typeof body.chatId === "string" && body.chatId ? body.chatId : null;
+  const activeProjectId = typeof body.projectId === "string" && body.projectId ? body.projectId : null;
+  let routerUsage: { model: string; usage: TokenUsage } | null = null;
   // Run project save, shop price book, stored chat lookup, and auto-skill routing in parallel.
   const [savedWork, priceBook, storedChatMessages, skill] = await Promise.all([
     saveProjectWork(body.projectId, design.document, body.costing, gate),
     loadShopPriceBook(gate),
-    typeof body.chatId === "string" && body.chatId && rawMessages.length > 1
-      ? loadStoredChatMessages(gate, body.chatId, body.projectId)
+    activeChatId && rawMessages.length > 1
+      ? loadStoredChatMessages(gate, activeChatId, body.projectId)
       : Promise.resolve<UIMessage[]>([]),
     routeSkill({
       currentSkill: requestedSkill,
@@ -511,8 +522,24 @@ export async function POST(request: Request) {
       hasPricedCosts,
       hasSimulation,
       messages: rawMessages,
+      onUsage: (info) => {
+        routerUsage = info;
+      },
     }),
   ]);
+  if (routerUsage) {
+    const logged = routerUsage as { model: string; usage: TokenUsage };
+    after(() =>
+      recordAiRun(gate, {
+        chatId: activeChatId,
+        projectId: activeProjectId,
+        feature: "route_skill",
+        skill,
+        model: logged.model,
+        usage: logged.usage,
+      }),
+    );
+  }
   if (!savedWork) {
     return Response.json({ error: "This job is not open." }, { status: 404 });
   }
@@ -1265,8 +1292,7 @@ export async function POST(request: Request) {
           ];
           const projectId = body.projectId;
           const workerErrors: string[] = [];
-          let totalInputTokens = 0;
-          let totalOutputTokens = 0;
+          let workerTokens: TokenCounts = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
           let sectionsDone = 0;
           let nextIndex = 0;
           const parallelStart = Date.now();
@@ -1362,8 +1388,7 @@ export async function POST(request: Request) {
                     WORKER_CALL_TIMEOUT_MS,
                     abortSignal,
                   );
-                  totalInputTokens += sub.usage.inputTokens ?? 0;
-                  totalOutputTokens += sub.usage.outputTokens ?? 0;
+                  workerTokens = addTokenCounts(workerTokens, extractTokenCounts(sub.usage));
                   commitBatchPlacements(batchValid);
                   console.info(
                     `[assembleSections] ${section.id} batch ${batchIndex + 1}/${totalBatches}: placed ${batchValid.length}/${batchParts.length}${batchRejected ? ` (${batchRejected} rejected)` : ""} in ${((Date.now() - batchStart) / 1000).toFixed(1)}s`,
@@ -1401,9 +1426,16 @@ export async function POST(request: Request) {
               : current.parts;
           const check = checkAssembly(toCheck);
           noteAssemblyIssues(check);
-          const spend = spendFor(providerId, workerModelId, {
-            inputTokens: totalInputTokens,
-            outputTokens: totalOutputTokens,
+          const workerUsage = countsToTokenUsage(workerTokens);
+          const spend = spendFor(providerId, workerModelId, workerUsage);
+          await recordAiRun(gate, {
+            noteId: spend?.id,
+            chatId: activeChatId,
+            projectId: activeProjectId,
+            feature: "assemble",
+            skill,
+            model: workerModelId,
+            usage: workerUsage,
           });
           const note = [
             `Assembled ${sectionsDone} of ${workItems.length} sections in parallel.`,
@@ -1508,6 +1540,15 @@ export async function POST(request: Request) {
               ? current.parts.filter((part) => part.locked || assembled.placed.has(part.id))
               : current.parts;
           const spend = spendFor(providerId, modelId, sub.usage);
+          await recordAiRun(gate, {
+            noteId: spend?.id,
+            chatId: activeChatId,
+            projectId: activeProjectId,
+            feature: "assemble",
+            skill,
+            model: modelId,
+            usage: sub.usage,
+          });
           const rawNote = sub.text.trim().slice(0, 1200);
           const pausedNote =
             waiting.length > 0 && continueTurn
@@ -1601,7 +1642,28 @@ export async function POST(request: Request) {
         inputSchema: z.object({
           description: z.string().min(20).max(4000),
         }),
-        execute: async ({ description }) => generateStandSimulation(imageModelId, description, editFromMessages(messages)),
+        execute: async ({ description }) => {
+          const generated = await generateStandSimulation(imageModelId, description, editFromMessages(messages));
+          if (!("error" in generated)) {
+            await recordAiRun(gate, {
+              noteId: generated.spend?.id,
+              chatId: activeChatId,
+              projectId: activeProjectId,
+              feature: "simulation",
+              skill,
+              model: generated.modelId,
+              usage: generated.usage,
+              images: 1,
+              costMills: generated.spend?.mills,
+            });
+            return {
+              mediaType: generated.mediaType,
+              image: generated.image,
+              ...(generated.spend ? { spend: generated.spend } : {}),
+            };
+          }
+          return generated;
+        },
         toModelOutput: ({ output }) => ({
           type: "text",
           value:
@@ -1715,10 +1777,31 @@ export async function POST(request: Request) {
             lessons: activeLessons,
             abortSignal,
           });
-          if ("error" in outcome) return { error: outcome.error };
+          if ("error" in outcome) {
+            if ("usage" in outcome && outcome.usage) {
+              await recordAiRun(gate, {
+                chatId: activeChatId,
+                projectId: activeProjectId,
+                feature: "inspect",
+                skill,
+                model: modelId,
+                usage: outcome.usage,
+              });
+            }
+            return { error: outcome.error };
+          }
           inspections += 1;
           current = setReview(current, outcome.inspection);
           const spend = spendFor(providerId, modelId, outcome.usage);
+          await recordAiRun(gate, {
+            noteId: spend?.id,
+            chatId: activeChatId,
+            projectId: activeProjectId,
+            feature: "inspect",
+            skill,
+            model: modelId,
+            usage: outcome.usage,
+          });
           return { document: current, inspection: outcome.inspection, ...(spend ? { spend } : {}) };
         },
         toModelOutput: ({ output }) => ({ type: "text", value: briefInspection(output, { ask: !assembleMode }) }),
@@ -1912,6 +1995,24 @@ export async function POST(request: Request) {
     return !hasUnplaced && assembled.issuePartIds.size === 0;
   };
   const modelLabel = `${providerId}/${modelId}`;
+  const chatSpendNoteId = crypto.randomUUID();
+  let stepTokens: TokenCounts = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
+  let streamUsagePromise: Promise<number> | null = null;
+  function persistStreamUsage(usage?: TokenUsage | null) {
+    if (streamUsagePromise) return streamUsagePromise;
+    if (!gate) return Promise.resolve(0);
+    const effective = usage && ((usage.inputTokens ?? 0) > 0 || (usage.outputTokens ?? 0) > 0) ? usage : countsToTokenUsage(stepTokens);
+    streamUsagePromise = recordAiRun(gate, {
+      noteId: chatSpendNoteId,
+      chatId: activeChatId,
+      projectId: activeProjectId,
+      feature: "chat",
+      skill,
+      model: modelId,
+      usage: effective,
+    });
+    return streamUsagePromise;
+  }
   const stream = streamText({
     model: resolved.model,
     system: initialAssemble
@@ -1965,9 +2066,18 @@ export async function POST(request: Request) {
       toolGate.reset();
       timing.stepStart();
     },
-    onStepEnd: () => timing.stepEnd(),
-    onEnd: () => timing.finish(modelLabel),
-    onAbort: () => timing.finish(modelLabel, true),
+    onStepEnd: (event) => {
+      timing.stepEnd();
+      stepTokens = addTokenCounts(stepTokens, extractTokenCounts(event.usage));
+    },
+    onEnd: (event) => {
+      timing.finish(modelLabel);
+      void persistStreamUsage(event.usage);
+    },
+    onAbort: () => {
+      timing.finish(modelLabel, true);
+      void persistStreamUsage(countsToTokenUsage(stepTokens));
+    },
   });
 
   // The browser and the server read their own copy of the reply. The server's copy is read to the end
@@ -1976,7 +2086,7 @@ export async function POST(request: Request) {
   const buildMessageMetadata = ({ part }: { part: { type: string; totalUsage?: Parameters<typeof spendFor>[2] } }) => {
     if (part.type === "start") return { skill };
     if (part.type !== "finish") return undefined;
-    const spend = part.totalUsage ? spendFor(providerId, modelId, part.totalUsage) : undefined;
+    const spend = part.totalUsage ? spendFor(providerId, modelId, part.totalUsage, chatSpendNoteId) : undefined;
     const willContinue = continueTurn && !deadline.aborted && !stopper.signal.aborted;
     const cont = continuationMetadata(willContinue, continuationCount);
     return { ...(spend ? { spend } : {}), ...cont, skill };
@@ -1999,7 +2109,7 @@ export async function POST(request: Request) {
     const done = drain(stored)
       .catch((error: unknown) => console.error("The reply could not be stored", error))
       .finally(async () => {
-        await run.finish();
+        await Promise.all([run.finish(), persistStreamUsage(countsToTokenUsage(stepTokens))]);
         // Silently extract candidate mistake/correction lessons as drafts in the background (zero latency to the user).
         if (
           finalMessages &&
@@ -2016,7 +2126,16 @@ export async function POST(request: Request) {
               clientName: savedWork.clientName,
               messages: finalMessages,
               existingLessons: activeLessons,
-              preferredProvider: providerId,
+              onUsage: async ({ model, usage }) => {
+                await recordAiRun(gate, {
+                  chatId: activeChatId,
+                  projectId: activeProjectId,
+                  feature: "lessons_auto",
+                  skill,
+                  model,
+                  usage,
+                });
+              },
             });
             for (const item of extracted) {
               await saveLessonRecord(gate, {

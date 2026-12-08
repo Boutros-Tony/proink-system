@@ -39,7 +39,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as
 import { createPortal } from "react-dom";
 import { addModelFile } from "@/lib/files/add-model";
 import { recordSpend } from "@/lib/studio/ai-spend";
-import { getStudioSettings } from "@/lib/studio/local-booth";
+import { getActiveChatId, getActiveProjectId } from "@/lib/studio/cloud";
 import { getPriceBook, getServerPriceBook, subscribePriceBook } from "@/lib/studio/price-book";
 import { BrandMark } from "@/components/workspace/brand";
 import { ColorField } from "@/components/workspace/color-field";
@@ -166,13 +166,14 @@ export function EditPanel({
     setSuggesting(true);
     setImportError(null);
     try {
-      const settings = getStudioSettings();
+      const chatId = getActiveChatId();
+      const projectId = getActiveProjectId();
       const response = await fetch("/api/materials/suggest", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          provider: settings.provider,
-          model: settings.model,
+          chatId,
+          projectId,
           pieces: unlabeled.map((part) => ({
             id: part.id,
             name: part.name,
@@ -184,7 +185,7 @@ export function EditPanel({
         }),
       });
       const payload = (await response.json().catch(() => null)) as { error?: string; suggestions?: Array<{ id: string; material: PartMaterial; color: string }> } | null;
-      recordSpend(payload);
+      recordSpend(payload, chatId);
       if (!response.ok || !payload?.suggestions) throw new Error(payload?.error ?? "Materials could not be suggested.");
       let next = document;
       for (const suggestion of payload.suggestions) {

@@ -1,10 +1,11 @@
-import { generateText, type UIMessage } from "ai";
+import { generateText, type LanguageModelUsage, type UIMessage } from "ai";
 import { readMentions } from "../studio/mentions";
 import type { DesignDocument } from "../systems/modular/schema";
+import { DEFAULT_HELPER_MODEL } from "./models";
 import { resolveLanguageModel } from "./resolve-model";
 import { isSkillId, type SkillId } from "./skills";
 
-const ROUTER_MODEL = "gemini-3.8-flash";
+const ROUTER_MODEL = DEFAULT_HELPER_MODEL;
 const ROUTER_TIMEOUT_MS = 4_000;
 
 export type RouteSkillInput = {
@@ -22,6 +23,8 @@ export type RouteSkillInput = {
   messages: UIMessage[];
   /** Optional override for testing. */
   classify?: (prompt: string) => Promise<string>;
+  /** Optional callback to record token usage when the router LLM runs. */
+  onUsage?: (info: { model: string; usage: LanguageModelUsage }) => void;
 };
 
 /** Skills that are valid for the current job state (assemble & check require existing cut-list pieces). */
@@ -192,6 +195,7 @@ export async function routeSkill(input: RouteSkillInput): Promise<SkillId> {
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(ROUTER_TIMEOUT_MS),
     });
+    input.onUsage?.({ model: ROUTER_MODEL, usage: result.usage });
     return parseRoutedSkill(result.text, allowed, safeFallback);
   } catch (error) {
     console.warn("[route-skill] fallback to current skill:", error instanceof Error ? error.message : error);

@@ -1,6 +1,6 @@
-import { generateText, type UIMessage } from "ai";
+import { generateText, type LanguageModelUsage, type UIMessage } from "ai";
 import { z } from "zod";
-import { MODEL_CATALOG, PROVIDERS } from "@/lib/ai/models";
+import { DEFAULT_HELPER_MODEL, DEFAULT_STUDIO_PROVIDER, modelDisplayName } from "@/lib/ai/models";
 import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import {
   formatChatTranscript,
@@ -52,55 +52,28 @@ export function hasCorrectionSignal(messages: UIMessage[]): boolean {
   return false;
 }
 
-/** Preferred model for scanning old chats and auto-learning lessons (high-signal extraction). */
+/** Preferred Google Gemini model for scanning old chats and auto-learning lessons (fast, accurate, ~8x cheaper than Neon). */
 const PREFERRED_LESSON_MODEL = {
-  provider: "google" as const,
-  model: "gemini-4-neon",
-  label: "Gemini 4 Neon",
+  provider: DEFAULT_STUDIO_PROVIDER,
+  model: DEFAULT_HELPER_MODEL,
+  label: modelDisplayName(DEFAULT_HELPER_MODEL),
   effort: "medium" as const,
 };
 
-export function pickFastLessonModel(preferredProvider?: string) {
-  // Always prefer Gemini 4 Neon when Google is configured (high accuracy for spotting workshop mistakes).
-  if (process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-    const neon = resolveLanguageModel(
-      PREFERRED_LESSON_MODEL.provider,
-      PREFERRED_LESSON_MODEL.model,
-      PREFERRED_LESSON_MODEL.effort,
-    );
-    if (!("error" in neon)) {
-      return {
-        ...neon,
-        provider: PREFERRED_LESSON_MODEL.provider,
-        modelId: PREFERRED_LESSON_MODEL.model,
-        label: PREFERRED_LESSON_MODEL.label,
-      };
-    }
-  }
-
-  const standards = MODEL_CATALOG.filter((item) => item.tier === "standard");
-  const ordered = preferredProvider
-    ? [
-        ...standards.filter((item) => item.provider === preferredProvider),
-        ...standards.filter((item) => item.provider !== preferredProvider),
-      ]
-    : standards;
-
-  for (const option of ordered) {
-    const provider = PROVIDERS.find((p) => p.id === option.provider);
-    if (!provider || !process.env[provider.env]) continue;
-    const resolved = resolveLanguageModel(option.provider, option.model, "low");
-    if (!("error" in resolved)) return { ...resolved, provider: option.provider, modelId: option.model, label: option.label };
-  }
-
-  // Fallback to any configured provider default
-  for (const provider of PROVIDERS) {
-    if (!process.env[provider.env]) continue;
-    const resolved = resolveLanguageModel(provider.id, provider.defaultModel, "low");
-    if (!("error" in resolved)) return { ...resolved, provider: provider.id, modelId: provider.defaultModel, label: provider.defaultModel };
-  }
-
-  return null;
+export function pickFastLessonModel() {
+  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) return null;
+  const resolved = resolveLanguageModel(
+    PREFERRED_LESSON_MODEL.provider,
+    PREFERRED_LESSON_MODEL.model,
+    PREFERRED_LESSON_MODEL.effort,
+  );
+  if ("error" in resolved) return null;
+  return {
+    ...resolved,
+    provider: PREFERRED_LESSON_MODEL.provider,
+    modelId: PREFERRED_LESSON_MODEL.model,
+    label: PREFERRED_LESSON_MODEL.label,
+  };
 }
 
 const candidateSchema = z.object({
@@ -163,11 +136,12 @@ export async function extractLessonsFromChat(input: {
   messages: UIMessage[];
   existingLessons: StudioLesson[];
   preferredProvider?: string;
+  onUsage?: (info: { model: string; usage: LanguageModelUsage }) => void | Promise<void>;
 }): Promise<ExtractedLesson[]> {
   const transcript = formatChatTranscript(input.messages, 7500);
   if (transcript.trim().length < 120) return [];
 
-  const chosen = pickFastLessonModel(input.preferredProvider);
+  const chosen = pickFastLessonModel();
   if (!chosen) return [];
 
   const existingSummary = input.existingLessons
@@ -194,6 +168,8 @@ export async function extractLessonsFromChat(input: {
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(45_000),
     });
+
+    await input.onUsage?.({ model: chosen.modelId, usage: res.usage });
 
     return parseLessonJson(res.text).map((item) => ({
       ...item,

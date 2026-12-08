@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { BrandMark } from "@/components/workspace/brand";
+import { notifyUsageChanged } from "@/lib/studio/ai-spend";
 import type { LessonCategory, LessonScope, LessonStatus, StudioLesson } from "@/lib/studio/memory";
 
 type ClientOption = { id: string; name: string };
@@ -270,6 +271,7 @@ export function LessonsSettings({ embedded = false }: { embedded?: boolean }) {
         remaining?: number;
       } | null;
       if (!res.ok) throw new Error(body?.error ?? "Could not scan past chats.");
+      notifyUsageChanged();
       const nextSkipped = resetFromStart
         ? [...(body?.scannedChatIds ?? [])]
         : [...new Set([...scannedIds, ...(body?.scannedChatIds ?? [])])];

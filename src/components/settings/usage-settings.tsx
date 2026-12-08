@@ -1,164 +1,359 @@
 "use client";
 
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { formatCents } from "@/lib/format";
-import { PROVIDERS, type ProviderId } from "@/lib/ai/models";
-import { MILLS_PER_DOLLAR, dollarsToMills, usageReading } from "@/lib/ai/spend";
-import { clearProviderSpend, getAiSpend, getServerAiSpend, setCreditBalance, setReportedSpend, subscribeAiSpend } from "@/lib/studio/ai-spend";
+import { ArrowUpRight, ExternalLink, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { BrandMark } from "@/components/workspace/brand";
+import { modelDisplayName } from "@/lib/ai/models";
+import { formatSpendMills, formatTokenCount } from "@/lib/ai/spend";
+import {
+  fetchUsageSummary,
+  subscribeUsageChanged,
+  type UsageRange,
+  type UsageSummary,
+} from "@/lib/studio/ai-spend";
 
-const BILLING: Record<ProviderId, { href: string; label: string }> = {
-  openai: { href: "https://platform.openai.com/settings/organization/billing/overview", label: "OpenAI billing" },
-  anthropic: { href: "https://console.anthropic.com/settings/billing", label: "Claude billing" },
-  google: { href: "https://aistudio.google.com/billing", label: "AI Studio billing" },
-};
+const RANGES: { id: UsageRange; label: string; heading: string }[] = [
+  { id: "today", label: "Today", heading: "Today" },
+  { id: "7d", label: "7d", heading: "Last 7 days" },
+  { id: "30d", label: "30d", heading: "Last 30 days" },
+  { id: "month", label: "Month", heading: "This month" },
+  { id: "all", label: "All", heading: "All time" },
+];
 
-function formatMills(mills: number) {
-  return formatCents(mills / 1000);
+const AI_STUDIO_BILLING_URL = "https://aistudio.google.com/billing";
+
+function plural(count: number, one: string, many = `${one}s`) {
+  return `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
 }
 
-function MoneyField({ label, ariaLabel, mills, onCommit }: { label: string; ariaLabel: string; mills: number; onCommit: (mills: number) => void }) {
-  const [text, setText] = useState<string | null>(null);
-  const shown = text ?? (mills / MILLS_PER_DOLLAR).toFixed(2);
+export function UsageSettings({
+  embedded = false,
+  onOpenChat,
+}: {
+  embedded?: boolean;
+  onOpenChat?: (chatId: string) => void;
+}) {
+  const [range, setRange] = useState<UsageRange>("30d");
+  const [summary, setSummary] = useState<UsageSummary | null>(null);
+  const [loadedRange, setLoadedRange] = useState<UsageRange | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
-  return (
-    <label className="flex items-center gap-2 text-xs text-muted">
-      {label}
-      <span className="relative">
-        <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" aria-hidden="true">
-          $
-        </span>
-        <input
-          className="field w-28 py-1.5 pr-2.5 pl-6 font-mono text-xs"
-          inputMode="decimal"
-          aria-label={ariaLabel}
-          value={shown}
-          onChange={(event) => setText(event.target.value)}
-          onBlur={(event) => {
-            const raw = (text ?? event.currentTarget.value).replace(/[^0-9.]/g, "");
-            const next = dollarsToMills(Number(raw));
-            if (next !== mills) onCommit(next);
-            setText(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-          }}
-        />
-      </span>
-    </label>
-  );
-}
-
-export function UsageSettings({ embedded = false }: { embedded?: boolean }) {
-  const ledger = useSyncExternalStore(subscribeAiSpend, getAiSpend, getServerAiSpend);
-  const [available, setAvailable] = useState<Record<string, boolean> | null>(null);
+  const loading = loadedRange !== range && summary === null;
 
   useEffect(() => {
-    void fetch("/api/providers")
-      .then((response) => response.json())
-      .then((payload: { available?: Record<string, boolean> }) => setAvailable(payload.available ?? {}))
-      .catch(() => setAvailable({}));
+    const controller = new AbortController();
+    fetchUsageSummary(range, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (!data) {
+          setError("Could not load usage right now.");
+          return;
+        }
+        setError(null);
+        setSummary(data);
+        setLoadedRange(range);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "Could not load usage right now.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRefreshing(false);
+      });
+    return () => controller.abort();
+  }, [range, refreshTick]);
+
+  useEffect(() => {
+    return subscribeUsageChanged(() => {
+      setRefreshTick((tick) => tick + 1);
+    });
   }, []);
 
-  const totals = PROVIDERS.reduce(
-    (sum, provider) => {
-      const account = ledger.accounts[provider.id];
-      const spentMills = account.billedMills + account.spentMills;
-      const reading = usageReading(account.balanceMills, spentMills);
-      return { spent: sum.spent + spentMills, left: sum.left + reading.leftMills };
-    },
-    { spent: 0, left: 0 },
-  );
+  const refresh = useCallback(() => {
+    setRefreshing(true);
+    setRefreshTick((tick) => tick + 1);
+  }, []);
+
+  const activeRangeMeta = RANGES.find((item) => item.id === range) ?? RANGES[2];
+  const headline = summary?.headline;
+  const totalTokens = (headline?.rangeInputTokens ?? 0) + (headline?.rangeOutputTokens ?? 0);
+  const cachedPct =
+    headline && headline.rangeInputTokens > 0
+      ? Math.round((headline.rangeCachedInputTokens / headline.rangeInputTokens) * 100)
+      : 0;
+  const maxFeatureMills = Math.max(1, ...(summary?.byFeature.map((row) => row.mills) ?? [1]));
 
   return (
-    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-3xl px-8 pt-10 pb-20"}>
+    <div className={embedded ? "px-6 py-5 pb-8" : "mx-auto max-w-4xl px-8 pt-10 pb-20"}>
       {!embedded ? (
-        <header>
+        <header className="mb-6">
           <h2 className="text-2xl font-semibold tracking-tight">Usage</h2>
-          <p className="mt-2 max-w-xl text-sm leading-6 text-muted">
-            Copy the credits you bought and what you have already spent from each provider&apos;s billing page. The model key can run the model, and it cannot read that balance. $20 in credits with $0.39 spent shows 2% usage and $19.61 left. Calls from this studio are added until you update Spent.
+          <p className="mt-1.5 max-w-xl text-sm leading-6 text-muted">
+            Estimated Google Gemini spend tracked automatically on the server across every chat, simulation, 3D assembly, check, and background helper.
           </p>
         </header>
       ) : null}
 
-      <p className={`${embedded ? "" : "mt-6"} text-sm text-muted`}>
-        <span className="font-medium text-ink">{formatMills(totals.left)}</span> left across OpenAI, Anthropic, and Google
-        <span className="text-subtle"> · </span>
-        {formatMills(totals.spent)} spent
-      </p>
+      {/* Top controls: Google Gemini status + range selector + billing link */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium ${
+              summary?.googleReady
+                ? "border-success/25 bg-success-soft text-success"
+                : summary
+                  ? "border-danger/25 bg-danger-soft text-danger"
+                  : "border-line bg-panel text-muted"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                summary?.googleReady ? "bg-success" : summary ? "bg-danger" : "bg-subtle"
+              }`}
+              aria-hidden="true"
+            />
+            {summary ? (summary.googleReady ? "Google Gemini connected" : "Gemini API key missing") : "Google Gemini"}
+          </span>
+          <a
+            href={AI_STUDIO_BILLING_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-raised hover:text-ink"
+          >
+            AI Studio billing
+            <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
+          </a>
+        </div>
 
-      <div className="mt-4 space-y-4">
-        {PROVIDERS.map((provider) => {
-          const account = ledger.accounts[provider.id];
-          const spentMills = account.billedMills + account.spentMills;
-          const reading = usageReading(account.balanceMills, spentMills);
-          const ready = available?.[provider.id] === true;
-          const fill = reading.percent >= 90 ? "bg-danger" : "bg-accent";
-          return (
-            <section key={provider.id} aria-labelledby={`${provider.id}-usage`} className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
-              <div className="flex items-start justify-between gap-4 px-5 pt-5">
-                <div className="min-w-0">
-                  <h3 id={`${provider.id}-usage`} className="text-sm font-semibold">
-                    {provider.label}
-                  </h3>
-                  <p className="mt-1 truncate font-mono text-[11px] text-muted">
-                    {provider.defaultModel}
-                    <span className="text-subtle"> · </span>
-                    <span className={ready ? "text-success" : ""}>{available === null ? "Checking the key" : ready ? "Model key ready" : "No model key"}</span>
-                  </p>
-                </div>
-                <p className="text-right">
-                  <span className="block font-mono text-3xl leading-none font-medium tracking-tight">{reading.percent}%</span>
-                  <span className="mt-1 block text-[11px] font-medium tracking-wide text-subtle uppercase">usage</span>
-                </p>
-              </div>
-
-              <div className="px-5 pt-4">
-                <div
-                  className="h-1.5 overflow-hidden rounded-full bg-raised"
-                  role="meter"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={reading.percent}
-                  aria-label={`${provider.label} usage`}
+        <div className="flex items-center gap-1.5">
+          <div className="inline-flex items-center rounded-xl border border-line bg-panel p-0.5" role="tablist" aria-label="Usage timeframe">
+            {RANGES.map((item) => {
+              const active = item.id === range;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setRange(item.id)}
+                  className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    active ? "bg-accent text-on-accent shadow-soft" : "text-muted hover:text-ink"
+                  }`}
                 >
-                  <div className={`h-full rounded-full ${fill}`} style={{ width: `${reading.percent}%` }} />
-                </div>
-                <div className="mt-2 flex items-baseline justify-between gap-3 text-xs">
-                  <span className="text-muted">{formatMills(reading.spentMills)} spent</span>
-                  <span className="font-medium text-ink">{formatMills(reading.leftMills)} left</span>
-                </div>
-                {reading.overMills > 0 ? <p className="mt-2 text-xs text-danger">{formatMills(reading.overMills)} past the balance</p> : null}
-              </div>
-
-              {account.models.length > 0 ? (
-                <ul className="mt-4 divide-y divide-line border-t border-line">
-                  {account.models.map((model) => (
-                    <li key={model.id} className="flex items-center justify-between gap-4 px-5 py-2.5">
-                      <span className="truncate font-mono text-[11px] text-muted">{model.id}</span>
-                      <span className="shrink-0 font-mono text-xs">{formatMills(model.mills)}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
-                <div className="flex flex-wrap items-center gap-4">
-                  <MoneyField label="Credits" ariaLabel={`${provider.label} credits`} mills={account.balanceMills} onCommit={(mills) => setCreditBalance(provider.id, mills)} />
-                  <MoneyField label="Spent" ariaLabel={`${provider.label} spent`} mills={spentMills} onCommit={(mills) => setReportedSpend(provider.id, mills)} />
-                </div>
-                <div className="flex items-center gap-1">
-                  <a href={BILLING[provider.id].href} target="_blank" rel="noreferrer" className="btn btn-ghost px-2 text-xs">
-                    {BILLING[provider.id].label}
-                  </a>
-                  <button type="button" className="btn btn-ghost px-2 text-xs" onClick={() => clearProviderSpend(provider.id)} disabled={spentMills === 0}>
-                    Reset usage
-                  </button>
-                </div>
-              </div>
-            </section>
-          );
-        })}
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={refresh}
+            disabled={loading || refreshing}
+            aria-label="Refresh usage"
+            title="Refresh"
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink disabled:opacity-50"
+          >
+            <RefreshCw size={12.5} strokeWidth={2} className={refreshing ? "animate-spin" : ""} aria-hidden="true" />
+          </button>
+        </div>
       </div>
+
+      {loading && !summary ? (
+        <div className="flex items-center justify-center gap-2.5 py-20 text-xs text-muted" aria-busy="true">
+          <BrandMark size={16} spinning />
+          <span>Loading Google Gemini spend…</span>
+        </div>
+      ) : error && !summary ? (
+        <p className="mt-6 rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-xs text-danger">{error}</p>
+      ) : summary && headline ? (
+        <div className="mt-4 space-y-4">
+          {/* Headline Spend Cards */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="rounded-2xl border border-line bg-panel p-4 shadow-soft">
+              <p className="text-[11px] font-medium tracking-wide text-subtle uppercase">{activeRangeMeta.heading}</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight text-ink">
+                {formatSpendMills(headline.rangeMills)}
+              </p>
+              <p className="mt-1 text-[11.5px] text-muted">
+                {plural(headline.rangeCalls, "call")}
+                {headline.rangeImages > 0 ? ` · ${plural(headline.rangeImages, "image")}` : ""}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-line bg-panel p-4 shadow-soft">
+              <p className="text-[11px] font-medium tracking-wide text-subtle uppercase">This month</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight text-ink">
+                {formatSpendMills(headline.monthMills)}
+              </p>
+              <p className="mt-1 text-[11.5px] text-muted">
+                Today: <span className="font-mono text-ink">{formatSpendMills(headline.todayMills)}</span>
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-line bg-panel p-4 shadow-soft">
+              <p className="text-[11px] font-medium tracking-wide text-subtle uppercase">All time</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight text-ink">
+                {formatSpendMills(headline.allTimeMills)}
+              </p>
+              <p className="mt-1 text-[11.5px] text-muted">
+                {totalTokens > 0 ? (
+                  <>
+                    <span className="font-mono text-ink">{formatTokenCount(totalTokens)}</span> tokens
+                    {cachedPct > 0 ? ` · ${cachedPct}% cached` : ""}
+                  </>
+                ) : (
+                  "Estimated from token & image rates"
+                )}
+              </p>
+            </div>
+          </div>
+
+          {headline.rangeCalls === 0 ? (
+            <div className="rounded-2xl border border-line bg-panel px-5 py-10 text-center">
+              <p className="text-sm font-medium text-ink">No Google Gemini spend in this timeframe</p>
+              <p className="mt-1 text-xs text-muted">Try switching to 30d or All time, or start a conversation.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {/* Breakdown by Feature */}
+              <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+                <div className="border-b border-line px-4 py-3">
+                  <h3 className="text-[13px] font-semibold text-ink">By feature</h3>
+                  <p className="mt-0.5 text-[11px] text-muted">Where spend went across studio tools & helpers</p>
+                </div>
+                <ul className="divide-y divide-line">
+                  {summary.byFeature.map((row) => {
+                    const widthPct = Math.max(2, Math.round((row.mills / maxFeatureMills) * 100));
+                    return (
+                      <li key={row.feature} className="px-4 py-2.5">
+                        <div className="flex items-baseline justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-medium text-ink">{row.label}</span>
+                            <span className="ml-2 text-[11px] text-subtle">
+                              {plural(row.calls, "call")}
+                              {row.images > 0 ? ` · ${plural(row.images, "image")}` : ""}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono font-medium text-ink" title={formatSpendMills(row.mills, { precise: true })}>
+                            {formatSpendMills(row.mills)}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-raised">
+                          <div className="h-full rounded-full bg-accent/80" style={{ width: `${widthPct}%` }} />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+
+              {/* Breakdown by Gemini Model */}
+              <section className="flex flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+                <div className="border-b border-line px-4 py-3">
+                  <h3 className="text-[13px] font-semibold text-ink">By Gemini model</h3>
+                  <p className="mt-0.5 text-[11px] text-muted">Cached input reads are discounted at 10% of input rate</p>
+                </div>
+                <ul className="flex-1 divide-y divide-line">
+                  {summary.byModel.map((row) => {
+                    const rowTokens = row.inputTokens + row.outputTokens;
+                    const rowCached =
+                      row.inputTokens > 0 ? Math.round((row.cachedInputTokens / row.inputTokens) * 100) : 0;
+                    return (
+                      <li key={row.model} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-medium text-ink">{row.label}</p>
+                          <p className="mt-0.5 truncate font-mono text-[10.5px] text-subtle">
+                            {row.model} · {plural(row.calls, "call")}
+                            {row.images > 0 ? ` · ${plural(row.images, "img")}` : ""}
+                            {rowTokens > 0 ? ` · ${formatTokenCount(rowTokens)} tok${rowCached > 0 ? ` (${rowCached}% cached)` : ""}` : ""}
+                          </p>
+                        </div>
+                        <span className="shrink-0 font-mono text-xs font-medium text-ink" title={formatSpendMills(row.mills, { precise: true })}>
+                          {formatSpendMills(row.mills)}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="border-t border-line bg-raised/40 px-4 py-2.5 text-[11px] leading-4 text-muted">
+                  <span className="font-medium text-ink">Active stack:</span>{" "}
+                  Chat {modelDisplayName(summary.activeModels.studio)} · Simulation {modelDisplayName(summary.activeModels.image)} · Helpers{" "}
+                  {modelDisplayName(summary.activeModels.helper)} · Titles {modelDisplayName(summary.activeModels.title)}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* Top Conversations */}
+          {summary.byChat.length > 0 ? (
+            <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+              <div className="border-b border-line px-4 py-3">
+                <h3 className="text-[13px] font-semibold text-ink">Conversations</h3>
+                <p className="mt-0.5 text-[11px] text-muted">Highest-spend chats in {activeRangeMeta.heading.toLowerCase()}</p>
+              </div>
+              <ul className="divide-y divide-line">
+                {summary.byChat.map((chat) => {
+                  const content = (
+                    <>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-ink">{chat.title}</p>
+                        <p className="mt-0.5 truncate text-[11px] text-subtle">
+                          {chat.clientName ? `${chat.clientName} · ` : ""}
+                          {plural(chat.calls, "call")}
+                          {chat.images > 0 ? ` · ${plural(chat.images, "image")}` : ""}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="font-mono text-xs font-medium text-ink" title={formatSpendMills(chat.mills, { precise: true })}>
+                          {formatSpendMills(chat.mills)}
+                        </span>
+                        {onOpenChat ? <ArrowUpRight size={13} className="text-subtle" aria-hidden="true" /> : null}
+                      </div>
+                    </>
+                  );
+                  return (
+                    <li key={chat.chatId}>
+                      {onOpenChat ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenChat(chat.chatId)}
+                          className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-raised/70"
+                        >
+                          {content}
+                        </button>
+                      ) : (
+                        <div className="flex items-center justify-between gap-3 px-4 py-2.5">{content}</div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
+
+          {/* By Team Member (when > 1 user has tracked runs) */}
+          {summary.byUser.length > 1 ? (
+            <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+              <div className="border-b border-line px-4 py-3">
+                <h3 className="text-[13px] font-semibold text-ink">By team member</h3>
+              </div>
+              <ul className="divide-y divide-line">
+                {summary.byUser.map((user) => (
+                  <li key={user.userId} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                    <span className="truncate font-medium text-ink">{user.name}</span>
+                    <span className="shrink-0 text-muted">
+                      {plural(user.calls, "call")} ·{" "}
+                      <span className="font-mono font-medium text-ink">{formatSpendMills(user.mills)}</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

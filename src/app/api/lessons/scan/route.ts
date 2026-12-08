@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { extractLessonsFromChat, hasCorrectionSignal, pickFastLessonModel } from "@/lib/ai/learn-lessons";
+import { recordAiRun } from "@/lib/studio/ai-runs";
 import { listAllLessons, saveLessonRecord, type StudioLesson } from "@/lib/studio/memory";
 import { requireStudio } from "@/lib/studio/server-data";
 
@@ -7,6 +8,7 @@ export const maxDuration = 300;
 
 type ChatScanRow = {
   id: string;
+  project_id: string | null;
   title: string | null;
   messages: unknown;
   updated_at: string | null;
@@ -94,7 +96,7 @@ export async function POST(request: Request) {
   const [chatsRes, existingLessons] = await Promise.all([
     gate.supabase
       .from("studio_chats")
-      .select("id, title, messages, updated_at, studio_projects(title, client_id, client_name)")
+      .select("id, project_id, title, messages, updated_at, studio_projects(title, client_id, client_name)")
       .order("updated_at", { ascending: false })
       .limit(200),
     listAllLessons(gate),
@@ -110,6 +112,7 @@ export async function POST(request: Request) {
 
   const candidates: Array<{
     chatId: string;
+    projectId: string | null;
     title: string;
     clientId: string | null;
     clientName: string;
@@ -124,6 +127,7 @@ export async function POST(request: Request) {
     const proj = projectOf(row);
     candidates.push({
       chatId: id,
+      projectId: typeof row.project_id === "string" ? row.project_id : null,
       title: String(row.title || proj?.title || "Studio chat"),
       clientId: typeof proj?.client_id === "string" ? proj.client_id : null,
       clientName: typeof proj?.client_name === "string" ? proj.client_name : "",
@@ -136,6 +140,7 @@ export async function POST(request: Request) {
   const runningLessons: StudioLesson[] = [...existingLessons];
   const created: StudioLesson[] = [];
   const scannedChatIds: string[] = [];
+  let totalSpendMills = 0;
 
   // Process up to 3 chats concurrently for speed while keeping rate limits gentle.
   const CONCURRENCY = 3;
@@ -151,6 +156,15 @@ export async function POST(request: Request) {
         clientName: item.clientName,
         messages: item.messages,
         existingLessons: runningLessons,
+        onUsage: async ({ model, usage }) => {
+          totalSpendMills += await recordAiRun(studioGate, {
+            chatId: item.chatId,
+            projectId: item.projectId,
+            feature: "lessons_scan",
+            model,
+            usage,
+          });
+        },
       });
       for (const lesson of extracted) {
         const saved = await saveLessonRecord(studioGate, {
@@ -184,5 +198,6 @@ export async function POST(request: Request) {
     remaining,
     drafts: created,
     modelLabel: picked.label,
+    spendMills: totalSpendMills,
   });
 }

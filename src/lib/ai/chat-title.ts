@@ -1,10 +1,8 @@
-import { anthropic } from "@ai-sdk/anthropic";
 import { google, type GoogleLanguageModelOptions } from "@ai-sdk/google";
-import { openai } from "@ai-sdk/openai";
 import type { SharedV4ProviderOptions } from "@ai-sdk/provider";
-import { generateText } from "ai";
+import { generateText, type LanguageModelUsage } from "ai";
 import { buildTitlePrompt, cleanGeneratedTitle, type TitleSignals } from "./chat-title-context";
-import type { ProviderId } from "./models";
+import { DEFAULT_STUDIO_PROVIDER, DEFAULT_TITLE_MODEL, type ProviderId } from "./models";
 import { spendFor, type SpendNote } from "./spend";
 
 export const TITLE_SYSTEM_PROMPT = `You write short, clear chat titles for ProInk Studio (a custom exhibition stand, retail display, signage, and workshop pricing app).
@@ -30,54 +28,36 @@ Rules:
 type ResolvedTitleModel = {
   provider: ProviderId;
   modelId: string;
-  model: ReturnType<typeof google> | ReturnType<typeof openai> | ReturnType<typeof anthropic>;
-  providerOptions?: SharedV4ProviderOptions;
+  model: ReturnType<typeof google>;
+  providerOptions: SharedV4ProviderOptions;
 };
 
 /**
- * Pick the cheapest configured provider/model for chat title generation with thinking disabled
- * so each title costs fractions of a thousandth of a cent (~$0.00004).
+ * Use Google Gemini Flash Lite with minimal thinking so each title costs ~$0.00003.
  */
 export function resolveTitleModel(): ResolvedTitleModel | null {
-  if (process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-    const modelId = "gemini-3.5-flash-lite";
-    const options = {
-      thinkingConfig: { thinkingLevel: "minimal", includeThoughts: false },
-    } satisfies GoogleLanguageModelOptions;
-    return {
-      provider: "google",
-      modelId,
-      model: google(modelId),
-      providerOptions: { google: options },
-    };
-  }
-  if (process.env.OPENAI_API_KEY) {
-    const modelId = "gpt-4.1-nano";
-    return {
-      provider: "openai",
-      modelId,
-      model: openai(modelId),
-    };
-  }
-  if (process.env.ANTHROPIC_API_KEY) {
-    const modelId = "claude-haiku-4-5";
-    return {
-      provider: "anthropic",
-      modelId,
-      model: anthropic(modelId),
-    };
-  }
-  return null;
+  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) return null;
+  const modelId = DEFAULT_TITLE_MODEL;
+  const options = {
+    thinkingConfig: { thinkingLevel: "minimal", includeThoughts: false },
+  } satisfies GoogleLanguageModelOptions;
+  return {
+    provider: DEFAULT_STUDIO_PROVIDER,
+    modelId,
+    model: google(modelId),
+    providerOptions: { google: options },
+  };
 }
 
 export type GeneratedChatTitle = {
   title: string;
   provider: ProviderId;
   model: string;
+  usage: LanguageModelUsage;
   spend: SpendNote | null;
 };
 
-/** Generate a short, domain-aware chat title using the cheapest available text model. */
+/** Generate a short, domain-aware chat title using Gemini Flash Lite. */
 export async function generateChatTitle(
   signals: TitleSignals,
   options?: { abortSignal?: AbortSignal },
@@ -97,7 +77,7 @@ export async function generateChatTitle(
     prompt,
     temperature: 0.2,
     maxOutputTokens: 32,
-    ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions } : {}),
+    providerOptions: resolved.providerOptions,
     abortSignal,
   });
 
@@ -109,6 +89,7 @@ export async function generateChatTitle(
     title,
     provider: resolved.provider,
     model: resolved.modelId,
+    usage: result.usage,
     spend,
   };
 }

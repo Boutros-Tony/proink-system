@@ -166,7 +166,7 @@ export async function inspectStand(input: {
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
     });
     const inspection = readInspection(result.text, input.document);
-    if (!inspection) return { error: "The foreman did not return a usable report." };
+    if (!inspection) return { error: "The foreman did not return a usable report.", usage: result.usage };
     return { inspection, usage: result.usage };
   } catch (error) {
     return { error: failureMessage(error) };

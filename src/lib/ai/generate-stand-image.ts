@@ -30,7 +30,13 @@ export async function generateStandSimulation(modelId: string, description: stri
     });
     const mediaType = result.image.mediaType || "image/png";
     const spend = spendForImage(resolved.provider, resolved.modelId, result.usage);
-    return { mediaType, image: `data:${mediaType};base64,${result.image.base64}`, ...(spend ? { spend } : {}) };
+    return {
+      mediaType,
+      image: `data:${mediaType};base64,${result.image.base64}`,
+      modelId: resolved.modelId,
+      usage: result.usage,
+      ...(spend ? { spend } : {}),
+    };
   } catch (error) {
     return { error: error instanceof Error ? error.message : "The simulation image could not be generated." };
   }

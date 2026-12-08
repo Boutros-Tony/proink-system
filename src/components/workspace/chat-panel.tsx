@@ -80,6 +80,7 @@ import {
 import { addClient, clientMarginFor, getClients, getServerClients, subscribeClients } from "@/lib/studio/clients";
 import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
+import { ChatUsagePill } from "@/components/workspace/chat-usage-pill";
 import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { extractTitleSignals } from "@/lib/ai/chat-title-context";
@@ -465,7 +466,7 @@ export function ChatProvider({
               setSimulation(output.image);
               onOpenPanelRef.current("simulation");
             }
-            recordSpend(output);
+            recordSpend(output, getActiveChatId());
             continue;
           }
           if (name !== "suggestCosts" && name !== "editCosts" && name !== "groupSections" && name !== "priceBoards" && name !== "nameItems" && !(name in DOCUMENT_TOOLS)) continue;
@@ -505,10 +506,10 @@ export function ChatProvider({
             const edits = costEditSchema.array().safeParse(output.edits);
             if (edits.success && edits.data.length > 0) costChanges.push((costing) => applyCostEdits(costing, edits.data));
             if (name === "inspect") {
-              recordSpend(output);
+              recordSpend(output, getActiveChatId());
               onOpenPanelRef.current("checks");
             } else if (name === "assemble" || name === "assembleSections") {
-              recordSpend(output);
+              recordSpend(output, getActiveChatId());
             } else if (name === "addJobMaterial" || (skillRef.current === "cut_list" && name !== "arrangeParts" && name !== "assemble" && name !== "assembleSections")) {
               repriced = true;
             }
@@ -548,7 +549,7 @@ export function ChatProvider({
       if (!response.ok) return;
       const payload = (await response.json().catch(() => null)) as { title?: unknown; spend?: unknown } | null;
       if (!payload) return;
-      recordSpend(payload);
+      recordSpend(payload, targetChatId);
       const nextTitle = typeof payload.title === "string" ? payload.title.trim() : "";
       if (!nextTitle) return;
       const prevMeta = savedMetaRef.current.get(targetChatId);
@@ -569,7 +570,7 @@ export function ChatProvider({
     onFinish: ({ message, messages: history, isAbort }) => {
       // Apply finished tool outputs synchronously so subsequent reads see the latest booth/costing.
       applyToolOutputs(history);
-      recordSpend(message.metadata);
+      recordSpend(message.metadata, getActiveChatId());
       const routedSkill = readMessageSkill(message.metadata);
       if (routedSkill && routedSkill !== "assistant") {
         setSkill(routedSkill);
@@ -2965,6 +2966,7 @@ export function ChatConversation({
                 }}
               />
             </label>
+            <ChatUsagePill chatId={chat.activeId} busy={chat.busy} />
             <SimulationToggle
               active={chat.skill === "simulation"}
               disabled={chat.imageKeyMissing}

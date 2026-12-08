@@ -1,13 +1,15 @@
 import { generateText } from "ai";
 import { COST_REVIEW_PROMPT, dataRefs, equipmentSuggestions, readReview, reviewBrief } from "@/lib/ai/cost-review";
+import { DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
 import { resolveLanguageModel } from "@/lib/ai/resolve-model";
+import { spendFor } from "@/lib/ai/spend";
 import { readDesignBody } from "@/lib/files/read-design";
+import { recordAiRun } from "@/lib/studio/ai-runs";
+import { loadShopPriceBook, requireStudio } from "@/lib/studio/server-data";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { applyCosting, readCosting } from "@/lib/systems/costing";
 import { applyPriceBook } from "@/lib/systems/materials";
-import { spendFor } from "@/lib/ai/spend";
 import { produceDesign } from "@/lib/systems/modular/produce";
-import { loadShopPriceBook, requireStudio } from "@/lib/studio/server-data";
 
 export const maxDuration = 120;
 
@@ -17,21 +19,24 @@ export async function POST(request: Request) {
     document?: unknown;
     priceBook?: unknown;
     costing?: unknown;
-    provider?: string;
-    model?: string;
+    chatId?: string;
+    projectId?: string;
   } | null;
   if (!body) return Response.json({ error: "Send the stand to review." }, { status: 400 });
-  if (!(await requireStudio())) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const gate = await requireStudio();
+  if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
 
   const design = readDesignBody(body.document);
   if ("error" in design) return Response.json({ error: design.error }, { status: design.status });
   const empty = design.document.parts.length === 0 && design.document.walls.every((wall) => wall.bays.length === 0);
   if (empty) return Response.json({ error: "Draw something first. There is nothing to cost yet." }, { status: 400 });
 
-  const resolved = resolveLanguageModel(body.provider ?? "", body.model ?? "");
+  const providerId = DEFAULT_STUDIO_PROVIDER;
+  const modelId = DEFAULT_STUDIO_MODEL;
+  const resolved = resolveLanguageModel(providerId, modelId, "low");
   if ("error" in resolved) return Response.json({ error: resolved.error }, { status: 503 });
 
-  const book = await loadShopPriceBook();
+  const book = await loadShopPriceBook(gate);
   const costing = readCosting(body.costing);
   const production = produceDesign(design.document, seedCatalog(), book);
   const costed = applyCosting(production.lines, costing);
@@ -42,12 +47,21 @@ export async function POST(request: Request) {
   try {
     const result = await generateText({
       model: resolved.model,
+      ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
       temperature: 0,
       system: COST_REVIEW_PROMPT,
       prompt: reviewBrief({ document: design.document, production, costed, refs, preset }),
     });
     const review = readReview(result.text, { refs, costed, preset });
-    const spend = spendFor(body.provider ?? "", body.model ?? "", result.usage);
+    const spend = spendFor(providerId, modelId, result.usage);
+    await recordAiRun(gate, {
+      noteId: spend?.id,
+      chatId: body.chatId,
+      projectId: body.projectId,
+      feature: "cost_review",
+      model: modelId,
+      usage: result.usage,
+    });
     if (!review) return Response.json({ error: "The estimator did not return a usable list. Try again.", ...(spend ? { spend } : {}) }, { status: 502 });
     return Response.json({ ...review, ...(spend ? { spend } : {}) });
   } catch (error) {

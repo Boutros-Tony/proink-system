@@ -14,7 +14,7 @@ export const PROVIDERS = [
   {
     id: "google",
     label: "Google",
-    defaultModel: "gemini-3.8-flash",
+    defaultModel: "gemini-4-neon",
     env: "GOOGLE_GENERATIVE_AI_API_KEY",
   },
 ] as const;
@@ -147,10 +147,37 @@ export const IMAGE_MODEL_CATALOG: ModelOption[] = [
   },
 ];
 
-/** Fixed Studio chat/engineering engine and simulation image engine. */
+/** Fixed Studio Google Gemini models across chat, simulation, helper tasks, and titles. */
 export const DEFAULT_STUDIO_PROVIDER: ProviderId = "google";
 export const DEFAULT_STUDIO_MODEL = "gemini-4-neon";
 export const DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1";
+export const DEFAULT_HELPER_MODEL = "gemini-3.8-flash";
+export const DEFAULT_TITLE_MODEL = "gemini-3.5-flash-lite";
+
+const MODEL_LABELS: Record<string, string> = {
+  "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-carbon": "Gemini 4 Carbon",
+  "gemini-4-argon": "Gemini 4 Argon",
+  "gemini-3.8-flash": "Gemini 3.8 Flash",
+  "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+  "gemini-3.5-pro": "Gemini 3.5 Pro",
+  "gemini-2.5-flash": "Gemini 2.5 Flash",
+  "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
+  "gemini-2.5-pro": "Gemini 2.5 Pro",
+  "gemini-nano-banana-2.1": "Nano Banana 2.1",
+  "gemini-3-pro-image": "Nano Banana Pro",
+};
+
+/** Friendly display label for a Gemini model ID. */
+export function modelDisplayName(modelId: string): string {
+  const key = modelId.trim().toLowerCase();
+  if (!key) return "Google Gemini";
+  if (key in MODEL_LABELS) return MODEL_LABELS[key];
+  const fromCatalog =
+    MODEL_CATALOG.find((item) => item.model.toLowerCase() === key) ??
+    IMAGE_MODEL_CATALOG.find((item) => item.model.toLowerCase() === key);
+  return fromCatalog?.label ?? modelId;
+}
 
 export function findImageModel(model: string): ModelOption {
   return (

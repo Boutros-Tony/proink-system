@@ -61,9 +61,9 @@ const MODAL_CONFIG: Record<StudioModalId, ModalConfig> = {
   },
   usage: {
     title: "Usage",
-    subtitle: "Credits and spend across providers",
+    subtitle: "Google Gemini spend across chats, simulations, and tools",
     Icon: Gauge,
-    widthClass: "max-w-[760px]",
+    widthClass: "max-w-[820px]",
   },
 };
 
@@ -198,7 +198,19 @@ export function StudioModal({
             />
           ) : null}
           {modal === "lessons" ? <LessonsSettings embedded /> : null}
-          {modal === "usage" ? <UsageSettings embedded /> : null}
+          {modal === "usage" ? (
+            <UsageSettings
+              embedded
+              onOpenChat={
+                onOpenQuotation
+                  ? (chatId) => {
+                      onClose();
+                      onOpenQuotation(chatId);
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
           {modal === "past-quotes" ? <PastQuotesBody /> : null}
           {modal === "account" && account ? (
             <AccountSettings

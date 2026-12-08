@@ -14,7 +14,7 @@ type Section = { href: string; label: string; detail: string; Icon: LucideIcon }
 /** Settings sections. Add the next screen here and it appears in the list. */
 const SECTIONS: Section[] = [
   { href: "/settings/account", label: "Account", detail: "Name, email, and password", Icon: UserRound },
-  { href: "/settings/usage", label: "Usage", detail: "Credits left on each model", Icon: Gauge },
+  { href: "/settings/usage", label: "Usage", detail: "Google Gemini spend", Icon: Gauge },
   { href: "/settings/materials", label: "Price book", detail: "Boards, items, and prices", Icon: Boxes },
   { href: "/settings/clients", label: "Clients", detail: "Who you build stands for", Icon: Users },
   { href: "/settings/lessons", label: "Agent memory", detail: "Lessons learned from old chats", Icon: BookOpen },

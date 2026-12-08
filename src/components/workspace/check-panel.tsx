@@ -4,8 +4,7 @@ import { CheckCircle2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
 import { BrandMark } from "@/components/workspace/brand";
 import { recordSpend } from "@/lib/studio/ai-spend";
-import { effortForSkill } from "@/lib/ai/skills";
-import { getStudioSettings } from "@/lib/studio/local-booth";
+import { getActiveChatId, getActiveProjectId } from "@/lib/studio/cloud";
 import { acceptFinding, reviewState } from "@/lib/systems/modular/review";
 import { productionReviewSchema, type DesignDocument } from "@/lib/systems/modular/schema";
 import type { ValidationIssue } from "@/lib/systems/types";
@@ -79,14 +78,15 @@ export function CheckPanel({
     }
     setBusy((current) => change(current, text, true));
     try {
-      const settings = getStudioSettings();
+      const chatId = getActiveChatId();
+      const projectId = getActiveProjectId();
       const response = await fetch("/api/translate", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ texts: [text], provider: settings.provider, model: settings.model }),
+        body: JSON.stringify({ texts: [text], chatId, projectId }),
       });
       const payload = (await response.json().catch(() => null)) as { translations?: string[]; error?: string } | null;
-      recordSpend(payload);
+      recordSpend(payload, chatId);
       const result = payload?.translations?.[0];
       if (!response.ok || !result) throw new Error(payload?.error ?? "The translation failed.");
       remembered[text] = result;
@@ -131,21 +131,21 @@ export function CheckPanel({
     setRunError(null);
     setRunning(true);
     try {
-      const settings = getStudioSettings();
+      const chatId = getActiveChatId();
+      const projectId = getActiveProjectId();
       const response = await fetch("/api/inspect", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           document,
-          provider: settings.provider,
-          model: settings.model,
-          effort: effortForSkill("check"),
           brief,
           sourceKind,
+          chatId,
+          projectId,
         }),
       });
       const payload = (await response.json().catch(() => null)) as { review?: unknown; error?: string } | null;
-      recordSpend(payload);
+      recordSpend(payload, chatId);
       if (!response.ok || !payload) throw new Error(payload?.error ?? "The production check failed.");
       const review = productionReviewSchema.safeParse(payload.review);
       if (!review.success) throw new Error(payload.error ?? "The production check returned something unreadable. Try again.");

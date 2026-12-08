@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import { z } from "zod";
 import { generateChatTitle } from "@/lib/ai/chat-title";
 import { extractTitleSignals, type TitleSignals } from "@/lib/ai/chat-title-context";
+import { recordAiRun } from "@/lib/studio/ai-runs";
 import { requireStudio } from "@/lib/studio/server-data";
 
 export const maxDuration = 30;
@@ -96,6 +97,15 @@ export async function POST(request: Request) {
     if (projectUpdate.error) {
       console.error("Could not sync project title", projectUpdate.error.message);
     }
+
+    await recordAiRun(gate, {
+      noteId: generated.spend?.id,
+      chatId,
+      projectId,
+      feature: "title",
+      model: generated.model,
+      usage: generated.usage,
+    });
 
     return Response.json({
       title: generated.title,
