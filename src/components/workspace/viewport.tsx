@@ -39,6 +39,12 @@ import {
   type PickModifiers,
   type SnapSetting,
 } from "@/components/workspace/editor-types";
+import {
+  ViewportAnnotationLabels,
+  ViewportAnnotations3D,
+  type ScreenAnchor,
+} from "@/components/workspace/viewport-annotations";
+import { buildViewportAnnotations } from "@/lib/systems/modular/annotations";
 import type { CompiledBeam, CompiledModel, CompiledPanel, CompiledPart } from "@/lib/systems/modular/compile";
 import { normalizeDegrees, partBounds, partCenter, partFootprint, snapMove, unionBounds } from "@/lib/systems/modular/geometry";
 import { transformParts, type Transform } from "@/lib/systems/modular/ops";
@@ -69,6 +75,7 @@ export default function Viewport({
   mode,
   snap,
   explode,
+  showAnnotations = false,
   onPick,
   onTransform,
 }: {
@@ -77,6 +84,8 @@ export default function Viewport({
   view: ViewMode;
   /** 0 is assembled. 1 pulls every element fully apart so the joints and the construction show. */
   explode: number;
+  /** Show 3D size and clear-spacing dimension annotations on drawn elements. */
+  showAnnotations?: boolean;
   selection: string[];
   mode: GizmoMode;
   snap: SnapSetting;
@@ -118,13 +127,27 @@ export default function Viewport({
   // The pieces as they are drawn right now, including a drag in progress. The tag and the box follow these.
   const selectedNow = useMemo(() => shown.filter((part) => chosen.has(part.id) && !part.hidden), [shown, chosen]);
   const tagRef = useRef<HTMLDivElement>(null);
-  function moveTag(transform: string, visible: boolean) {
+  const selectionAnchorRef = useRef<ScreenAnchor>({ x: 0, y: 0, visible: false });
+  const annotationLabelRefs = useRef(new Map<string, HTMLDivElement>());
+  const annotationSizesRef = useRef(new Map<string, [number, number]>());
+  function moveTag(transform: string, visible: boolean, x: number, y: number) {
     const element = tagRef.current;
+    selectionAnchorRef.current.x = x;
+    selectionAnchorRef.current.y = y;
+    selectionAnchorRef.current.visible = visible;
     if (!element) return;
     element.style.transform = transform;
     element.style.visibility = visible ? "visible" : "hidden";
   }
   const showTag = selectedNow.length > 0 && view !== "render" && !exploding;
+  useEffect(() => {
+    if (!showTag) selectionAnchorRef.current.visible = false;
+  }, [showTag]);
+
+  const annotations = useMemo(
+    () => (showAnnotations && !exploding ? buildViewportAnnotations(document, model, { parts: shown, selectedIds: selection }) : []),
+    [showAnnotations, exploding, document, model, shown, selection],
+  );
 
   /** Double-click: select just this piece, even if it belongs to a group. */
   function isolate(id: string) {
@@ -239,6 +262,17 @@ export default function Viewport({
           })}
         </group>
         {/* Outside the offset group: these position themselves in world space. */}
+        {annotations.length > 0 ? (
+          <ViewportAnnotations3D
+            annotations={annotations}
+            origin={origin}
+            span={span}
+            view={view}
+            labelRefs={annotationLabelRefs}
+            labelSizesRef={annotationSizesRef}
+            selectionAnchorRef={selectionAnchorRef}
+          />
+        ) : null}
         {selectedNow.length > 0 && view !== "render" && !exploding ? (
           <>
             {selectedNow.length > 1 ? <SelectionBox parts={selectedNow} origin={origin} /> : null}
@@ -273,12 +307,31 @@ export default function Viewport({
           target={[0, view === "render" ? span * 0.42 : view === "plan" ? 0 : span * 0.28, 0]}
         />
       </Canvas>
+      {annotations.length > 0 ? (
+        <ViewportAnnotationLabels
+          annotations={annotations}
+          labelRefs={annotationLabelRefs}
+          labelSizesRef={annotationSizesRef}
+        />
+      ) : null}
       {showTag ? <SelectionTag parts={selectedNow} dragging={drag !== null} tag={tagRef} /> : null}
-      <div className="pointer-events-none absolute bottom-4 left-4 flex items-center gap-2 rounded-lg border border-line bg-panel/85 px-3 py-1.5 font-mono text-[11px] tracking-wide text-muted shadow-soft backdrop-blur-md">
+      <div className="pointer-events-none absolute bottom-4 left-4 z-20 flex items-center gap-2 rounded-lg border border-line bg-panel/85 px-3 py-1.5 font-mono text-[11px] tracking-wide text-muted shadow-soft backdrop-blur-md">
         <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
         {model.posts.length + model.panels.length + model.parts.length > 0
           ? `${Math.round(document.envelope.width)} × ${Math.round(document.envelope.depth)} × ${Math.round(document.envelope.height)} mm`
           : "Empty"}
+        {annotations.length > 0 ? (
+          <span className="ml-1 flex items-center gap-2 border-l border-line pl-2 font-sans text-[10px] tracking-normal text-subtle">
+            <span className="flex items-center gap-1">
+              <span className="h-1.5 w-1.5 rounded-full bg-brand-navy" aria-hidden="true" />
+              Size
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true" />
+              Space
+            </span>
+          </span>
+        ) : null}
       </div>
     </div>
   );
@@ -782,7 +835,7 @@ function SelectionTagTracker({
 }: {
   parts: CompiledPart[];
   origin: [number, number, number];
-  onMove: (transform: string, visible: boolean) => void;
+  onMove: (transform: string, visible: boolean, x: number, y: number) => void;
 }) {
   const bounds = unionBounds(parts);
   const anchor = useMemo(() => new Vector3(), []);
@@ -801,7 +854,7 @@ function SelectionTagTracker({
     top.set(anchor.x, origin[1] + bounds.maxY / 1000, anchor.z).project(camera);
     const x = ((top.x + 1) / 2) * size.width;
     const y = ((1 - top.y) / 2) * size.height;
-    onMove(`translate(${x}px, ${y}px) translate(-50%, calc(-50% - ${lift}px))`, top.z <= 1);
+    onMove(`translate(${x}px, ${y}px) translate(-50%, calc(-50% - ${lift}px))`, top.z <= 1, x, y - lift);
   });
   return null;
 }

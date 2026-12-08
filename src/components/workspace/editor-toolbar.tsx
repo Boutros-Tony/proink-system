@@ -121,7 +121,7 @@ export function EditorToolbar({
   const snapLabel = snap.grid > 0 ? `${snap.grid} mm` : "Free";
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-4">
+    <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
       <div className="animate-rise pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-line bg-panel/95 p-1.5 shadow-float backdrop-blur-md">
         {MODES.map(({ id, label, key, Icon }) => (
           <ToolButton

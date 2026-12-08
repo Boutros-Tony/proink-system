@@ -1,6 +1,6 @@
 "use client";
 
-/** ProInk 3-dot symbol mark from public/brand/Proink-symbol.png. Spins smoothly when used as a chat/loading indicator. */
+/** ProInk 3-dot symbol mark (official vector from public/brand/logo.svg, centered on its rotational axis). */
 export function BrandMark({
   size = 18,
   spinning = false,
@@ -14,25 +14,27 @@ export function BrandMark({
   label?: string;
   className?: string;
 }) {
+  // Compensate for the symmetric circular rotation canvas so the 3-dot mark keeps its full visual size.
+  const boxSize = Math.round(size * 1.14);
   return (
     <span
       className={`inline-flex shrink-0 items-center justify-center rounded-full ${
-        onAccent ? "bg-white/95 p-[1.5px]" : "dark:bg-white/92 dark:p-[2px]"
+        onAccent ? "bg-white/95 p-[1.5px]" : "dark:bg-white/92 dark:p-[1.5px]"
       } ${className}`}
-      style={{ width: size, height: size }}
+      style={{ width: boxSize, height: boxSize }}
       aria-hidden={label ? undefined : true}
       aria-label={label}
       role={label ? "status" : undefined}
     >
-      {/* Static brand asset served from /public/brand/Proink-symbol.png */}
+      {/* Static vector brand mark served from /public/brand/Proink-symbol.svg */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
-        src="/brand/Proink-symbol.png"
+        src="/brand/Proink-symbol.svg"
         alt=""
-        width={size}
-        height={size}
+        width={boxSize}
+        height={boxSize}
         draggable={false}
-        className={`h-full w-full object-contain select-none ${spinning ? "animate-brand-spin will-change-transform" : ""}`}
+        className={`h-full w-full origin-center object-contain select-none ${spinning ? "animate-brand-spin will-change-transform" : ""}`}
       />
     </span>
   );

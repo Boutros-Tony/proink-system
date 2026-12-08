@@ -262,6 +262,7 @@ function createNumberStore(key: string, fallback: number, min: number, max: numb
 const sidebarStore = createBoolStore("proink.sidebarOpen", true);
 const railStore = createBoolStore("proink.railOpen", true);
 const drawerStore = createBoolStore("proink.drawerOpen", true);
+const annotationsStore = createBoolStore("proink.showAnnotations", true);
 const sidebarWidthStore = createNumberStore("proink.sidebarWidth", 236, 128, 380);
 const railWidthStore = createNumberStore("proink.railWidth", 172, 118, 260);
 const chatWidthStore = createNumberStore("proink.chatWidth", 420, 300, 820);
@@ -349,6 +350,7 @@ function Workspace({
   const sidebarOpen = useSyncExternalStore(sidebarStore.subscribe, sidebarStore.read, sidebarStore.server);
   const railOpen = useSyncExternalStore(railStore.subscribe, railStore.read, railStore.server);
   const drawerOpen = useSyncExternalStore(drawerStore.subscribe, drawerStore.read, drawerStore.server);
+  const showAnnotations = useSyncExternalStore(annotationsStore.subscribe, annotationsStore.read, annotationsStore.server);
   const sidebarWidth = useSyncExternalStore(sidebarWidthStore.subscribe, sidebarWidthStore.read, sidebarWidthStore.server);
   const railWidth = useSyncExternalStore(railWidthStore.subscribe, railWidthStore.read, railWidthStore.server);
   const chatWidth = useSyncExternalStore(chatWidthStore.subscribe, chatWidthStore.read, chatWidthStore.server);
@@ -887,6 +889,9 @@ function Workspace({
         setMode("rotate");
       } else if (key === "r" && selectedParts.length === 1) {
         setMode("scale");
+      } else if (key === "d" && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        annotationsStore.write(!annotationsStore.read());
       } else if (event.key.startsWith("Arrow") && editableCount > 0) {
         event.preventDefault();
         const step = event.shiftKey ? 100 : snap.grid > 0 ? snap.grid : 10;
@@ -1215,18 +1220,19 @@ function Workspace({
                           mode={mode}
                           snap={snap}
                           explode={explode}
+                          showAnnotations={showAnnotations}
                           onPick={pick}
                           onTransform={transform}
                         />
 
                         {loadState.meshesLoading ? (
-                          <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-line bg-panel/92 px-2.5 py-1.5 text-[11px] font-medium text-muted shadow-soft backdrop-blur-md">
+                          <div className="pointer-events-none absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-lg border border-line bg-panel/92 px-2.5 py-1.5 text-[11px] font-medium text-muted shadow-soft backdrop-blur-md">
                             <BrandMark size={13} spinning />
                             Loading 3D meshes…
                           </div>
                         ) : null}
 
-                        <div className="absolute top-3 left-3 flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
+                        <div className="absolute top-3 left-3 z-20 flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
                           {(["perspective", "plan", "front", "render"] as const).map((item) => {
                             const Icon = VIEW_ICON[item];
                             const active = view === item;
@@ -1246,7 +1252,7 @@ function Workspace({
                         </div>
 
                         {chat.assembling ? (
-                          <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
+                          <div className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
                             <p className="flex items-center gap-2 text-[11px] text-muted">
                               <BrandMark size={15} spinning />
                               Assembling {document.parts.length} pieces…
@@ -1256,7 +1262,7 @@ function Workspace({
                             </button>
                           </div>
                         ) : document.parts.length > 0 && !document.assembled ? (
-                          <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
+                          <div className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-line bg-panel/95 px-3 py-2 shadow-float backdrop-blur-md">
                             <p className="text-[11px] text-muted">{document.parts.length} pieces priced, not assembled</p>
                             <button
                               type="button"
@@ -1269,7 +1275,7 @@ function Workspace({
                           </div>
                         ) : null}
 
-                        <div className="absolute top-3 right-3 flex flex-col items-end gap-1.5">
+                        <div className="absolute top-3 right-3 z-20 flex flex-col items-end gap-1.5">
                           <BlenderLink document={document} onDocument={commit} />
                           <div className="flex gap-0.5 rounded-lg border border-line bg-panel/90 p-0.5 shadow-soft backdrop-blur-md">
                             <button
@@ -1285,6 +1291,17 @@ function Workspace({
                             >
                               <Eraser size={12} strokeWidth={2} aria-hidden="true" />
                               Clear
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={showAnnotations}
+                              aria-label={showAnnotations ? "Hide size and space annotations" : "Show size and space annotations"}
+                              title={showAnnotations ? "Hide size & space annotations (D)" : "Show size & space annotations (D)"}
+                              onClick={() => annotationsStore.write(!showAnnotations)}
+                              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${showAnnotations ? "bg-accent text-on-accent" : "text-muted hover:bg-raised hover:text-ink"}`}
+                            >
+                              <Ruler size={12} strokeWidth={2} aria-hidden="true" />
+                              Dimensions
                             </button>
                             <button
                               type="button"
