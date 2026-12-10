@@ -39,6 +39,39 @@ export type DoorLatchKind = (typeof DOOR_LATCH_KINDS)[number];
 export const HEADER_KINDS = ["none", "flat_board", "lightbox"] as const;
 export type HeaderKind = (typeof HEADER_KINDS)[number];
 
+export const HEADER_STYLES = ["none", "vinyl", "shape_2d", "shape_2d_lit", "lightbox"] as const;
+export type HeaderStyle = (typeof HEADER_STYLES)[number];
+
+export const DIE_CUT_KINDS = ["none", "cnc", "laser"] as const;
+export type DieCutKind = (typeof DIE_CUT_KINDS)[number];
+
+export const HOOK_STYLE_KINDS = ["single", "double"] as const;
+export type HookStyleKind = (typeof HOOK_STYLE_KINDS)[number];
+
+export const HOOK_SIZES_CM = [10, 15, 20, 25, 30] as const;
+
+export const DELIVERY_ZONES = ["beirut", "out_of_beirut"] as const;
+export type DeliveryZone = (typeof DELIVERY_ZONES)[number];
+
+export const LEBANON_CITIES = [
+  "Metn (Antelias / Dbayeh / Jal El Dib)",
+  "Baabda / Hazmieh / Hadath",
+  "Keserwan (Jounieh / Kaslik / Zouk)",
+  "Jbeil (Byblos)",
+  "Batroun",
+  "Koura / Amioun",
+  "Tripoli / North",
+  "Akkar",
+  "Aley / Bhamdoun",
+  "Chouf / Beiteddine",
+  "Saida (Sidon)",
+  "Nabatieh",
+  "Tyre (Sour)",
+  "Zahle / Chtaura (Bekaa)",
+  "Baalbek / Hermel",
+  "Other city",
+] as const;
+
 export const LETTERS_KINDS = ["none", "flat_cut", "embossed_2d", "built_up"] as const;
 export type LettersKind = (typeof LETTERS_KINDS)[number];
 
@@ -128,11 +161,19 @@ export const manualItemConfigSchema = z.object({
   includeBody: z.boolean().default(true),
   bodyMaterial: partMaterialSchema.default("paint"),
   bodyMaterialId: z.string().max(80).optional(),
-  bodyThicknessMm: z.number().min(1).max(100).default(17),
+  bodyThicknessMm: z.number().min(0.5).max(100).default(17),
   sideCount: z.number().int().min(0).max(4).default(2),
+  /** Optional independent material & thickness for side panels (defaults to body when omitted). */
+  sideMaterial: partMaterialSchema.optional(),
+  sideMaterialId: z.string().max(80).optional(),
+  sideThicknessMm: z.number().min(0.5).max(100).optional(),
   /** Optional custom dimensions for side panels (cm). Defaults to stand depth × body height. */
   sideDepthCm: z.number().min(5).max(2000).optional(),
   sideHeightCm: z.number().min(10).max(1000).optional(),
+  sideDieCut: z.enum(DIE_CUT_KINDS).default("none"),
+  sidePlexi: z.boolean().default(false),
+  sidePlexiMaterialId: z.string().max(80).default("acrylic-clear-2"),
+  sideLighting: z.boolean().default(false),
   sideBranding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
   sideLettersKind: z.enum(LETTERS_KINDS).default("flat_cut"),
   sideLettersMaterialId: z.string().max(80).default("acrylic-opal-4"),
@@ -158,10 +199,13 @@ export const manualItemConfigSchema = z.object({
   shelfDepthCm: z.number().min(5).max(200).default(45),
   shelfMaterial: partMaterialSchema.default("paint"),
   shelfMaterialId: z.string().max(80).optional(),
-  shelfThicknessMm: z.number().min(2).max(60).default(17),
+  shelfThicknessMm: z.number().min(0.5).max(100).default(17),
   shelfEdge: z.enum(SHELF_EDGE_KINDS).default("none"),
 
   hookCount: z.number().int().min(0).max(500).default(0),
+  hookStyle: z.enum(HOOK_STYLE_KINDS).default("single"),
+  hookPolycarbonate: z.boolean().default(false),
+  hookSizeCm: z.number().int().min(5).max(50).default(20),
   hookItemId: z.string().max(80).default("hook-single-20-perforated"),
 
   doorCount: z.number().int().min(0).max(20).default(0),
@@ -173,8 +217,11 @@ export const manualItemConfigSchema = z.object({
   shelfTalkerCount: z.number().int().min(0).max(200).default(0),
   wobblerCount: z.number().int().min(0).max(200).default(0),
 
-  // Header & 3D letters on header (with explicit W × D × H in cm)
+  // Header & 3D letters on header (with explicit W × D × H in cm & optional own material/thickness)
   headerKind: z.enum(HEADER_KINDS).default("flat_board"),
+  headerMaterial: partMaterialSchema.optional(),
+  headerMaterialId: z.string().max(80).optional(),
+  headerThicknessMm: z.number().min(0.5).max(100).optional(),
   headerWidthCm: z.number().min(10).max(2000).optional(),
   headerDepthCm: z.number().min(1).max(200).default(15),
   headerHeightCm: z.number().min(10).max(200).default(30),
@@ -244,7 +291,13 @@ export const manualQuoteConfigSchema = z.object({
   bubbleWrapRolls: z.number().int().min(0).max(100).default(0),
   packagingSets: z.number().int().min(0).max(100).default(0),
   siteVisitCount: z.number().int().min(0).max(50).default(0),
+  deliveryZone: z.enum(DELIVERY_ZONES).default("beirut"),
+  deliveryCity: z.string().max(80).default(""),
+  /** Optional custom delivery rate per trip in cents (overrides Price Book log-transport when set). */
+  deliveryCustomPriceCents: z.number().int().min(0).max(100_000_000).optional(),
   transportTrips: z.number().int().min(0).max(50).default(1),
+  /** Working days upon quotation approval (default 15 days). */
+  productionDays: z.number().int().min(1).max(365).default(15),
   installHours: z.number().min(0).max(500).default(0),
   dismantleHours: z.number().min(0).max(500).default(0),
   electricianHours: z.number().min(0).max(500).default(0),
@@ -279,4 +332,63 @@ export function checklistProgress(config: ManualQuoteConfig, activeItem: ManualI
     config.items.every((item) => ITEM_CHECKLIST_STEPS.every((step) => item.answeredSteps.includes(step)));
   const nextPending = steps.find((s) => !s.done)?.id ?? null;
   return { steps, doneCount, totalCount, allItemsDone, nextPending };
+}
+
+/** Derive the 4-option client header style from an item config. */
+export function deriveHeaderStyle(item: ManualItemConfig): HeaderStyle {
+  if (item.headerKind === "none") return "none";
+  if (item.headerKind === "lightbox") return "lightbox";
+  const has3D = item.headerBranding === "letters_3d" || item.headerBranding === "both" || item.lettersKind !== "none";
+  if (has3D) {
+    return item.lettersLit || item.ledHeader ? "shape_2d_lit" : "shape_2d";
+  }
+  return "vinyl";
+}
+
+/**
+ * Pick the closest matching Price Book hook SKU from the guided hook choices
+ * (Single/Double, With Polycarbonate/Price Tag, Size cm, and Back panel type).
+ */
+export function resolveHookItemId(
+  style: HookStyleKind,
+  polycarbonate: boolean,
+  sizeCm: number,
+  backKind: BackKind,
+  availableIds?: Set<string>,
+): string {
+  const isWood = backKind === "mdf_6" || backKind === "same_board";
+  const candidates: string[] = [];
+
+  if (style === "double") {
+    if (polycarbonate) {
+      if (sizeCm <= 20) candidates.push("hook-double-15-tag-perforated", "hook-double-30-tag");
+      else candidates.push("hook-double-30-tag", "hook-double-15-tag-perforated");
+    } else {
+      if (sizeCm <= 20) candidates.push("hook-double-20", "hook-double-25", "hook-double-15-tag-perforated");
+      else if (sizeCm <= 25) candidates.push("hook-double-25", "hook-double-20", "hook-double-30-tag");
+      else candidates.push("hook-double-30-tag", "hook-double-25", "hook-double-20");
+    }
+  } else {
+    // Single hook
+    if (polycarbonate) {
+      if (isWood) candidates.push("hook-single-30-tag-board", "hook-double-15-tag-perforated", "hook-double-30-tag");
+      else if (sizeCm <= 20) candidates.push("hook-double-15-tag-perforated", "hook-single-30-tag-board");
+      else candidates.push("hook-single-30-tag-board", "hook-double-30-tag");
+    } else if (sizeCm <= 12) {
+      candidates.push("hook-metal-10", "hook-metal-15", "hook-single-15-perforated");
+    } else if (sizeCm <= 17) {
+      candidates.push(isWood ? "hook-metal-15" : "hook-single-15-perforated", "hook-metal-15", "hook-single-20-perforated");
+    } else if (sizeCm <= 24) {
+      candidates.push("hook-single-20-perforated", "hook-single-15-perforated", "hook-single-30");
+    } else {
+      candidates.push("hook-single-30", "hook-single-20-perforated", "hook-single-30-tag-board");
+    }
+  }
+
+  if (availableIds && availableIds.size > 0) {
+    for (const id of candidates) {
+      if (availableIds.has(id)) return id;
+    }
+  }
+  return candidates[0] ?? "hook-single-20-perforated";
 }

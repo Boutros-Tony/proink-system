@@ -5,9 +5,21 @@ import { defaultPriceBook } from "@/lib/systems/materials";
 import { createEmptyDesign } from "@/lib/systems/modular/patch";
 import { produceDesign } from "@/lib/systems/modular/produce";
 import { clientSections, emptyQuoteMeta } from "@/lib/systems/sections";
-import { compileManualQuote, generatedPiecesForItem, ledMetersForItem, printAreaM2ForItem } from "./compile";
+import {
+  buildDeliverySpecs,
+  buildManualItemSpecs,
+  compileManualQuote,
+  generatedPiecesForItem,
+  ledMetersForItem,
+  printAreaM2ForItem,
+} from "./compile";
+import {
+  defaultThicknessForMaterial,
+  resolveDefaultBoardId,
+  thicknessesForMaterial,
+} from "./materials-helper";
 import { createManualItem, createManualQuote } from "./presets";
-import { checklistProgress, ITEM_CHECKLIST_STEPS, readManualConfig } from "./schema";
+import { checklistProgress, deriveHeaderStyle, ITEM_CHECKLIST_STEPS, readManualConfig, resolveHookItemId } from "./schema";
 
 describe("manual stand pricer compiler", () => {
   const book = defaultPriceBook();
@@ -222,5 +234,126 @@ describe("manual stand pricer compiler", () => {
     config.items.push(createManualItem("hook_stand"));
     const withSecond = checklistProgress(config, config.items[0]);
     expect(withSecond.allItemsDone).toBe(false);
+  });
+
+  it("compiles independent side/header materials, side plexi & lighting, guided hooks, out-of-Beirut delivery, and full quotation specs", () => {
+    const config = createManualQuote("hook_stand");
+    config.items[0] = {
+      ...config.items[0],
+      sideMaterial: "laminate",
+      sideDieCut: "laser",
+      sidePlexi: true,
+      sideLighting: true,
+      headerMaterial: "wood",
+      headerKind: "flat_board",
+      headerBranding: "letters_3d",
+      lettersKind: "embossed_2d",
+      lettersLit: true,
+      ledHeader: true,
+      hookCount: 24,
+      hookStyle: "double",
+      hookPolycarbonate: true,
+      hookSizeCm: 15,
+      hookItemId: resolveHookItemId("double", true, 15, "metal_perforated"),
+      footrailMeters: 1.5,
+    };
+    config.deliveryZone = "out_of_beirut";
+    config.deliveryCity = "Keserwan (Jounieh / Kaslik / Zouk)";
+    config.deliveryCustomPriceCents = 14000;
+    config.productionDays = 15;
+
+    expect(deriveHeaderStyle(config.items[0])).toBe("shape_2d_lit");
+    expect(config.items[0].hookItemId).toBe("hook-double-15-tag-perforated");
+
+    const pieces = generatedPiecesForItem(config.items[0]);
+    expect(pieces.some((p) => p.name === "Left & right sides" && p.material === "laminate")).toBe(true);
+    expect(pieces.some((p) => p.name === "Side plexi panels" && p.material === "glass" && p.quantity === 2)).toBe(true);
+    expect(pieces.some((p) => p.name === "Header panel" && p.material === "wood")).toBe(true);
+
+    const result = compileManualQuote(config, book, createEmptyDesign(), emptyCosting());
+    // Out of Beirut custom rate ($140) + 15 production days
+    expect(result.costing.quote.productionDays).toBe(15);
+    const transportLine = result.costing.extras.find((l) => l.description.includes("Out of Beirut"));
+    expect(transportLine?.unitCents).toBe(14000);
+    expect(transportLine?.description).toContain("Keserwan");
+
+    // Detailed specs populated on Quotation sections and preserved through clientSections()
+    const itemSpecs = buildManualItemSpecs(config.items[0], book);
+    expect(itemSpecs.some((s) => s.includes("Hooks: 24 × double metal hooks, 15 cm (with polycarbonate price tag)"))).toBe(true);
+    expect(itemSpecs.some((s) => s.includes("plexi panel") && s.includes("LED lighting"))).toBe(true);
+    expect(itemSpecs.some((s) => s.includes("Stainless footrail (1.5 m)"))).toBe(true);
+
+    const deliverySpecs = buildDeliverySpecs(config);
+    expect(deliverySpecs.some((s) => s.includes("Out of Beirut") && s.includes("Keserwan"))).toBe(true);
+
+    const costed = applyCosting(produceDesign(result.document, seedCatalog(), book).lines, result.costing);
+    const sections = clientSections(result.document, costed.lines, 20, result.costing.quote, result.costing.sections);
+    expect(sections[0].specs.length).toBeGreaterThanOrEqual(4);
+    expect(sections[1].specs.some((s) => s.includes("Out of Beirut"))).toBe(true);
+  });
+
+  it("links thicknesses directly to Price Book materials and prices Metal & Acrylic bodies cleanly", () => {
+    expect(thicknessesForMaterial("paint", book)).toEqual([3, 6, 8, 10, 12, 17, 30]);
+    expect(thicknessesForMaterial("wood", book)).toEqual([5, 6, 9, 18]);
+    expect(thicknessesForMaterial("laminate", book)).toEqual([18]);
+    expect(defaultThicknessForMaterial("wood", book)).toBe(18);
+    expect(defaultThicknessForMaterial("glass", book)).toBe(4);
+    expect(resolveDefaultBoardId("glass", 4, book)).toBe("acrylic-clear-4");
+
+    // Metal stand body prices via fab-steel with zero unpriced pieces
+    const metalConfig = createManualQuote("display_stand");
+    metalConfig.items[0] = {
+      ...metalConfig.items[0],
+      bodyMaterial: "metal",
+      bodyMaterialId: undefined,
+      bodyThicknessMm: 1.5,
+      shelfMaterial: "metal",
+      shelfThicknessMm: 1.5,
+      backKind: "metal_perforated",
+    };
+    const metalResult = compileManualQuote(metalConfig, book, createEmptyDesign(), emptyCosting());
+    expect(metalResult.unpriced).toHaveLength(0);
+    expect(metalResult.costing.extras.some((l) => l.ref === "item:fab-steel" && l.quantity > 0)).toBe(true);
+    // Critical regression check: thin metal (1.5 mm) must round-trip through readManualConfig without resetting to home!
+    expect(readManualConfig(metalResult.costing.manual)?.items[0].bodyMaterial).toBe("metal");
+    expect(readManualConfig(metalResult.costing.manual)?.items[0].shelfThicknessMm).toBe(1.5);
+
+    // Acrylic stand body auto-resolves to acrylic-clear-4 and nests cleanly
+    const acrylicConfig = createManualQuote("display_stand");
+    acrylicConfig.items[0] = {
+      ...acrylicConfig.items[0],
+      bodyMaterial: "glass",
+      bodyMaterialId: resolveDefaultBoardId("glass", 4, book),
+      bodyThicknessMm: 4,
+      shelfMaterial: "glass",
+      shelfMaterialId: resolveDefaultBoardId("glass", 4, book),
+      shelfThicknessMm: 4,
+      backKind: "same_board",
+    };
+    const acrylicResult = compileManualQuote(acrylicConfig, book, createEmptyDesign(), emptyCosting());
+    expect(acrylicResult.unpriced).toHaveLength(0);
+    expect(acrylicResult.boards.some((b) => b.name.includes("Acrylic clear 4 mm"))).toBe(true);
+    expect(readManualConfig(acrylicResult.costing.manual)?.items[0].bodyMaterial).toBe("glass");
+  });
+
+  it("respects side/header independent thicknesses and blocks hooks on MDF backs", () => {
+    const config = createManualQuote("display_stand");
+    config.items[0] = {
+      ...config.items[0],
+      backKind: "mdf_6",
+      hookCount: 20, // should be ignored when back is MDF
+      sideMaterial: "mdf",
+      sideThicknessMm: 10,
+      headerMaterial: "laminate",
+      headerThicknessMm: 18,
+    };
+    const pieces = generatedPiecesForItem(config.items[0]);
+    expect(pieces.some((p) => p.name === "Left & right sides" && p.thicknessMm === 10)).toBe(true);
+    expect(pieces.some((p) => p.name === "Header panel" && p.thicknessMm === 18)).toBe(true);
+
+    const result = compileManualQuote(config, book, createEmptyDesign(), emptyCosting());
+    expect(result.costing.extras.some((l) => l.ref?.startsWith("item:hook-"))).toBe(false);
+    expect(buildManualItemSpecs(config.items[0], book).some((s) => s.startsWith("Hooks:"))).toBe(false);
+    expect(readManualConfig(result.costing.manual)).not.toBeNull();
   });
 });

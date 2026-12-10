@@ -1,6 +1,7 @@
 import { priceBoardPieces, type BoardPieceInput, type PricedBoard } from "@/lib/ai/price-boards";
 import { seedCatalog } from "@/lib/systems/catalog";
 import {
+  applyCosting,
   replaceCutExtras,
   replaceManualExtras,
   type Costing,
@@ -8,9 +9,12 @@ import {
 } from "@/lib/systems/costing";
 import { applyPriceBook, type PriceBook } from "@/lib/systems/materials";
 import { resolveItemId } from "@/lib/systems/modular/elements";
+import { produceDesign } from "@/lib/systems/modular/produce";
 import type { DesignDocument, PartMaterial } from "@/lib/systems/modular/schema";
+import { clientSections } from "@/lib/systems/sections";
 import type { QuoteGroup } from "@/lib/systems/types";
-import type { ManualItemConfig, ManualQuoteConfig } from "./schema";
+import { boardsForMainMaterial, resolveDefaultBoardId } from "./materials-helper";
+import { deriveHeaderStyle, type ManualItemConfig, type ManualQuoteConfig } from "./schema";
 
 export type GeneratedPiecePreview = {
   name: string;
@@ -105,6 +109,12 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
 
   const bodyMat = item.bodyMaterial;
   const bodyMatId = item.bodyMaterialId || undefined;
+  const sideMat = item.sideMaterial ?? bodyMat;
+  const sideMatId = item.sideMaterial ? item.sideMaterialId || undefined : item.sideMaterialId || bodyMatId;
+  const sideT = item.sideThicknessMm ?? t;
+  const headerMat = item.headerMaterial ?? bodyMat;
+  const headerMatId = item.headerMaterial ? item.headerMaterialId || undefined : item.headerMaterialId || bodyMatId;
+  const headerT = item.headerThicknessMm ?? t;
 
   if (item.includeBody) {
     // Sides
@@ -113,9 +123,9 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
         name: item.sideCount === 2 ? "Left & right sides" : "Side panel",
         widthCm: sideD,
         heightCm: sideH,
-        thicknessMm: t,
-        material: bodyMat,
-        materialId: bodyMatId,
+        thicknessMm: sideT,
+        material: sideMat,
+        materialId: sideMatId,
         quantity: item.sideCount,
       });
     }
@@ -263,9 +273,9 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
         name: "Side cladding panels",
         widthCm: sideD,
         heightCm: item.sideHeightCm ?? item.heightCm,
-        thicknessMm: t,
-        material: bodyMat,
-        materialId: bodyMatId,
+        thicknessMm: sideT,
+        material: sideMat,
+        materialId: sideMatId,
         quantity: item.sideCount,
       });
     }
@@ -336,15 +346,28 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     });
   }
 
+  // Side plexi panels (optional acrylic layer on sides)
+  if (item.sideCount > 0 && item.sidePlexi) {
+    pieces.push({
+      name: "Side plexi panels",
+      widthCm: sideD,
+      heightCm: item.sideHeightCm ?? (item.includeBody ? bodyH : item.heightCm),
+      thicknessMm: thicknessFromMaterialId(item.sidePlexiMaterialId, 2),
+      material: "glass",
+      materialId: item.sidePlexiMaterialId || "acrylic-clear-2",
+      quantity: item.sideCount,
+    });
+  }
+
   // Header panel / Boxed header / Lightbox face
   if (item.headerKind === "flat_board") {
     pieces.push({
       name: "Header panel",
       widthCm: headerW,
       heightCm: headerH,
-      thicknessMm: t,
-      material: bodyMat,
-      materialId: bodyMatId,
+      thicknessMm: headerT,
+      material: headerMat,
+      materialId: headerMatId,
       quantity: 1,
     });
     if (headerD >= 5) {
@@ -352,18 +375,18 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
         name: "Header top & bottom returns",
         widthCm: headerW,
         heightCm: headerD,
-        thicknessMm: t,
-        material: bodyMat,
-        materialId: bodyMatId,
+        thicknessMm: headerT,
+        material: headerMat,
+        materialId: headerMatId,
         quantity: 2,
       });
       pieces.push({
         name: "Header side returns",
         widthCm: headerD,
         heightCm: headerH,
-        thicknessMm: t,
-        material: bodyMat,
-        materialId: bodyMatId,
+        thicknessMm: headerT,
+        material: headerMat,
+        materialId: headerMatId,
         quantity: 2,
       });
     }
@@ -373,27 +396,27 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
       name: "Header lightbox back",
       widthCm: headerW,
       heightCm: headerH,
-      thicknessMm: t,
-      material: bodyMat,
-      materialId: bodyMatId,
+      thicknessMm: headerT,
+      material: headerMat,
+      materialId: headerMatId,
       quantity: 1,
     });
     pieces.push({
       name: "Lightbox top & bottom returns",
       widthCm: headerW,
       heightCm: boxD,
-      thicknessMm: t,
-      material: bodyMat,
-      materialId: bodyMatId,
+      thicknessMm: headerT,
+      material: headerMat,
+      materialId: headerMatId,
       quantity: 2,
     });
     pieces.push({
       name: "Lightbox side returns",
       widthCm: boxD,
       heightCm: headerH,
-      thicknessMm: t,
-      material: bodyMat,
-      materialId: bodyMatId,
+      thicknessMm: headerT,
+      material: headerMat,
+      materialId: headerMatId,
       quantity: 2,
     });
     pieces.push({
@@ -633,12 +656,14 @@ export function ledMetersForItem(item: ManualItemConfig): number {
   let meters = 0;
   const w = item.widthCm / 100;
   const d = item.depthCm / 100;
+  const sideH = (item.sideHeightCm ?? item.heightCm) / 100;
   const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
   const headerLetters = effectiveHeaderLettersKind(item);
   const sideLetters = effectiveSideLettersKind(item);
 
   if (item.ledUnderShelves && item.shelfCount > 0) meters += item.shelfCount * w;
   if (item.ledHeader || item.headerKind === "lightbox") meters += headerW * 2;
+  if (item.sideLighting && item.sideCount > 0) meters += item.sideCount * sideH * 2;
   if (headerLetters !== "none" && item.lettersLit) meters += (item.lettersWidthCm / 100) * 1.5;
   if (sideLetters !== "none" && item.sideLettersLit) meters += item.sideCount * (item.sideLettersWidthCm / 100) * 1.5;
   if (item.ledFloorIndirect && item.floorEnabled) meters += 2 * (w + d);
@@ -655,7 +680,7 @@ export function suggestLaborHours(
 ): SuggestedLabor {
   const totalUnits = config.items.reduce((sum, item) => sum + item.quantity, 0);
   const hasBuiltBody = config.items.some((item) => item.includeBody || item.customPieces.length > 0 || item.floorEnabled);
-  const hasShaped = config.items.some((item) => item.shapedSides);
+  const hasCncDieCut = config.items.some((item) => item.shapedSides || item.sideDieCut === "cnc");
   const hasMdfLetters = config.items.some((item) => {
     const hKind = effectiveHeaderLettersKind(item);
     const sKind = effectiveSideLettersKind(item);
@@ -674,6 +699,7 @@ export function suggestLaborHours(
       item.shelfEdge === "plexi_polycarbonate" ||
       item.shelfEdge === "printed_plexi_strip" ||
       item.plexiTopBox ||
+      (item.sideCount > 0 && (item.sidePlexi || item.sideDieCut === "laser")) ||
       item.headerKind === "lightbox" ||
       (hKind !== "none" && !item.lettersMaterialId.startsWith("mdf-")) ||
       (sKind !== "none" && !item.sideLettersMaterialId.startsWith("mdf-")) ||
@@ -691,13 +717,13 @@ export function suggestLaborHours(
   // Spray painting hours when painted MDF is present
   const paintHours = hasPaintedBoards ? Math.max(1.5, roundHalf(totalBoardCount * 1.0)) : 0;
 
-  // CNC routing hours for shaped sides, MDF letters, or multi-board builds
+  // CNC routing hours for shaped/die-cut sides, MDF letters, or multi-board builds
   let cncHours = 0;
-  if (hasShaped) cncHours += Math.max(1, roundHalf(totalUnits * 0.75));
+  if (hasCncDieCut) cncHours += Math.max(1, roundHalf(totalUnits * 0.75));
   if (hasMdfLetters) cncHours += Math.max(0.5, roundHalf(totalUnits * 0.5));
   if (cncHours === 0 && totalBoardCount >= 4) cncHours = roundHalf(totalBoardCount * 0.25);
 
-  // Laser hours for plexi/acrylic/polycarbonate cuts & letters
+  // Laser hours for plexi/acrylic/polycarbonate cuts, laser die-cut sides & letters
   const laserHours = hasAcrylicOrPvcLaser ? Math.max(0.5, roundHalf(totalUnits * 0.5)) : 0;
 
   // Artwork preparation when printing or 3D signage is enabled
@@ -757,6 +783,191 @@ function printLabel(type: ManualItemConfig["printType"]): string {
   }
 }
 
+function materialDisplayName(material: PartMaterial, materialId: string | undefined, book: PriceBook): string {
+  if (materialId) {
+    const found = book.materials.find((m) => m.id === materialId);
+    if (found) return found.name;
+  }
+  switch (material) {
+    case "paint":
+      return "Painted MDF";
+    case "mdf":
+      return "Raw MDF";
+    case "laminate":
+      return "Melamine";
+    case "wood":
+      return "Plywood";
+    case "glass":
+      return "Acrylic / Plexi";
+    case "metal":
+      return "Metal";
+  }
+}
+
+/** Build detailed client-facing quotation specification lines for one manual item. */
+export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): string[] {
+  const specs: string[] = [];
+  const push = (text: string) => {
+    const clean = text.trim().slice(0, 198);
+    if (clean && specs.length < 12) specs.push(clean);
+  };
+
+  // 1. Overall size & main body material
+  const qtyText = item.quantity > 1 ? ` · Qty: ${item.quantity} units` : "";
+  const bodyDesc = item.includeBody
+    ? `${materialDisplayName(item.bodyMaterial, item.bodyMaterialId, book)} (${item.bodyThicknessMm} mm)`
+    : "Cladding / signage only";
+  push(`Size: ${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm${qtyText} — ${bodyDesc}`);
+
+  // 2. Header
+  const headerStyle = deriveHeaderStyle(item);
+  if (headerStyle !== "none") {
+    const hW = item.headerWidthCm ?? item.widthCm;
+    const hT = item.headerThicknessMm ?? item.bodyThicknessMm;
+    const hMat = `${materialDisplayName(item.headerMaterial ?? item.bodyMaterial, item.headerMaterialId, book)} ${hT} mm`;
+    const styleLabel =
+      headerStyle === "lightbox"
+        ? "Backlit lightbox (milky plexi + LEDs)"
+        : headerStyle === "shape_2d_lit"
+          ? "2D/3D embossed shape + LED lighting"
+          : headerStyle === "shape_2d"
+            ? "2D/3D cut shape"
+            : "Vinyl branded header";
+    const extras: string[] = [];
+    if (item.headerBranding === "both") extras.push("vinyl + 3D letters");
+    if (item.lettersStandoffs && effectiveHeaderLettersKind(item) !== "none") extras.push("chrome standoffs");
+    push(`Header: ${hW} × ${item.headerDepthCm} × ${item.headerHeightCm} cm — ${styleLabel} (${hMat}${extras.length ? `, ${extras.join(", ")}` : ""})`);
+  }
+
+  // 3. Sides
+  if (item.sideCount > 0) {
+    const sT = item.sideThicknessMm ?? item.bodyThicknessMm;
+    const sMat = `${materialDisplayName(item.sideMaterial ?? item.bodyMaterial, item.sideMaterialId, book)} ${sT} mm`;
+    const sD = item.sideDepthCm ?? item.depthCm;
+    const defaultBodyH = Math.max(
+      10,
+      round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)),
+    );
+    const sH = item.sideHeightCm ?? defaultBodyH;
+    const details: string[] = [sMat];
+    const dieCut = item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none";
+    if (dieCut === "cnc") details.push("CNC die-cut");
+    if (dieCut === "laser") details.push("Laser die-cut");
+    if (item.sideBranding === "print") details.push("vinyl print");
+    if (item.sideBranding === "letters_3d") details.push("3D letters");
+    if (item.sideBranding === "both") details.push("vinyl print + 3D letters");
+    if (item.sidePlexi) details.push("plexi panel");
+    if (item.sideLighting) details.push("LED lighting");
+    push(`Sides: ${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${sD} × ${sH} cm) — ${details.join(", ")}`);
+  }
+
+  // 4. Back panel
+  if (item.backKind !== "none") {
+    const backLabel =
+      item.backKind === "metal_perforated"
+        ? "Perforated metal (powder-coated)"
+        : item.backKind === "same_board"
+          ? `Wood / ${materialDisplayName(item.bodyMaterial, item.bodyMaterialId, book)} (${item.bodyThicknessMm} mm)`
+          : "Wood / MDF 6 mm";
+    const backBrand =
+      item.backBranding === "both"
+        ? " + vinyl print & 3D logo"
+        : item.backBranding === "print"
+          ? " + vinyl print"
+          : item.backBranding === "letters_3d"
+            ? " + 3D logo"
+            : "";
+    push(`Back: ${backLabel}${backBrand}`);
+  }
+
+  // 5. Shelves
+  if (item.shelfCount > 0) {
+    const shelfDetails: string[] = [`${item.shelfDepthCm} cm deep`];
+    if (item.shelfEdge === "plexi_polycarbonate") shelfDetails.push("plexi + polycarbonate price strip");
+    else if (item.shelfEdge === "data_strip") shelfDetails.push("plastic price data strip");
+    else if (item.shelfEdge === "printed_plexi_strip") shelfDetails.push("printed plexi front strip");
+    else if (item.shelfEdge === "alu_price_rail") shelfDetails.push("aluminium price rail");
+    if (item.ledUnderShelves) shelfDetails.push("under-shelf LED lighting");
+    if (item.shelfTalkerCount > 0) shelfDetails.push(`${item.shelfTalkerCount} shelf talkers`);
+    if (item.wobblerCount > 0) shelfDetails.push(`${item.wobblerCount} wobblers`);
+    push(`Shelves: ${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${shelfDetails.join(", ")})`);
+  }
+
+  // 6. Hooks (only valid when back panel is perforated metal)
+  if (item.hookCount > 0 && item.backKind === "metal_perforated") {
+    const hookType = item.hookStyle === "double" ? "double" : "single";
+    const polyLabel = item.hookPolycarbonate ? "with polycarbonate price tag" : "without polycarbonate";
+    push(`Hooks: ${item.hookCount} × ${hookType} metal hooks, ${item.hookSizeCm} cm (${polyLabel})`);
+  }
+
+  // 7. Base, footrail & storage
+  const baseBits: string[] = [];
+  if (item.plinthKind !== "none") {
+    const plinthLabel =
+      item.plinthKind === "setback"
+        ? `Setback plinth (${item.plinthHeightCm} cm)`
+        : item.plinthKind === "flush"
+          ? `Flush plinth (${item.plinthHeightCm} cm)`
+          : item.plinthKind === "feet"
+            ? `Levelling feet (${item.plinthHeightCm} cm)`
+            : "Lockable caster wheels";
+    baseBits.push(plinthLabel);
+  }
+  if (item.footrailMeters > 0) baseBits.push(`Stainless footrail (${item.footrailMeters} m)`);
+  if (item.doorCount > 0) {
+    const latch = item.doorLatch === "lock" ? "key lock" : item.doorLatch === "push_italian" ? "Italian push latch" : "push latch";
+    baseBits.push(`${item.doorCount} ${item.doorCount === 1 ? "door" : "doors"} (${latch})`);
+  }
+  if (item.drawerCount > 0) baseBits.push(`${item.drawerCount} ${item.drawerCount === 1 ? "drawer" : "drawers"}${item.drawerLocks ? " with locks" : ""}`);
+  if (item.frontBranding !== "none") {
+    baseBits.push(`Front ${item.frontBranding === "both" ? "print + 3D logo" : item.frontBranding === "letters_3d" ? "3D logo" : "vinyl print"}`);
+  }
+  if (baseBits.length > 0) push(`Base & Storage: ${baseBits.join(" · ")}`);
+
+  // 8. Print media summary (if print is active)
+  const printM2 = printAreaM2ForItem(item);
+  if (printM2 > 0) {
+    push(`Printing: ${printLabel(item.printType)} (${printM2} m² / unit)`);
+  }
+
+  // 9. Lighting, TV, Flooring & Special Fabrication
+  const extraBits: string[] = [];
+  const ledM = ledMetersForItem(item);
+  if (ledM > 0) extraBits.push(`${ledM} m LED lighting + power supply`);
+  if (item.neonMeters > 0) extraBits.push(`${item.neonMeters} m neon flex`);
+  if (item.spotlightCount > 0) extraBits.push(`${item.spotlightCount} spotlights`);
+  if (item.t5TubeCount > 0) extraBits.push(`${item.t5TubeCount} T5 tubes`);
+  if (item.tvCount > 0) extraBits.push(`${item.tvCount} TV screen(s) with mount & player`);
+  if (item.floorEnabled) {
+    extraBits.push(item.floorKind === "carpet" ? "Carpet flooring" : `Raised MDF platform (${item.floorElevationCm} cm high)`);
+  }
+  if (item.plexiTopBox) extraBits.push("Clear plexi 4 mm top cover box");
+  if (item.steelFrameKg > 0) extraBits.push(`Steel support frame (${item.steelFrameKg} kg)`);
+  if (extraBits.length > 0) push(`Lighting & Extras: ${extraBits.join(" · ")}`);
+
+  return specs;
+}
+
+/** Build detailed client-facing specification lines for the job-wide delivery & installation row. */
+export function buildDeliverySpecs(config: ManualQuoteConfig): string[] {
+  const specs: string[] = [];
+  if (config.transportTrips > 0) {
+    const location =
+      config.deliveryZone === "out_of_beirut"
+        ? `Out of Beirut${config.deliveryCity.trim() ? ` — ${config.deliveryCity.trim()}` : ""}`
+        : "Beirut";
+    specs.push(`Delivery location: ${location}${config.transportTrips > 1 ? ` (${config.transportTrips} trips)` : ""}`);
+  }
+  const services: string[] = [];
+  if (config.wrappingRolls > 0 || config.bubbleWrapRolls > 0 || config.packagingSets > 0) services.push("Protective wrapping & packing");
+  if (config.siteVisitCount > 0) services.push("Site visit & measurements");
+  if (config.installHours > 0) services.push("On-site installation");
+  if (config.dismantleHours > 0) services.push("Dismantling");
+  if (config.electricianHours > 0) services.push("Electrical connection");
+  if (services.length > 0) specs.push(`Includes: ${services.join(", ")}`);
+  return specs;
+}
+
 /**
  * Compile the clickable ManualQuoteConfig into a real DesignDocument + Costing using the shop's
  * live PriceBook and exact board-nesting engine (`priceBoardPieces`).
@@ -785,18 +996,32 @@ export function compileManualQuote(
   });
 
   // 1. Collect all flat board pieces across all items (multiplied by item.quantity)
+  const hasMetalSheetInBook = boardsForMainMaterial("metal", book).length > 0;
+  const sheetMetalKgByItem = new Map<string, { kg: number; thicknessMm: number }>();
   const allBoardPieces: BoardPieceInput[] = [];
   for (const item of config.items) {
     const groupTitle = groups[itemIds.get(item.id)!];
     const generated = generatedPiecesForItem(item);
     for (const piece of generated) {
+      const effectiveMatId = piece.materialId ?? resolveDefaultBoardId(piece.material, piece.thicknessMm, book);
+      // If Metal is chosen and no metal sheet exists in Price Book yet, fabricate via fab-steel (kg)
+      if (piece.material === "metal" && !effectiveMatId && !hasMetalSheetInBook) {
+        const areaM2 = (piece.widthCm / 100) * (piece.heightCm / 100) * piece.quantity * item.quantity;
+        const kg = round2(areaM2 * Math.max(0.8, piece.thicknessMm) * 7.85 * 1.15);
+        const prev = sheetMetalKgByItem.get(item.id);
+        sheetMetalKgByItem.set(item.id, {
+          kg: round2((prev?.kg ?? 0) + kg),
+          thicknessMm: piece.thicknessMm,
+        });
+        continue;
+      }
       allBoardPieces.push({
         name: piece.name,
         width: cmToMm(piece.widthCm),
         height: cmToMm(piece.heightCm),
         thickness: piece.thicknessMm,
         material: piece.material,
-        ...(piece.materialId ? { materialId: piece.materialId } : {}),
+        ...(effectiveMatId ? { materialId: effectiveMatId } : {}),
         quantity: piece.quantity * item.quantity,
         ...(multiItem ? { item: groupTitle } : {}),
       });
@@ -968,8 +1193,8 @@ export function compileManualQuote(
       }
     }
 
-    // Hooks & POS accessories
-    if (item.hookCount > 0) {
+    // Hooks & POS accessories (hooks require a perforated metal back)
+    if (item.hookCount > 0 && item.backKind === "metal_perforated") {
       pushFromBook("hooks", item.hookItemId, item.hookCount * qty, { item: targetItem });
     }
     if (item.shelfTalkerCount > 0) {
@@ -1153,6 +1378,16 @@ export function compileManualQuote(
       pushFromBook("footrail-fittings", "hw-foot-rail-fitting", 2 * qty, { item: targetItem });
     }
 
+    // Sheet metal body / panels (when Metal is chosen without a dedicated metal sheet in Price Book)
+    const sheetMetal = sheetMetalKgByItem.get(item.id);
+    if (sheetMetal && sheetMetal.kg > 0) {
+      pushFromBook("sheet-metal", "fab-steel", sheetMetal.kg, {
+        item: targetItem,
+        description: `Sheet metal body & panels (${sheetMetal.thicknessMm} mm, powder-coated)`,
+        reason: "Estimated from panel area × thickness (steel density + 15% offcuts)",
+      });
+    }
+
     // Steel / metal support frame
     if (item.steelFrameKg > 0) {
       pushFromBook("steel", "fab-steel", round2(item.steelFrameKg * qty), { item: targetItem });
@@ -1205,7 +1440,20 @@ export function compileManualQuote(
       reason: "On-site measurement before production",
     });
   }
-  if (config.transportTrips > 0) pushFromBook("transport", "log-transport", config.transportTrips);
+  if (config.transportTrips > 0) {
+    const cityLabel = config.deliveryCity.trim();
+    const transportDesc =
+      config.deliveryZone === "out_of_beirut"
+        ? `Delivery & transport — Out of Beirut${cityLabel ? ` (${cityLabel})` : ""}`
+        : "Delivery & transport — Beirut";
+    if (config.deliveryCustomPriceCents !== undefined) {
+      pushEstimate("transport", transportDesc, "logistics", config.transportTrips, "trip", config.deliveryCustomPriceCents, {
+        reason: "Custom delivery rate",
+      });
+    } else {
+      pushFromBook("transport", "log-transport", config.transportTrips, { description: transportDesc });
+    }
+  }
   if (config.installHours > 0) pushFromBook("install", "lab-install", config.installHours);
   if (config.dismantleHours > 0) pushFromBook("dismantle", "lab-dismantle", config.dismantleHours);
   if (config.electricianHours > 0) pushFromBook("electrician", "lab-electrician", config.electricianHours);
@@ -1213,9 +1461,40 @@ export function compileManualQuote(
   // Merge cleanly: replace `cut-*` boards and `mp-*` manual lines while preserving any custom `+ Item` lines!
   let nextCosting = replaceCutExtras(currentCosting, pricedBoards.extras);
   nextCosting = replaceManualExtras(nextCosting, manualExtras);
-  nextCosting = {
+
+  const nextQuote = {
+    ...nextCosting.quote,
+    productionDays: config.productionDays,
+  };
+
+  // Populate client-facing Quotation sections with full item specifications ("Mention all the details in the quotation")
+  const tempCosting: Costing = {
     ...nextCosting,
+    quote: nextQuote,
     manual: config,
+  };
+  const costed = applyCosting(produceDesign(pricedBoards.document, seedCatalog(), book).lines, tempCosting);
+  const rebuiltSections = clientSections(pricedBoards.document, costed.lines, 20, nextQuote, currentCosting.sections);
+
+  const specsByItemId = new Map<string, string[]>();
+  config.items.forEach((item) => {
+    const id = resolvedItemIdFor(item);
+    if (id) specsByItemId.set(id, buildManualItemSpecs(item, book));
+  });
+  const deliverySpecs = buildDeliverySpecs(config);
+  const singleItemSpecs = !multiItem && config.items[0] ? buildManualItemSpecs(config.items[0], book) : null;
+
+  const sectionsWithSpecs = rebuiltSections.map((section) => {
+    if (section.jobWide) {
+      return { ...section, specs: deliverySpecs };
+    }
+    const matched = (section.itemId ? specsByItemId.get(section.itemId) : undefined) ?? singleItemSpecs;
+    return matched ? { ...section, specs: matched } : section;
+  });
+
+  nextCosting = {
+    ...tempCosting,
+    sections: sectionsWithSpecs,
   };
 
   return {

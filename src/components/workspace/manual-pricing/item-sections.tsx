@@ -15,11 +15,16 @@ import {
   Pin,
   Plus,
   Ruler,
+  TriangleAlert,
   Truck,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { CustomSelect, type SelectOption } from "@/components/workspace/manual-pricing/custom-select";
+import {
+  formatMaterialLabel,
+  MaterialThicknessPicker,
+} from "@/components/workspace/manual-pricing/material-thickness-picker";
 import {
   effectiveHeaderLettersKind,
   effectiveSideLettersKind,
@@ -28,27 +33,31 @@ import {
   printAreaM2ForItem,
   type SuggestedLabor,
 } from "@/lib/manual-pricing/compile";
-import type {
-  BackKind,
-  ChecklistStepId,
-  DoorLatchKind,
-  HardwarePack,
-  HeaderKind,
-  LedProfileKind,
-  LettersKind,
-  ManualItemConfig,
-  ManualQuoteConfig,
-  PlinthKind,
-  PrintType,
-  ShelfEdgeKind,
-  SurfaceBrandingKind,
+import {
+  deriveHeaderStyle,
+  HOOK_SIZES_CM,
+  LEBANON_CITIES,
+  resolveHookItemId,
+  type BackKind,
+  type ChecklistStepId,
+  type DeliveryZone,
+  type DieCutKind,
+  type DoorLatchKind,
+  type HardwarePack,
+  type HeaderStyle,
+  type HookStyleKind,
+  type LedProfileKind,
+  type LettersKind,
+  type ManualItemConfig,
+  type ManualQuoteConfig,
+  type PlinthKind,
+  type PrintType,
+  type ShelfEdgeKind,
+  type SurfaceBrandingKind,
 } from "@/lib/manual-pricing/schema";
 import { formatPrice } from "@/lib/studio/permissions";
 import { useCanReadPrices } from "@/lib/studio/use-access";
 import type { PriceBook } from "@/lib/systems/materials";
-import type { PartMaterial } from "@/lib/systems/modular/schema";
-
-const BODY_THICKNESSES = [6, 8, 10, 12, 16, 17, 18, 25];
 
 const PRINT_MEDIA_OPTIONS: SelectOption[] = [
   { value: "vinyl_laminated", label: "High-res vinyl + lamination", hint: "Standard shop branding finish" },
@@ -272,18 +281,24 @@ function YesNoChoice({
 function ToggleChip({
   label,
   checked,
+  disabled = false,
+  title,
   onChange,
 }: {
   label: string;
   checked: boolean;
+  disabled?: boolean;
+  title?: string;
   onChange: (next: boolean) => void;
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
+      title={title}
       aria-pressed={checked}
       onClick={() => onChange(!checked)}
-      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
         checked
           ? "border-accent bg-accent-soft text-accent shadow-soft"
           : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
@@ -471,8 +486,6 @@ function LettersSubPanel({
 
 /* --- Main Guided 9-Step Sections ------------------------------------------------------------ */
 
-type MaterialChoice = PartMaterial | "none";
-
 export function ItemSections({
   item,
   config,
@@ -495,6 +508,8 @@ export function ItemSections({
   onConfigChange: (patch: Partial<ManualQuoteConfig>) => void;
 }) {
   const canReadPrices = useCanReadPrices();
+  const [sideCustomMatOpen, setSideCustomMatOpen] = useState(false);
+  const [headerCustomMatOpen, setHeaderCustomMatOpen] = useState(false);
   const answered = useMemo(() => new Set(item.answeredSteps), [item.answeredSteps]);
 
   const hookOptions = useMemo<SelectOption[]>(() => {
@@ -515,22 +530,6 @@ export function ItemSections({
     }));
   }, [priceBook.items, canReadPrices]);
 
-  const boardOptions = useMemo<SelectOption[]>(() => {
-    const boards = priceBook.materials.filter((mat) => mat.unit === "board" || mat.unit === "m2");
-    return [
-      { value: "", label: "Auto-match shop board", hint: "Uses default sheet for chosen material & thickness" },
-      ...boards.map((mat) => ({
-        value: mat.id,
-        label: mat.name,
-        hint:
-          mat.boardWidthMm && mat.boardHeightMm
-            ? `${Math.round(mat.boardWidthMm / 10)} × ${Math.round(mat.boardHeightMm / 10)} cm`
-            : undefined,
-        badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
-      })),
-    ];
-  }, [priceBook.materials, canReadPrices]);
-
   const letterSheetOptions = useMemo<SelectOption[]>(() => {
     const sheets = priceBook.materials.filter(
       (mat) => mat.id.startsWith("acrylic-") || mat.id.startsWith("pvc-") || mat.id.startsWith("mdf-"),
@@ -545,6 +544,52 @@ export function ItemSections({
       badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
     }));
   }, [priceBook.materials, canReadPrices]);
+
+  const plexiSheetOptions = useMemo<SelectOption[]>(() => {
+    const sheets = priceBook.materials.filter((mat) => mat.id.startsWith("acrylic-") || mat.id.startsWith("polycarbonate-"));
+    return sheets.map((mat) => ({
+      value: mat.id,
+      label: mat.name,
+      hint:
+        mat.boardWidthMm && mat.boardHeightMm
+          ? `${Math.round(mat.boardWidthMm / 10)} × ${Math.round(mat.boardHeightMm / 10)} cm`
+          : undefined,
+      badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
+    }));
+  }, [priceBook.materials, canReadPrices]);
+
+  const hookAvailableIds = useMemo(
+    () => new Set(priceBook.items.filter((entry) => entry.id.startsWith("hook-")).map((entry) => entry.id)),
+    [priceBook.items],
+  );
+
+  const cityOptions = useMemo<SelectOption[]>(
+    () => LEBANON_CITIES.map((city) => ({ value: city, label: city })),
+    [],
+  );
+
+  const defaultTransportCents = useMemo(
+    () => priceBook.items.find((entry) => entry.id === "log-transport")?.priceCents ?? 8500,
+    [priceBook.items],
+  );
+
+  const bodyMatSummary = item.includeBody
+    ? formatMaterialLabel(item.bodyMaterial, item.bodyThicknessMm, item.bodyMaterialId, priceBook)
+    : "No main body";
+
+  const hasCustomSideMat = item.sideMaterial !== undefined || item.sideThicknessMm !== undefined || item.sideMaterialId !== undefined;
+  const effectiveSideMat = item.sideMaterial ?? item.bodyMaterial;
+  const effectiveSideT = item.sideThicknessMm ?? item.bodyThicknessMm;
+  const effectiveSideMatId = item.sideMaterial !== undefined ? item.sideMaterialId : item.sideMaterialId ?? item.bodyMaterialId;
+  const sideMatSummary = formatMaterialLabel(effectiveSideMat, effectiveSideT, effectiveSideMatId, priceBook);
+
+  const hasCustomHeaderMat = item.headerMaterial !== undefined || item.headerThicknessMm !== undefined || item.headerMaterialId !== undefined;
+  const effectiveHeaderMat = item.headerMaterial ?? item.bodyMaterial;
+  const effectiveHeaderT = item.headerThicknessMm ?? item.bodyThicknessMm;
+  const effectiveHeaderMatId = item.headerMaterial !== undefined ? item.headerMaterialId : item.headerMaterialId ?? item.bodyMaterialId;
+  const headerMatSummary = formatMaterialLabel(effectiveHeaderMat, effectiveHeaderT, effectiveHeaderMatId, priceBook);
+
+  const hooksAllowed = item.backKind === "metal_perforated";
 
   const printM2 = printAreaM2ForItem(item);
   const ledM = ledMetersForItem(item);
@@ -561,17 +606,6 @@ export function ItemSections({
   const sidePrintM2 = Math.round(item.sideCount * (effectiveSideD / 100) * (effectiveSideH / 100) * 100) / 100;
   const headerPrintM2 = Math.round((effectiveHeaderW / 100) * (item.headerHeightCm / 100) * 100) / 100;
   const backPrintM2 = Math.round((item.widthCm / 100) * (item.heightCm / 100) * 100) / 100;
-
-  const materialChoice: MaterialChoice = item.includeBody ? item.bodyMaterial : "none";
-  const materialLabel: Record<MaterialChoice, string> = {
-    paint: "Painted MDF",
-    mdf: "Raw MDF",
-    laminate: "Melamine",
-    wood: "Plywood",
-    glass: "Acrylic / Plexi",
-    metal: "Metal",
-    none: "No main carcass",
-  };
 
   const brandingLabel = (b: SurfaceBrandingKind) =>
     b === "both" ? "Print + 3D" : b === "letters_3d" ? "3D Letters" : b === "print" ? "Print" : "Plain";
@@ -616,24 +650,49 @@ export function ItemSections({
   }
 
   // Step summaries
-  const basicsSummary = `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · ${materialLabel[materialChoice]}${item.includeBody ? ` ${item.bodyThicknessMm} mm` : ""}`;
+  const headerStyle = deriveHeaderStyle(item);
+  const headerStyleSummary: Record<HeaderStyle, string> = {
+    none: "No header",
+    vinyl: "Vinyl",
+    shape_2d: "2D shape",
+    shape_2d_lit: "2D shape + lighting",
+    lightbox: "Lightbox",
+  };
+  const effectiveDieCut: DieCutKind = item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none";
+
+  const basicsSummary = `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · ${bodyMatSummary}`;
+  const sideExtrasSummary = [
+    hasCustomSideMat ? sideMatSummary : null,
+    brandingLabel(item.sideBranding),
+    effectiveDieCut !== "none" ? `${effectiveDieCut.toUpperCase()} die-cut` : null,
+    item.sidePlexi ? "Plexi" : null,
+    item.sideLighting ? "LED" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const sidesSummary =
     item.sideCount === 0
       ? "No side panels"
-      : `${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${effectiveSideD}×${effectiveSideH} cm) · ${brandingLabel(item.sideBranding)}`;
+      : `${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${effectiveSideD}×${effectiveSideH} cm) · ${sideExtrasSummary}`;
   const backSummary =
     item.backKind === "none"
       ? "Open / no back"
-      : `${item.backKind === "mdf_6" ? "MDF 6 mm" : item.backKind === "same_board" ? `Same board (${item.bodyThicknessMm} mm)` : "Perforated metal"} · ${brandingLabel(item.backBranding)}`;
+      : `${item.backKind === "mdf_6" ? "Wood / MDF 6 mm" : item.backKind === "same_board" ? `Wood / Same board (${item.bodyThicknessMm} mm)` : "Perforated metal"} · ${brandingLabel(item.backBranding)}`;
   const headerSummary =
-    item.headerKind === "none"
+    headerStyle === "none"
       ? "No header"
-      : `${item.headerKind === "lightbox" ? "Lightbox" : "Header"} ${effectiveHeaderW}×${item.headerDepthCm}×${item.headerHeightCm} cm · ${brandingLabel(item.headerBranding)}`;
+      : `${headerStyleSummary[headerStyle]} · ${effectiveHeaderW}×${item.headerDepthCm}×${item.headerHeightCm} cm`;
   const shelvesSummary =
     item.shelfCount === 0
       ? "No shelves"
-      : `${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${item.shelfDepthCm} cm deep)${item.shelfEdge !== "none" ? " + price strip" : ""}`;
-  const hooksSummary = item.hookCount === 0 ? "No hooks" : `${item.hookCount} hooks`;
+      : `${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${item.shelfDepthCm} cm deep)${item.ledUnderShelves ? " · LED" : ""}${item.shelfEdge !== "none" ? " · price strip" : ""}`;
+  const hooksSummary = !hooksAllowed
+    ? item.backKind === "none"
+      ? "Not available (no back panel)"
+      : "Not available (MDF / wood back)"
+    : item.hookCount === 0
+      ? "No hooks"
+      : `${item.hookCount} × ${item.hookStyle === "double" ? "double" : "single"} ${item.hookSizeCm} cm${item.hookPolycarbonate ? " (with polycarb)" : ""}`;
   const baseParts: string[] = [];
   if (item.plinthKind !== "none") baseParts.push(`${item.plinthKind} ${item.plinthHeightCm} cm`);
   if (item.footrailMeters > 0) baseParts.push(`Footrail ${item.footrailMeters} m`);
@@ -651,10 +710,13 @@ export function ItemSections({
   const extrasSummary = extrasParts.length > 0 ? extrasParts.join(" · ") : "No lighting, TV, or flooring";
 
   const deliveryParts: string[] = [];
-  deliveryParts.push(config.laborAuto ? "Auto labor" : "Custom labor");
-  if (config.transportTrips > 0) deliveryParts.push(`${config.transportTrips} transport`);
+  deliveryParts.push(
+    config.deliveryZone === "out_of_beirut"
+      ? `Out of Beirut${config.deliveryCity ? ` (${config.deliveryCity.split(" (")[0]})` : ""}`
+      : "Beirut",
+  );
+  deliveryParts.push(`${config.productionDays}d lead time`);
   if (config.installHours > 0) deliveryParts.push(`${config.installHours}h install`);
-  if (config.wrappingRolls > 0) deliveryParts.push("Wrapped");
   const deliverySummary = deliveryParts.join(" · ");
 
   return (
@@ -693,79 +755,42 @@ export function ItemSections({
         </div>
 
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Choose main material</span>
-          <PillGroup<MaterialChoice>
-            columns={3}
-            value={materialChoice}
-            onChange={(next) => {
-              if (next === "none") {
-                onItemChange({ includeBody: false });
-              } else {
-                onItemChange({
-                  includeBody: true,
-                  bodyMaterial: next,
-                  bodyMaterialId: undefined,
-                  shelfMaterial: next,
-                  bodyThicknessMm: next === "glass" ? 8 : item.bodyThicknessMm < 6 ? 17 : item.bodyThicknessMm,
-                });
-              }
-            }}
-            options={[
-              { value: "paint", label: "Painted MDF", hint: "Primer + PU paint" },
-              { value: "mdf", label: "Raw MDF", hint: "Unpainted board" },
-              { value: "laminate", label: "Melamine", hint: "Lamica + edging" },
-              { value: "wood", label: "Plywood", hint: "Structural wood" },
-              { value: "glass", label: "Acrylic / Plexi", hint: "Clear / opal sheet" },
-              { value: "none", label: "No carcass", hint: "Dressing / sign only" },
-            ]}
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-ink">Choose material &amp; thickness</span>
+            <span className="text-[10.5px] text-muted">From Price Book</span>
+          </div>
+          <MaterialThicknessPicker
+            priceBook={priceBook}
+            material={item.bodyMaterial}
+            materialId={item.bodyMaterialId}
+            thicknessMm={item.bodyThicknessMm}
+            active={item.includeBody}
+            onSelect={(next) =>
+              onItemChange({
+                includeBody: true,
+                bodyMaterial: next.material,
+                bodyMaterialId: next.materialId,
+                bodyThicknessMm: next.thicknessMm,
+                shelfMaterial: next.material,
+                shelfMaterialId: next.materialId,
+                shelfThicknessMm: next.thicknessMm,
+              })
+            }
+            extraActions={
+              <button
+                type="button"
+                onClick={() => onItemChange({ includeBody: !item.includeBody })}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  !item.includeBody
+                    ? "border-accent bg-accent-soft text-accent shadow-soft"
+                    : "border-line bg-bg text-subtle hover:border-line-strong hover:text-ink"
+                }`}
+              >
+                <span>No main body (dressing / sign)</span>
+              </button>
+            }
           />
         </div>
-
-        {item.includeBody ? (
-          <>
-            <div>
-              <span className="mb-1.5 block text-[11px] font-medium text-muted">Board thickness</span>
-              <div className="flex flex-wrap gap-1.5">
-                {BODY_THICKNESSES.map((mm) => (
-                  <button
-                    key={mm}
-                    type="button"
-                    onClick={() => onItemChange({ bodyThicknessMm: mm, shelfThicknessMm: mm, bodyMaterialId: undefined })}
-                    className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
-                      item.bodyThicknessMm === mm
-                        ? "border-accent bg-accent-soft text-accent shadow-soft"
-                        : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
-                    }`}
-                  >
-                    {mm} mm
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <span className="block text-[11px] font-medium text-muted">Specific sheet from Price Book (optional)</span>
-              <CustomSelect
-                ariaLabel="Specific body sheet from Price Book"
-                searchPlaceholder="Search MDF, melamine, acrylic, PVC…"
-                value={item.bodyMaterialId ?? ""}
-                options={boardOptions}
-                onChange={(nextId) => {
-                  const found = priceBook.materials.find((mat) => mat.id === nextId);
-                  onItemChange({
-                    bodyMaterialId: nextId || undefined,
-                    ...(found?.thicknessMm ? { bodyThicknessMm: found.thicknessMm, shelfThicknessMm: found.thicknessMm } : {}),
-                  });
-                }}
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-1.5">
-              <ToggleChip label="Top panel" checked={item.includeTop} onChange={(v) => onItemChange({ includeTop: v })} />
-              <ToggleChip label="Base panel" checked={item.includeBase} onChange={(v) => onItemChange({ includeBase: v })} />
-            </div>
-          </>
-        ) : null}
       </StepCard>
 
       {/* 2. SIDES (Count, W/D/H in cm, Print or 3D Letters on Sides) */}
@@ -802,6 +827,62 @@ export function ItemSections({
 
         {item.sideCount > 0 ? (
           <>
+            {/* Side material & thickness */}
+            <div className="space-y-2">
+              <span className="block text-[11px] font-semibold text-ink">Sides material &amp; thickness</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSideCustomMatOpen(false);
+                    onItemChange({
+                      sideMaterial: undefined,
+                      sideMaterialId: undefined,
+                      sideThicknessMm: undefined,
+                    });
+                  }}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
+                    !hasCustomSideMat && !sideCustomMatOpen
+                      ? "border-accent bg-accent-soft text-accent shadow-soft"
+                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
+                  }`}
+                >
+                  <span className="block text-xs font-semibold leading-4">Same as body</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-muted">{bodyMatSummary}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSideCustomMatOpen((open) => !open)}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
+                    hasCustomSideMat || sideCustomMatOpen
+                      ? "border-accent bg-accent-soft text-accent shadow-soft"
+                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
+                  }`}
+                >
+                  <span className="block text-xs font-semibold leading-4">Different material</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-muted">
+                    {hasCustomSideMat ? sideMatSummary : "Pick material & mm"}
+                  </span>
+                </button>
+              </div>
+
+              {hasCustomSideMat || sideCustomMatOpen ? (
+                <MaterialThicknessPicker
+                  priceBook={priceBook}
+                  material={effectiveSideMat}
+                  materialId={effectiveSideMatId}
+                  thicknessMm={effectiveSideT}
+                  onSelect={(next) => {
+                    onItemChange({
+                      sideMaterial: next.material,
+                      sideMaterialId: next.materialId,
+                      sideThicknessMm: next.thicknessMm,
+                    });
+                  }}
+                />
+              ) : null}
+            </div>
+
             <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-ink">Side panel dimensions (cm)</span>
@@ -814,10 +895,10 @@ export function ItemSections({
                     Match stand size
                   </button>
                 ) : (
-                  <span className="font-mono text-[10.5px] text-muted">Thk: {item.bodyThicknessMm} mm</span>
+                  <span className="font-mono text-[10.5px] text-muted">{sideMatSummary}</span>
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <NumberInput
                   label="Depth (D)"
                   value={effectiveSideD}
@@ -834,24 +915,32 @@ export function ItemSections({
                   max={1000}
                   onChange={(v) => onItemChange({ sideHeightCm: v })}
                 />
-                <NumberInput
-                  label="Thickness"
-                  value={item.bodyThicknessMm}
-                  unit="mm"
-                  min={1}
-                  max={100}
-                  onChange={(v) => onItemChange({ bodyThicknessMm: v })}
-                />
               </div>
-              <ToggleChip
-                label="Shaped / curved CNC cut sides"
-                checked={item.shapedSides}
-                onChange={(v) => onItemChange({ shapedSides: v })}
+            </div>
+
+            {/* Die-cut CNC / Laser */}
+            <div>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Die-cut (CNC / Laser)</span>
+              <PillGroup<DieCutKind>
+                columns={3}
+                value={effectiveDieCut}
+                onChange={(next) =>
+                  onItemChange({
+                    sideDieCut: next,
+                    shapedSides: next === "cnc",
+                  })
+                }
+                options={[
+                  { value: "none", label: "Straight cut", hint: "Standard saw" },
+                  { value: "cnc", label: "CNC die-cut", hint: "Shaped / curved" },
+                  { value: "laser", label: "Laser die-cut", hint: "Fine acrylic / thin" },
+                ]}
               />
             </div>
 
+            {/* Vinyl / 3D branding on sides */}
             <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on sides (print or 3D letters)</span>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Vinyl / 3D branding on sides</span>
               <PillGroup<SurfaceBrandingKind>
                 columns={4}
                 value={item.sideBranding}
@@ -862,7 +951,7 @@ export function ItemSections({
 
             {item.sideBranding === "print" || item.sideBranding === "both" ? (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line/50 bg-accent-soft/40 px-3 py-2 text-xs">
-                <span className="font-medium text-ink">Sides print area ({item.sideCount} × {effectiveSideD} × {effectiveSideH} cm)</span>
+                <span className="font-medium text-ink">Sides vinyl area ({item.sideCount} × {effectiveSideD} × {effectiveSideH} cm)</span>
                 <span className="font-mono font-semibold text-accent">{sidePrintM2} m²</span>
               </div>
             ) : null}
@@ -891,6 +980,37 @@ export function ItemSections({
                 }
               />
             ) : null}
+
+            {/* Plexi on sides (Yes / No) + Lighting on sides (Yes / No) */}
+            <div className="grid grid-cols-1 gap-3 border-t border-line/70 pt-3 sm:grid-cols-2">
+              <YesNoChoice
+                label="Plexi on sides?"
+                value={item.sidePlexi}
+                noLabel="No plexi"
+                yesLabel="Yes, add plexi"
+                onChange={(yes) => onItemChange({ sidePlexi: yes })}
+              />
+              <YesNoChoice
+                label="Lighting on sides?"
+                value={item.sideLighting}
+                noLabel="No lighting"
+                yesLabel="Yes, add LED"
+                onChange={(yes) => onItemChange({ sideLighting: yes })}
+              />
+            </div>
+
+            {item.sidePlexi && plexiSheetOptions.length > 0 ? (
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-muted">Side plexi sheet</span>
+                <CustomSelect
+                  ariaLabel="Side plexi sheet"
+                  searchPlaceholder="Search clear / opal plexi…"
+                  value={item.sidePlexiMaterialId}
+                  options={plexiSheetOptions}
+                  onChange={(nextId) => onItemChange({ sidePlexiMaterialId: nextId })}
+                />
+              </div>
+            ) : null}
           </>
         ) : null}
       </StepCard>
@@ -916,15 +1036,22 @@ export function ItemSections({
               onItemChange({
                 backKind: next,
                 ...(next === "none" ? { backBranding: "none" } : {}),
+                // Workshop rule: display hooks only mount on a perforated metal back
+                ...(next !== "metal_perforated" ? { hookCount: 0 } : {}),
               })
             }
             options={[
-              { value: "mdf_6", label: "MDF 6 mm", hint: "Standard closed back" },
-              { value: "same_board", label: `Same board (${item.bodyThicknessMm} mm)`, hint: "Heavy-duty / double-sided" },
-              { value: "metal_perforated", label: "Perforated metal", hint: "Powder-coated for hooks" },
+              { value: "mdf_6", label: "MDF 6 mm", hint: "Standard closed back (no hooks)" },
+              { value: "same_board", label: `Same board (${item.bodyThicknessMm} mm)`, hint: "Heavy-duty (no hooks)" },
+              { value: "metal_perforated", label: "Perforated metal", hint: "Powder-coated — supports hooks" },
               { value: "none", label: "Open / No back", hint: "See-through or existing wall" },
             ]}
           />
+          {item.backKind === "metal_perforated" ? (
+            <p className="mt-2 rounded-lg border border-success/30 bg-success-soft/60 px-2.5 py-1.5 text-[11px] font-medium text-success">
+              Perforated metal selected — display hooks are unlocked in Step 6.
+            </p>
+          ) : null}
         </div>
 
         {item.backKind !== "none" ? (
@@ -961,33 +1088,133 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("header")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Does this stand have a header?</span>
-          <PillGroup<HeaderKind>
-            columns={3}
-            value={item.headerKind}
-            onChange={(next) =>
-              onItemChange({
-                headerKind: next,
-                ...(next === "lightbox"
-                  ? {
-                      headerDepthCm: Math.max(12, item.headerDepthCm),
-                      ledHeader: true,
-                      headerBranding: item.headerBranding === "none" ? "print" : item.headerBranding,
-                    }
-                  : {}),
-                ...(next === "none" ? { headerBranding: "none", lettersKind: "none" } : {}),
-              })
-            }
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Header style</span>
+          <PillGroup<HeaderStyle>
+            columns={2}
+            value={headerStyle}
+            onChange={(next) => {
+              const nextFaces = { ...item.printFaces, header: next === "vinyl" || next === "lightbox" };
+              const anyFacePrint = Object.values(nextFaces).some(Boolean);
+              if (next === "none") {
+                onItemChange({
+                  headerKind: "none",
+                  headerBranding: "none",
+                  lettersKind: "none",
+                  lettersLit: false,
+                  ledHeader: false,
+                  printFaces: nextFaces,
+                  printEnabled: anyFacePrint || item.printExtraM2 > 0,
+                });
+              } else if (next === "vinyl") {
+                onItemChange({
+                  headerKind: "flat_board",
+                  headerBranding: "print",
+                  lettersKind: "none",
+                  lettersLit: false,
+                  printFaces: nextFaces,
+                  printEnabled: true,
+                });
+              } else if (next === "shape_2d") {
+                onItemChange({
+                  headerKind: "flat_board",
+                  headerBranding: "letters_3d",
+                  lettersKind: item.lettersKind === "none" ? "embossed_2d" : item.lettersKind,
+                  lettersLit: false,
+                  ledHeader: false,
+                  printFaces: nextFaces,
+                  printEnabled: anyFacePrint || item.printExtraM2 > 0,
+                });
+              } else if (next === "shape_2d_lit") {
+                onItemChange({
+                  headerKind: "flat_board",
+                  headerBranding: "letters_3d",
+                  lettersKind: item.lettersKind === "none" ? "embossed_2d" : item.lettersKind,
+                  lettersLit: true,
+                  ledHeader: true,
+                  printFaces: nextFaces,
+                  printEnabled: anyFacePrint || item.printExtraM2 > 0,
+                });
+              } else {
+                onItemChange({
+                  headerKind: "lightbox",
+                  headerDepthCm: Math.max(12, item.headerDepthCm),
+                  headerBranding: "print",
+                  lettersKind: "none",
+                  lettersLit: false,
+                  ledHeader: true,
+                  printFaces: nextFaces,
+                  printEnabled: true,
+                });
+              }
+            }}
             options={[
-              { value: "none", label: "No header", hint: "Flat top" },
-              { value: "flat_board", label: "Header panel", hint: "Flat or boxed" },
-              { value: "lightbox", label: "Lightbox", hint: "Backlit + plexi" },
+              { value: "none", label: "No header", hint: "Flat top only" },
+              { value: "vinyl", label: "1. Vinyl", hint: "Printed header board" },
+              { value: "shape_2d", label: "2. 2D Shape", hint: "Embossed / 3D letters" },
+              { value: "shape_2d_lit", label: "3. 2D Shape + Lighting", hint: "Embossed + LED glow" },
+              { value: "lightbox", label: "4. Lightbox", hint: "Backlit milky plexi box" },
             ]}
           />
         </div>
 
         {item.headerKind !== "none" ? (
           <>
+            {/* Header material & thickness */}
+            <div className="space-y-2">
+              <span className="block text-[11px] font-semibold text-ink">Header material &amp; thickness</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderCustomMatOpen(false);
+                    onItemChange({
+                      headerMaterial: undefined,
+                      headerMaterialId: undefined,
+                      headerThicknessMm: undefined,
+                    });
+                  }}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
+                    !hasCustomHeaderMat && !headerCustomMatOpen
+                      ? "border-accent bg-accent-soft text-accent shadow-soft"
+                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
+                  }`}
+                >
+                  <span className="block text-xs font-semibold leading-4">Same as body</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-muted">{bodyMatSummary}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeaderCustomMatOpen((open) => !open)}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
+                    hasCustomHeaderMat || headerCustomMatOpen
+                      ? "border-accent bg-accent-soft text-accent shadow-soft"
+                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
+                  }`}
+                >
+                  <span className="block text-xs font-semibold leading-4">Different material</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-muted">
+                    {hasCustomHeaderMat ? headerMatSummary : "Pick material & mm"}
+                  </span>
+                </button>
+              </div>
+
+              {hasCustomHeaderMat || headerCustomMatOpen ? (
+                <MaterialThicknessPicker
+                  priceBook={priceBook}
+                  material={effectiveHeaderMat}
+                  materialId={effectiveHeaderMatId}
+                  thicknessMm={effectiveHeaderT}
+                  onSelect={(next) => {
+                    onItemChange({
+                      headerMaterial: next.material,
+                      headerMaterialId: next.materialId,
+                      headerThicknessMm: next.thicknessMm,
+                    });
+                  }}
+                />
+              ) : null}
+            </div>
+
             <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-ink">Header dimensions (W × D × H cm)</span>
@@ -1031,14 +1258,21 @@ export function ItemSections({
               </div>
             </div>
 
-            <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on header (print or 3D letters)</span>
-              <PillGroup<SurfaceBrandingKind>
-                columns={4}
-                value={item.headerBranding}
-                onChange={(next) => patchBranding("header", next)}
-                options={BRANDING_OPTIONS}
-              />
+            {/* Optional combine vinyl + 3D letters */}
+            <div className="flex flex-wrap gap-1.5">
+              {headerStyle === "shape_2d" || headerStyle === "shape_2d_lit" ? (
+                <ToggleChip
+                  label="Also add vinyl background print on header"
+                  checked={item.headerBranding === "both"}
+                  onChange={(checked) => patchBranding("header", checked ? "both" : "letters_3d")}
+                />
+              ) : (
+                <ToggleChip
+                  label="Also add 3D letters on top of header"
+                  checked={item.headerBranding === "both"}
+                  onChange={(checked) => patchBranding("header", checked ? "both" : "print")}
+                />
+              )}
             </div>
 
             {item.headerBranding === "print" || item.headerBranding === "both" ? (
@@ -1050,7 +1284,7 @@ export function ItemSections({
 
             {item.headerBranding === "letters_3d" || item.headerBranding === "both" ? (
               <LettersSubPanel
-                title="3D Letters / Logo on Header"
+                title="2D Shape / 3D Letters on Header"
                 kind={effectiveHeaderLettersKind(item)}
                 materialId={item.lettersMaterialId}
                 widthCm={item.lettersWidthCm}
@@ -1066,7 +1300,7 @@ export function ItemSections({
                     ...(patch.widthCm !== undefined ? { lettersWidthCm: patch.widthCm } : {}),
                     ...(patch.heightCm !== undefined ? { lettersHeightCm: patch.heightCm } : {}),
                     ...(patch.count !== undefined ? { lettersCount: patch.count } : {}),
-                    ...(patch.lit !== undefined ? { lettersLit: patch.lit } : {}),
+                    ...(patch.lit !== undefined ? { lettersLit: patch.lit, ledHeader: patch.lit } : {}),
                     ...(patch.standoffs !== undefined ? { lettersStandoffs: patch.standoffs } : {}),
                   })
                 }
@@ -1165,55 +1399,146 @@ export function ItemSections({
         onToggle={() => toggle("hooks")}
         onConfirm={() => onConfirmStep("hooks")}
       >
-        <YesNoChoice
-          label="Are there display hooks on this stand?"
-          value={item.hookCount > 0}
-          noLabel="No hooks"
-          yesLabel="Yes, add hooks"
-          onChange={(yes) => onItemChange({ hookCount: yes ? Math.max(1, item.hookCount || 20) : 0 })}
-        />
-
-        {item.hookCount > 0 ? (
-          <>
-            <Stepper label="How many hooks?" value={item.hookCount} min={1} max={500} onChange={(v) => onItemChange({ hookCount: v })} />
-
-            <div className="flex flex-wrap gap-1.5">
-              {[10, 15, 20, 30, 40, 50].map((presetQty) => (
-                <button
-                  key={presetQty}
-                  type="button"
-                  onClick={() => onItemChange({ hookCount: presetQty })}
-                  className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
-                    item.hookCount === presetQty
-                      ? "border-accent bg-accent-soft text-accent"
-                      : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  {presetQty} hooks
-                </button>
-              ))}
-            </div>
-
-            {hookOptions.length > 0 ? (
-              <div className="space-y-1">
-                <span className="block text-[11px] font-medium text-muted">Hook type (from Price Book)</span>
-                <CustomSelect
-                  ariaLabel="Hook type from Price Book"
-                  searchPlaceholder="Search hook types…"
-                  value={item.hookItemId}
-                  options={hookOptions}
-                  onChange={(nextId) => onItemChange({ hookItemId: nextId })}
-                />
+        {!hooksAllowed ? (
+          <div className="space-y-2.5 rounded-xl border border-warn/40 bg-warn-soft/65 p-3">
+            <div className="flex items-start gap-2 text-warn">
+              <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <div className="space-y-1 text-xs">
+                <p className="font-semibold text-ink">
+                  {item.backKind === "none"
+                    ? "Can't add hooks without a Perforated Metal back panel."
+                    : "Can't add hooks on an MDF / wood back panel."}
+                </p>
+                <p className="text-[11.5px] leading-4 text-muted">
+                  Display hooks require a <strong className="text-ink">Perforated Metal</strong> back panel. Switch the back panel below if you want to add hooks, or confirm to continue without hooks.
+                </p>
               </div>
-            ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onItemChange({
+                  backKind: "metal_perforated",
+                  hookCount: Math.max(20, item.hookCount),
+                  hookItemId: resolveHookItemId(
+                    item.hookStyle,
+                    item.hookPolycarbonate,
+                    item.hookSizeCm,
+                    "metal_perforated",
+                    hookAvailableIds,
+                  ),
+                })
+              }
+              className="btn btn-secondary w-full py-1.5 text-xs"
+            >
+              Switch Back Panel to Perforated Metal &amp; add hooks
+            </button>
+          </div>
+        ) : (
+          <>
+            <YesNoChoice
+              label="Are there display hooks on this stand?"
+              value={item.hookCount > 0}
+              noLabel="No hooks"
+              yesLabel="Yes, add hooks"
+              onChange={(yes) => onItemChange({ hookCount: yes ? Math.max(1, item.hookCount || 20) : 0 })}
+            />
 
-            {item.backKind !== "metal_perforated" ? (
-              <p className="rounded-lg border border-line bg-raised/45 px-2.5 py-1.5 text-[11px] text-muted">
-                Tip: Most hook stands use a <span className="font-semibold text-ink">Perforated metal</span> back panel (Step 3).
-              </p>
+            {item.hookCount > 0 ? (
+              <>
+                {/* Guided Hook Spec: Single/Double, Polycarbonate, Size, Qty */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hook type</span>
+                    <PillGroup<HookStyleKind>
+                      columns={2}
+                      value={item.hookStyle}
+                      onChange={(style) =>
+                        onItemChange({
+                          hookStyle: style,
+                          hookItemId: resolveHookItemId(style, item.hookPolycarbonate, item.hookSizeCm, item.backKind, hookAvailableIds),
+                        })
+                      }
+                      options={[
+                        { value: "single", label: "Single hook" },
+                        { value: "double", label: "Double hook" },
+                      ]}
+                    />
+                  </div>
+                  <YesNoChoice
+                    label="With polycarbonate price tag?"
+                    value={item.hookPolycarbonate}
+                    noLabel="Without"
+                    yesLabel="With polycarb"
+                    onChange={(poly) =>
+                      onItemChange({
+                        hookPolycarbonate: poly,
+                        hookItemId: resolveHookItemId(item.hookStyle, poly, item.hookSizeCm, item.backKind, hookAvailableIds),
+                      })
+                    }
+                  />
+                </div>
+
+                <div>
+                  <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hook size (length)</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {HOOK_SIZES_CM.map((sizeCm) => (
+                      <button
+                        key={sizeCm}
+                        type="button"
+                        onClick={() =>
+                          onItemChange({
+                            hookSizeCm: sizeCm,
+                            hookItemId: resolveHookItemId(item.hookStyle, item.hookPolycarbonate, sizeCm, item.backKind, hookAvailableIds),
+                          })
+                        }
+                        className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                          item.hookSizeCm === sizeCm
+                            ? "border-accent bg-accent-soft text-accent shadow-soft"
+                            : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+                        }`}
+                      >
+                        {sizeCm} cm
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <Stepper label="Quantity of hooks" value={item.hookCount} min={1} max={500} onChange={(v) => onItemChange({ hookCount: v })} />
+
+                <div className="flex flex-wrap gap-1.5">
+                  {[10, 15, 20, 30, 40, 50].map((presetQty) => (
+                    <button
+                      key={presetQty}
+                      type="button"
+                      onClick={() => onItemChange({ hookCount: presetQty })}
+                      className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                        item.hookCount === presetQty
+                          ? "border-accent bg-accent-soft text-accent"
+                          : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+                      }`}
+                    >
+                      {presetQty} hooks
+                    </button>
+                  ))}
+                </div>
+
+                {hookOptions.length > 0 ? (
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-muted">Matched Price Book hook (override if needed)</span>
+                    <CustomSelect
+                      ariaLabel="Hook SKU from Price Book"
+                      searchPlaceholder="Search hook types…"
+                      value={item.hookItemId}
+                      options={hookOptions}
+                      onChange={(nextId) => onItemChange({ hookItemId: nextId })}
+                    />
+                  </div>
+                ) : null}
+              </>
             ) : null}
           </>
-        ) : null}
+        )}
       </StepCard>
 
       {/* 7. BASE, FOOTRAIL & STORAGE */}
@@ -1411,9 +1736,27 @@ export function ItemSections({
             ) : null}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            <ToggleChip label="Header LED" checked={item.ledHeader} onChange={(v) => onItemChange({ ledHeader: v })} />
-            <ToggleChip label="Under-shelf LED" checked={item.ledUnderShelves} onChange={(v) => onItemChange({ ledUnderShelves: v })} />
-            <ToggleChip label="Indirect floor LED" checked={item.ledFloorIndirect} onChange={(v) => onItemChange({ ledFloorIndirect: v })} />
+            <ToggleChip
+              label="Header LED"
+              disabled={item.headerKind === "none"}
+              title={item.headerKind === "none" ? "Add a header in Step 4 first" : undefined}
+              checked={item.ledHeader}
+              onChange={(v) => onItemChange({ ledHeader: v })}
+            />
+            <ToggleChip
+              label="Under-shelf LED"
+              disabled={item.shelfCount === 0}
+              title={item.shelfCount === 0 ? "Add shelves in Step 5 first" : undefined}
+              checked={item.ledUnderShelves}
+              onChange={(v) => onItemChange({ ledUnderShelves: v })}
+            />
+            <ToggleChip
+              label="Indirect floor LED"
+              disabled={!item.floorEnabled}
+              title={!item.floorEnabled ? "Enable flooring below first" : undefined}
+              checked={item.ledFloorIndirect}
+              onChange={(v) => onItemChange({ ledFloorIndirect: v })}
+            />
             <ToggleChip label="12V Dimmer" checked={item.includeDimmer} onChange={(v) => onItemChange({ includeDimmer: v })} />
           </div>
 
@@ -1562,12 +1905,133 @@ export function ItemSections({
           )}
         </div>
 
+        {/* Delivery location (Beirut vs Out of Beirut -> City) + Editable delivery rate + Lead time */}
+        <div className="space-y-2.5 rounded-xl border border-line bg-raised/30 p-3">
+          <div>
+            <span className="mb-1.5 block text-[11px] font-semibold text-ink">Delivery location</span>
+            <PillGroup<DeliveryZone>
+              columns={2}
+              value={config.deliveryZone}
+              onChange={(zone) =>
+                onConfigChange({
+                  deliveryZone: zone,
+                  ...(zone === "beirut"
+                    ? { deliveryCity: "" }
+                    : { deliveryCity: config.deliveryCity || LEBANON_CITIES[0] }),
+                })
+              }
+              options={[
+                { value: "beirut", label: "Beirut", hint: "Standard local delivery" },
+                { value: "out_of_beirut", label: "Out of Beirut", hint: "Choose a city" },
+              ]}
+            />
+          </div>
+
+          {config.deliveryZone === "out_of_beirut" ? (
+            <div className="space-y-2">
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-muted">Choose a city / region</span>
+                <CustomSelect
+                  ariaLabel="Delivery city outside Beirut"
+                  searchPlaceholder="Search city or region…"
+                  value={
+                    LEBANON_CITIES.includes(config.deliveryCity as (typeof LEBANON_CITIES)[number])
+                      ? config.deliveryCity
+                      : "Other city"
+                  }
+                  options={cityOptions}
+                  onChange={(city) =>
+                    onConfigChange({
+                      deliveryCity: city === "Other city" ? "" : city,
+                    })
+                  }
+                />
+              </div>
+              {!LEBANON_CITIES.includes(config.deliveryCity as (typeof LEBANON_CITIES)[number]) ||
+              config.deliveryCity === "Other city" ? (
+                <input
+                  type="text"
+                  value={config.deliveryCity === "Other city" ? "" : config.deliveryCity}
+                  onChange={(event) => onConfigChange({ deliveryCity: event.target.value })}
+                  placeholder="Type city / area name…"
+                  className="field py-1.5 text-xs"
+                />
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Stepper label="Truck trips" value={config.transportTrips} max={50} onChange={(v) => onConfigChange({ transportTrips: v })} />
+            {canReadPrices ? (
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-muted">Delivery rate / trip</span>
+                  {config.deliveryCustomPriceCents !== undefined ? (
+                    <button
+                      type="button"
+                      onClick={() => onConfigChange({ deliveryCustomPriceCents: undefined })}
+                      className="text-[10px] font-medium text-accent hover:underline"
+                    >
+                      Reset ({formatPrice(defaultTransportCents, true)})
+                    </button>
+                  ) : null}
+                </div>
+                <div className="relative mt-1 flex items-center">
+                  <span className="pointer-events-none absolute left-2.5 font-mono text-xs text-subtle">$</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={5}
+                    value={Math.round((config.deliveryCustomPriceCents ?? defaultTransportCents) / 100)}
+                    onChange={(event) => {
+                      const val = Number(event.target.value);
+                      if (!Number.isFinite(val) || val < 0) return;
+                      onConfigChange({ deliveryCustomPriceCents: Math.round(val * 100) });
+                    }}
+                    className="field py-1.5 pr-3 pl-6 font-mono text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="border-t border-line/70 pt-2.5">
+            <div className="flex items-end justify-between gap-2">
+              <div className="max-w-[190px] flex-1">
+                <NumberInput
+                  label="Delivery time frame (upon approval)"
+                  value={config.productionDays}
+                  unit="days"
+                  min={1}
+                  max={365}
+                  onChange={(v) => onConfigChange({ productionDays: Math.max(1, Math.round(v)) })}
+                />
+              </div>
+              <div className="flex gap-1 pb-0.5">
+                {[7, 10, 15, 20].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => onConfigChange({ productionDays: d })}
+                    className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-medium ${
+                      config.productionDays === d
+                        ? "border-accent bg-accent-soft text-accent"
+                        : "border-line bg-bg text-muted hover:text-ink"
+                    }`}
+                  >
+                    {d}d
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <Stepper label="Stretch wrap" value={config.wrappingRolls} max={100} unit="roll" onChange={(v) => onConfigChange({ wrappingRolls: v })} />
           <Stepper label="Bubble wrap" value={config.bubbleWrapRolls} max={100} unit="roll" onChange={(v) => onConfigChange({ bubbleWrapRolls: v })} />
           <Stepper label="Packaging sets" value={config.packagingSets} max={100} onChange={(v) => onConfigChange({ packagingSets: v })} />
           <Stepper label="Site visit" value={config.siteVisitCount} max={50} onChange={(v) => onConfigChange({ siteVisitCount: v })} />
-          <Stepper label="Truck trips" value={config.transportTrips} max={50} onChange={(v) => onConfigChange({ transportTrips: v })} />
           <Stepper label="Install (hrs)" value={config.installHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ installHours: v })} />
           <Stepper label="Dismantle (hrs)" value={config.dismantleHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ dismantleHours: v })} />
           <Stepper label="Electrician (hrs)" value={config.electricianHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ electricianHours: v })} />

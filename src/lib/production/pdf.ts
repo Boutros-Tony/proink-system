@@ -104,6 +104,19 @@ export async function buildQuotationPdf(input: {
     if (size) {
       doc.font("Helvetica").fontSize(9).fillColor(ink).text(size, left + 90, y, { width: 300 });
       y = doc.y + 10;
+    } else if (section.specs.length > 0) {
+      doc.font("Helvetica").fontSize(8.5).fillColor("#4a4640");
+      for (const spec of section.specs) {
+        if (y > 700) {
+          footer();
+          doc.addPage();
+          y = 48;
+          doc.font("Helvetica").fontSize(8.5).fillColor("#4a4640");
+        }
+        doc.text(`• ${spec}`, left + 90, y, { width: 300 });
+        y = doc.y + 2;
+      }
+      y += 8;
     } else {
       y += 8;
     }
