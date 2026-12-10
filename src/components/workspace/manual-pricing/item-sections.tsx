@@ -1,28 +1,37 @@
 "use client";
 
 import {
+  ArrowRight,
   Box,
+  Check,
   ChevronDown,
-  HardHat,
-  Image as ImageIcon,
-  LayoutGrid,
+  Columns2,
+  Grid2x2,
+  Layers,
+  LayoutPanelTop,
   Lightbulb,
   Minus,
+  Paintbrush,
+  Pin,
   Plus,
-  Sparkles,
+  Ruler,
+  Truck,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
-import { NumberField, SelectField } from "@/components/workspace/fields";
+import { useMemo, type ReactNode } from "react";
+import { CustomSelect, type SelectOption } from "@/components/workspace/manual-pricing/custom-select";
 import {
+  effectiveHeaderLettersKind,
+  effectiveSideLettersKind,
+  hasAnyPrintOnItem,
   ledMetersForItem,
   printAreaM2ForItem,
   type SuggestedLabor,
 } from "@/lib/manual-pricing/compile";
 import type {
   BackKind,
+  ChecklistStepId,
   DoorLatchKind,
-  FloorKind,
   HardwarePack,
   HeaderKind,
   LedProfileKind,
@@ -32,126 +41,310 @@ import type {
   PlinthKind,
   PrintType,
   ShelfEdgeKind,
+  SurfaceBrandingKind,
 } from "@/lib/manual-pricing/schema";
+import { formatPrice } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import type { PriceBook } from "@/lib/systems/materials";
 import type { PartMaterial } from "@/lib/systems/modular/schema";
 
-/* --- Reusable tactile controls ------------------------------------------------------------- */
+const BODY_THICKNESSES = [6, 8, 10, 12, 16, 17, 18, 25];
 
-function Card({
+const PRINT_MEDIA_OPTIONS: SelectOption[] = [
+  { value: "vinyl_laminated", label: "High-res vinyl + lamination", hint: "Standard shop branding finish" },
+  { value: "vinyl_only", label: "Vinyl / sticker (no lamination)", hint: "Short-term promos & events" },
+  { value: "direct_plexi", label: "Direct UV print on plexi", hint: "Rigid acrylic panel graphic" },
+  { value: "direct_pvc", label: "Direct UV print on PVC / foam", hint: "Lightweight foamex graphic" },
+  { value: "backlit", label: "Backlit visual (lightbox)", hint: "Translucent film for illuminated headers" },
+];
+
+const BRANDING_OPTIONS: { value: SurfaceBrandingKind; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "print", label: "Print" },
+  { value: "letters_3d", label: "3D Letters" },
+  { value: "both", label: "Print + 3D" },
+];
+
+/* --- Reusable micro-controls ---------------------------------------------------------------- */
+
+function StepCard({
+  stepNumber,
+  stepId,
   icon: Icon,
   title,
   summary,
-  defaultOpen = false,
+  done,
+  open,
+  isLast,
+  onToggle,
+  onConfirm,
   children,
 }: {
+  stepNumber: number;
+  stepId: ChecklistStepId;
   icon: LucideIcon;
   title: string;
   summary: string;
-  defaultOpen?: boolean;
+  done: boolean;
+  open: boolean;
+  isLast?: boolean;
+  onToggle: () => void;
+  onConfirm: () => void;
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
   return (
-    <section className="overflow-hidden rounded-xl border border-line bg-panel shadow-soft">
+    <section
+      id={`manual-step-${stepId}`}
+      className={`overflow-hidden rounded-xl border transition-colors ${
+        open
+          ? "border-accent-line bg-panel shadow-float"
+          : done
+            ? "border-line bg-panel shadow-soft"
+            : "border-warn/35 bg-panel shadow-soft"
+      }`}
+    >
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
-        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-raised/45"
+        onClick={onToggle}
+        className="flex w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-raised/45"
       >
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-accent">
-            <Icon size={13} strokeWidth={2.1} aria-hidden="true" />
+          <span
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg font-mono text-[11px] font-bold transition-colors ${
+              done
+                ? "bg-success-soft text-success"
+                : open
+                  ? "bg-accent text-on-accent"
+                  : "bg-raised text-muted"
+            }`}
+          >
+            {done ? <Check size={13} strokeWidth={2.7} aria-hidden="true" /> : stepNumber}
           </span>
           <div className="min-w-0">
-            <p className="text-[12.5px] font-semibold tracking-tight text-ink">{title}</p>
+            <div className="flex items-center gap-1.5">
+              <Icon size={12.5} strokeWidth={2.1} className="shrink-0 text-subtle" aria-hidden="true" />
+              <p className="truncate text-[12.5px] font-semibold tracking-tight text-ink">{title}</p>
+            </div>
             <p className="truncate text-[11px] text-muted">{summary}</p>
           </div>
         </div>
-        <ChevronDown
-          size={14}
-          strokeWidth={2.2}
-          aria-hidden="true"
-          className={`shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-180 text-accent" : ""}`}
-        />
+
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+              done ? "bg-success-soft text-success" : "bg-warn-soft text-warn"
+            }`}
+          >
+            {done ? "Done" : "To confirm"}
+          </span>
+          <ChevronDown
+            size={14}
+            strokeWidth={2.2}
+            aria-hidden="true"
+            className={`shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-180 text-accent" : ""}`}
+          />
+        </div>
       </button>
-      {open ? <div className="space-y-3.5 border-t border-line px-3.5 py-3.5">{children}</div> : null}
+
+      {open ? (
+        <div className="border-t border-line px-3.5 py-3.5 space-y-3.5">
+          {children}
+          <div className="flex items-center justify-between gap-2 border-t border-line/70 pt-3">
+            <span className="text-[11px] text-muted">
+              {done ? "Step confirmed — you can still edit anytime." : "Confirm this step so nothing is missed."}
+            </span>
+            <button
+              type="button"
+              onClick={onConfirm}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                done
+                  ? "border border-line-strong bg-raised text-ink hover:border-accent-line hover:text-accent"
+                  : "bg-accent text-on-accent shadow-soft hover:brightness-105"
+              }`}
+            >
+              {isLast ? (
+                <>
+                  <Check size={13} strokeWidth={2.5} aria-hidden="true" />
+                  {done ? "Confirmed" : "Confirm & Finish"}
+                </>
+              ) : (
+                <>
+                  <span>{done ? "Next step" : "Confirm & Next"}</span>
+                  <ArrowRight size={13} strokeWidth={2.3} aria-hidden="true" />
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
 
 function PillGroup<T extends string>({
-  label,
   value,
   options,
   onChange,
+  columns,
 }: {
-  label: string;
   value: T;
-  options: { id: T; label: string; hint?: string }[];
+  options: { value: T; label: string; hint?: string }[];
   onChange: (next: T) => void;
+  columns?: 2 | 3 | 4;
+}) {
+  const layoutClass =
+    columns === 4
+      ? "grid grid-cols-2 gap-1.5 sm:grid-cols-4"
+      : columns === 3
+        ? "grid grid-cols-3 gap-1.5"
+        : columns === 2
+          ? "grid grid-cols-2 gap-1.5"
+          : "flex flex-wrap gap-1.5";
+  return (
+    <div className={layoutClass}>
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
+              active
+                ? "border-accent bg-accent-soft text-accent shadow-soft"
+                : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
+            }`}
+          >
+            <span className="block text-xs font-semibold leading-4">{opt.label}</span>
+            {opt.hint ? <span className="mt-0.5 block text-[10px] text-muted">{opt.hint}</span> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function YesNoChoice({
+  label,
+  value,
+  noLabel = "No",
+  yesLabel = "Yes",
+  onChange,
+}: {
+  label?: string;
+  value: boolean;
+  noLabel?: string;
+  yesLabel?: string;
+  onChange: (next: boolean) => void;
 }) {
   return (
     <div>
-      <p className="mb-1.5 text-[11px] font-semibold text-muted">{label}</p>
-      <div className="flex flex-wrap gap-1.5">
-        {options.map((opt) => {
-          const active = value === opt.id;
-          return (
-            <button
-              key={opt.id}
-              type="button"
-              aria-pressed={active}
-              title={opt.hint}
-              onClick={() => onChange(opt.id)}
-              className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
-                active
-                  ? "border-accent bg-accent-soft text-accent shadow-soft"
-                  : "border-line bg-bg text-muted hover:border-line-strong hover:bg-raised/60 hover:text-ink"
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
+      {label ? <span className="mb-1.5 block text-[11px] font-medium text-muted">{label}</span> : null}
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => onChange(false)}
+          className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+            !value
+              ? "border-accent bg-accent-soft text-accent shadow-soft"
+              : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+          }`}
+        >
+          {noLabel}
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange(true)}
+          className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+            value
+              ? "border-accent bg-accent-soft text-accent shadow-soft"
+              : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+          }`}
+        >
+          {yesLabel}
+        </button>
       </div>
     </div>
   );
 }
 
-function ToggleRow({
+function ToggleChip({
   label,
-  detail,
   checked,
   onChange,
 }: {
   label: string;
-  detail?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
     <button
       type="button"
-      role="switch"
-      aria-checked={checked}
+      aria-pressed={checked}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-bg/70 px-3 py-2 text-left transition-colors hover:border-line-strong hover:bg-raised/40"
+      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+        checked
+          ? "border-accent bg-accent-soft text-accent shadow-soft"
+          : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+      }`}
     >
-      <span className="min-w-0">
-        <span className="block text-xs font-medium text-ink">{label}</span>
-        {detail ? <span className="block text-[10.5px] text-muted">{detail}</span> : null}
-      </span>
       <span
-        aria-hidden="true"
-        className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${checked ? "bg-accent" : "bg-line-strong"}`}
+        className={`flex h-3.5 w-3.5 items-center justify-center rounded border text-[9px] font-bold ${
+          checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-panel text-transparent"
+        }`}
       >
-        <span
-          className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-soft transition-transform ${checked ? "translate-x-4" : ""}`}
-        />
+        <Check size={9} strokeWidth={3} aria-hidden="true" />
       </span>
+      {label}
     </button>
+  );
+}
+
+function NumberInput({
+  label,
+  value,
+  unit,
+  min = 0,
+  max = 5000,
+  step = 1,
+  placeholder,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  unit?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <label className="block text-[11px] font-medium text-muted">
+      <span>{label}</span>
+      <div className="relative mt-1 flex items-center">
+        <input
+          type="number"
+          min={min}
+          max={max}
+          step={step}
+          value={Number.isFinite(value) ? value : 0}
+          placeholder={placeholder}
+          onChange={(event) => {
+            const parsed = Number(event.target.value);
+            if (!Number.isFinite(parsed)) return;
+            onChange(Math.max(min, Math.min(max, parsed)));
+          }}
+          className="field py-1.5 pr-9 font-mono text-xs tabular-nums"
+        />
+        {unit ? (
+          <span className="pointer-events-none absolute right-2.5 font-mono text-[10.5px] text-subtle">
+            {unit}
+          </span>
+        ) : null}
+      </div>
+    </label>
   );
 }
 
@@ -161,7 +354,7 @@ function Stepper({
   min = 0,
   max = 500,
   step = 1,
-  suffix,
+  unit,
   onChange,
 }: {
   label: string;
@@ -169,33 +362,32 @@ function Stepper({
   min?: number;
   max?: number;
   step?: number;
-  suffix?: string;
+  unit?: string;
   onChange: (next: number) => void;
 }) {
-  const clamp = (n: number) => Math.max(min, Math.min(max, Math.round(n * 100) / 100));
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-bg/70 px-2.5 py-1.5">
-      <span className="min-w-0 truncate text-xs font-medium text-ink">{label}</span>
-      <div className="flex shrink-0 items-center gap-1">
+    <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-bg px-2.5 py-1.5">
+      <span className="text-xs font-medium text-ink">{label}</span>
+      <div className="flex items-center gap-1">
         <button
           type="button"
           disabled={value <= min}
           aria-label={`Decrease ${label}`}
-          onClick={() => onChange(clamp(value - step))}
-          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink disabled:opacity-35"
+          onClick={() => onChange(Math.max(min, Math.round((value - step) * 100) / 100))}
+          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-35"
         >
           <Minus size={11.5} strokeWidth={2.4} aria-hidden="true" />
         </button>
-        <span className="min-w-[3rem] text-center font-mono text-xs font-semibold text-ink tabular-nums">
+        <span className="min-w-[2.5rem] text-center font-mono text-xs font-semibold text-ink tabular-nums">
           {value}
-          {suffix ? <span className="ml-0.5 font-sans text-[10.5px] font-normal text-muted">{suffix}</span> : null}
+          {unit ? <span className="ml-0.5 text-[10px] font-normal text-muted">{unit}</span> : null}
         </span>
         <button
           type="button"
           disabled={value >= max}
           aria-label={`Increase ${label}`}
-          onClick={() => onChange(clamp(value + step))}
-          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:bg-raised hover:text-ink disabled:opacity-35"
+          onClick={() => onChange(Math.min(max, Math.round((value + step) * 100) / 100))}
+          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-35"
         >
           <Plus size={11.5} strokeWidth={2.4} aria-hidden="true" />
         </button>
@@ -204,90 +396,91 @@ function Stepper({
   );
 }
 
-const BODY_MATERIAL_OPTIONS: { id: PartMaterial; label: string; defaultThickness: number }[] = [
-  { id: "paint", label: "Painted MDF", defaultThickness: 17 },
-  { id: "mdf", label: "Raw MDF", defaultThickness: 17 },
-  { id: "laminate", label: "Melamine (Lamica)", defaultThickness: 18 },
-  { id: "wood", label: "Plywood", defaultThickness: 18 },
-  { id: "glass", label: "Acrylic / PVC", defaultThickness: 5 },
-];
+function LettersSubPanel({
+  title,
+  kind,
+  materialId,
+  widthCm,
+  heightCm,
+  count,
+  lit,
+  standoffs,
+  sheetOptions,
+  onChange,
+}: {
+  title: string;
+  kind: LettersKind;
+  materialId: string;
+  widthCm: number;
+  heightCm: number;
+  count: number;
+  lit: boolean;
+  standoffs: boolean;
+  sheetOptions: SelectOption[];
+  onChange: (patch: {
+    kind?: LettersKind;
+    materialId?: string;
+    widthCm?: number;
+    heightCm?: number;
+    count?: number;
+    lit?: boolean;
+    standoffs?: boolean;
+  }) => void;
+}) {
+  const safeKind: LettersKind = kind === "none" ? "flat_cut" : kind;
+  return (
+    <div className="space-y-2.5 rounded-xl border border-accent-line/60 bg-raised/35 p-3">
+      <p className="text-[11.5px] font-semibold text-ink">{title}</p>
+      <PillGroup<LettersKind>
+        columns={3}
+        value={safeKind}
+        onChange={(next) => onChange({ kind: next })}
+        options={[
+          { value: "flat_cut", label: "Flat-cut 3D", hint: "Laser / CNC" },
+          { value: "embossed_2d", label: "2D Embossed", hint: "MDF + Plexi" },
+          { value: "built_up", label: "Built-up 3D", hint: "Hollow box" },
+        ]}
+      />
 
-const THICKNESS_PRESETS = [6, 10, 12, 17, 18, 30];
+      {safeKind !== "built_up" ? (
+        <div className="space-y-1">
+          <span className="block text-[11px] font-medium text-muted">Letter / logo sheet material</span>
+          <CustomSelect
+            ariaLabel={`${title} sheet material`}
+            searchPlaceholder="Search acrylic, PVC, MDF…"
+            value={materialId}
+            options={sheetOptions}
+            onChange={(next) => onChange({ materialId: next })}
+          />
+        </div>
+      ) : null}
 
-const BACK_OPTIONS: { id: BackKind; label: string }[] = [
-  { id: "mdf_6", label: "MDF 6 mm" },
-  { id: "same_board", label: "Same board" },
-  { id: "metal_perforated", label: "Perforated metal" },
-  { id: "none", label: "Open / none" },
-];
+      <div className="grid grid-cols-3 gap-2">
+        <NumberInput label="Logo W" value={widthCm} unit="cm" min={5} max={1000} onChange={(v) => onChange({ widthCm: v })} />
+        <NumberInput label="Logo H" value={heightCm} unit="cm" min={5} max={300} onChange={(v) => onChange({ heightCm: v })} />
+        <NumberInput label="Letters" value={count} unit="pcs" min={1} max={100} onChange={(v) => onChange({ count: Math.round(v) })} />
+      </div>
 
-const PLINTH_OPTIONS: { id: PlinthKind; label: string }[] = [
-  { id: "flush", label: "Flush plinth" },
-  { id: "setback", label: "Toe-kick" },
-  { id: "feet", label: "Levelling feet" },
-  { id: "wheels", label: "Wheels" },
-  { id: "none", label: "None" },
-];
+      <div className="flex flex-wrap gap-1.5">
+        <ToggleChip label="Backlit / halo LED" checked={lit} onChange={(v) => onChange({ lit: v })} />
+        <ToggleChip label="Chrome standoffs" checked={standoffs} onChange={(v) => onChange({ standoffs: v })} />
+      </div>
+    </div>
+  );
+}
 
-const SHELF_EDGE_OPTIONS: { id: ShelfEdgeKind; label: string; hint?: string }[] = [
-  { id: "none", label: "None" },
-  { id: "plexi_polycarbonate", label: "Plexi 2mm + Polycarb pocket", hint: "ProInk standard price tag holder" },
-  { id: "data_strip", label: "Data strip (130 cm)" },
-  { id: "printed_plexi_strip", label: "Printed plexi strip + tape" },
-  { id: "alu_price_rail", label: "Alu price rail" },
-];
+/* --- Main Guided 9-Step Sections ------------------------------------------------------------ */
 
-const DOOR_LATCH_OPTIONS: { id: DoorLatchKind; label: string }[] = [
-  { id: "push_chinese", label: "Push latch" },
-  { id: "push_italian", label: "Italian push latch" },
-  { id: "lock", label: "Handle + lock" },
-];
-
-const HEADER_OPTIONS: { id: HeaderKind; label: string }[] = [
-  { id: "none", label: "No header" },
-  { id: "flat_board", label: "Flat header" },
-  { id: "lightbox", label: "Backlit lightbox" },
-];
-
-const LETTERS_OPTIONS: { id: LettersKind; label: string }[] = [
-  { id: "none", label: "None" },
-  { id: "flat_cut", label: "Flat-cut 3D" },
-  { id: "embossed_2d", label: "2D Embossed (MDF+Plexi)" },
-  { id: "built_up", label: "Built-up 3D" },
-];
-
-const PRINT_OPTIONS: { id: PrintType; label: string }[] = [
-  { id: "vinyl_laminated", label: "Vinyl + Lamination" },
-  { id: "vinyl_only", label: "Vinyl / Sticker" },
-  { id: "direct_plexi", label: "Direct UV on Plexi" },
-  { id: "direct_pvc", label: "Direct UV on PVC" },
-  { id: "backlit", label: "Backlit visual" },
-];
-
-const LED_PROFILE_OPTIONS: { id: LedProfileKind; label: string }[] = [
-  { id: "surface", label: "Surface profile" },
-  { id: "recessed", label: "Recessed profile" },
-  { id: "alu_12x7", label: "Alu 12×7 mm" },
-  { id: "none", label: "Strip only" },
-];
-
-const FLOOR_OPTIONS: { id: FloorKind; label: string }[] = [
-  { id: "raised_platform", label: "Raised MDF platform" },
-  { id: "carpet", label: "Carpet" },
-];
-
-const HARDWARE_PACK_OPTIONS: { id: HardwarePack; label: string }[] = [
-  { id: "none", label: "None" },
-  { id: "light", label: "Light" },
-  { id: "standard", label: "Standard" },
-  { id: "heavy", label: "Heavy" },
-];
+type MaterialChoice = PartMaterial | "none";
 
 export function ItemSections({
   item,
   config,
   priceBook,
   suggestedLabor,
+  openStep,
+  onOpenStep,
+  onConfirmStep,
   onItemChange,
   onConfigChange,
 }: {
@@ -295,654 +488,1091 @@ export function ItemSections({
   config: ManualQuoteConfig;
   priceBook: PriceBook;
   suggestedLabor: SuggestedLabor;
+  openStep: ChecklistStepId | null;
+  onOpenStep: (step: ChecklistStepId | null) => void;
+  onConfirmStep: (step: ChecklistStepId) => void;
   onItemChange: (patch: Partial<ManualItemConfig>) => void;
   onConfigChange: (patch: Partial<ManualQuoteConfig>) => void;
 }) {
-  const hookItems = useMemo(
-    () => priceBook.items.filter((entry) => entry.id.startsWith("hook-")),
-    [priceBook.items],
-  );
-  const slideItems = useMemo(
-    () => priceBook.items.filter((entry) => entry.id.startsWith("slide-")),
-    [priceBook.items],
-  );
-  const letterSheets = useMemo(
-    () =>
-      priceBook.materials.filter(
-        (mat) =>
-          mat.id.startsWith("acrylic-") ||
-          mat.id.startsWith("pvc-") ||
-          mat.id.startsWith("foam-board-") ||
-          mat.id.startsWith("mdf-17") ||
-          mat.id.startsWith("mdf-10"),
-      ),
-    [priceBook.materials],
-  );
-  const specialSheets = useMemo(
-    () => priceBook.materials.filter((mat) => mat.unit === "board"),
-    [priceBook.materials],
-  );
+  const canReadPrices = useCanReadPrices();
+  const answered = useMemo(() => new Set(item.answeredSteps), [item.answeredSteps]);
+
+  const hookOptions = useMemo<SelectOption[]>(() => {
+    const hooks = priceBook.items.filter((entry) => entry.id.startsWith("hook-"));
+    return hooks.map((entry) => ({
+      value: entry.id,
+      label: entry.name,
+      badge: canReadPrices ? `${formatPrice(entry.priceCents, true)}/${entry.unit}` : undefined,
+    }));
+  }, [priceBook.items, canReadPrices]);
+
+  const slideOptions = useMemo<SelectOption[]>(() => {
+    const slides = priceBook.items.filter((entry) => entry.id.startsWith("slide-"));
+    return slides.map((entry) => ({
+      value: entry.id,
+      label: entry.name,
+      badge: canReadPrices ? `${formatPrice(entry.priceCents, true)}/${entry.unit}` : undefined,
+    }));
+  }, [priceBook.items, canReadPrices]);
+
+  const boardOptions = useMemo<SelectOption[]>(() => {
+    const boards = priceBook.materials.filter((mat) => mat.unit === "board" || mat.unit === "m2");
+    return [
+      { value: "", label: "Auto-match shop board", hint: "Uses default sheet for chosen material & thickness" },
+      ...boards.map((mat) => ({
+        value: mat.id,
+        label: mat.name,
+        hint:
+          mat.boardWidthMm && mat.boardHeightMm
+            ? `${Math.round(mat.boardWidthMm / 10)} × ${Math.round(mat.boardHeightMm / 10)} cm`
+            : undefined,
+        badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
+      })),
+    ];
+  }, [priceBook.materials, canReadPrices]);
+
+  const letterSheetOptions = useMemo<SelectOption[]>(() => {
+    const sheets = priceBook.materials.filter(
+      (mat) => mat.id.startsWith("acrylic-") || mat.id.startsWith("pvc-") || mat.id.startsWith("mdf-"),
+    );
+    return sheets.map((mat) => ({
+      value: mat.id,
+      label: mat.name,
+      hint:
+        mat.boardWidthMm && mat.boardHeightMm
+          ? `${Math.round(mat.boardWidthMm / 10)} × ${Math.round(mat.boardHeightMm / 10)} cm`
+          : undefined,
+      badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
+    }));
+  }, [priceBook.materials, canReadPrices]);
 
   const printM2 = printAreaM2ForItem(item);
-  const ledMeters = ledMetersForItem(item);
+  const ledM = ledMetersForItem(item);
+  const anyPrint = hasAnyPrintOnItem(item);
 
-  const bodySummary = item.includeBody
-    ? `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · ${BODY_MATERIAL_OPTIONS.find((m) => m.id === item.bodyMaterial)?.label ?? item.bodyMaterial} ${item.bodyThicknessMm} mm`
-    : `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · No full carcass`;
+  const defaultBodyH = Math.max(
+    10,
+    Math.round((item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)) * 10) / 10,
+  );
+  const effectiveSideD = item.sideDepthCm ?? item.depthCm;
+  const effectiveSideH = item.sideHeightCm ?? defaultBodyH;
+  const effectiveHeaderW = item.headerWidthCm ?? item.widthCm;
 
-  const shelvesParts: string[] = [];
-  if (item.shelfCount > 0) shelvesParts.push(`${item.shelfCount} shelves`);
-  if (item.hookCount > 0) shelvesParts.push(`${item.hookCount} hooks`);
-  if (item.doorCount > 0) shelvesParts.push(`${item.doorCount} doors`);
-  if (item.drawerCount > 0) shelvesParts.push(`${item.drawerCount} drawers`);
-  const shelvesSummary = shelvesParts.length > 0 ? shelvesParts.join(" · ") : "None added";
+  const sidePrintM2 = Math.round(item.sideCount * (effectiveSideD / 100) * (effectiveSideH / 100) * 100) / 100;
+  const headerPrintM2 = Math.round((effectiveHeaderW / 100) * (item.headerHeightCm / 100) * 100) / 100;
+  const backPrintM2 = Math.round((item.widthCm / 100) * (item.heightCm / 100) * 100) / 100;
 
-  const headerParts: string[] = [];
-  if (item.headerKind !== "none") headerParts.push(item.headerKind === "lightbox" ? `Lightbox ${item.headerHeightCm} cm` : `Header ${item.headerHeightCm} cm`);
-  if (item.lettersKind !== "none") headerParts.push(`${LETTERS_OPTIONS.find((l) => l.id === item.lettersKind)?.label}${item.lettersLit ? " (lit)" : ""}`);
-  const headerSummary = headerParts.length > 0 ? headerParts.join(" · ") : "No header or 3D letters";
+  const materialChoice: MaterialChoice = item.includeBody ? item.bodyMaterial : "none";
+  const materialLabel: Record<MaterialChoice, string> = {
+    paint: "Painted MDF",
+    mdf: "Raw MDF",
+    laminate: "Melamine",
+    wood: "Plywood",
+    glass: "Acrylic / Plexi",
+    metal: "Metal",
+    none: "No main carcass",
+  };
 
-  const printSummary =
-    printM2 > 0
-      ? `${printM2} m² · ${PRINT_OPTIONS.find((p) => p.id === item.printType)?.label ?? item.printType}`
-      : "No printing selected";
+  const brandingLabel = (b: SurfaceBrandingKind) =>
+    b === "both" ? "Print + 3D" : b === "letters_3d" ? "3D Letters" : b === "print" ? "Print" : "Plain";
 
-  const lightingParts: string[] = [];
-  if (ledMeters > 0) lightingParts.push(`${ledMeters} m LED + driver`);
-  if (item.spotlightCount > 0) lightingParts.push(`${item.spotlightCount} spots`);
-  if (item.tvCount > 0) lightingParts.push(`${item.tvCount} TV`);
-  if (item.floorEnabled) lightingParts.push(item.floorKind === "raised_platform" ? "Raised floor" : "Carpet");
-  if (item.footrailMeters > 0) lightingParts.push(`${item.footrailMeters} m footrail`);
-  const lightingSummary = lightingParts.length > 0 ? lightingParts.join(" · ") : "None added";
+  function patchBranding(face: "sides" | "header" | "back" | "front", next: SurfaceBrandingKind) {
+    const wantsPrint = next === "print" || next === "both";
+    const wants3D = next === "letters_3d" || next === "both";
+    const nextFaces = { ...item.printFaces, [face]: wantsPrint };
+    const anyFacePrint = Object.values(nextFaces).some(Boolean);
 
-  const activeLabor = config.laborAuto ? suggestedLabor : config;
-  const totalLaborHours =
-    activeLabor.workshopHours + activeLabor.paintHours + activeLabor.cncHours + activeLabor.laserHours + activeLabor.artworkHours;
-  const laborSummary = `${totalLaborHours} h workshop${config.transportTrips > 0 ? ` · ${config.transportTrips} trip` : ""}${config.installHours > 0 ? ` · ${config.installHours} h install` : ""}`;
-
-  function editLaborHour(field: keyof SuggestedLabor, value: number) {
-    if (config.laborAuto) {
-      onConfigChange({
-        laborAuto: false,
-        workshopHours: suggestedLabor.workshopHours,
-        paintHours: suggestedLabor.paintHours,
-        cncHours: suggestedLabor.cncHours,
-        laserHours: suggestedLabor.laserHours,
-        artworkHours: suggestedLabor.artworkHours,
-        [field]: value,
+    if (face === "sides") {
+      onItemChange({
+        sideBranding: next,
+        sideLettersKind: wants3D ? (item.sideLettersKind === "none" ? "flat_cut" : item.sideLettersKind) : "none",
+        printFaces: nextFaces,
+        printEnabled: anyFacePrint || item.printExtraM2 > 0,
+      });
+    } else if (face === "header") {
+      onItemChange({
+        headerBranding: next,
+        lettersKind: wants3D ? (item.lettersKind === "none" ? "flat_cut" : item.lettersKind) : "none",
+        printFaces: nextFaces,
+        printEnabled: anyFacePrint || item.printExtraM2 > 0,
+      });
+    } else if (face === "back") {
+      onItemChange({
+        backBranding: next,
+        printFaces: nextFaces,
+        printEnabled: anyFacePrint || item.printExtraM2 > 0,
       });
     } else {
-      onConfigChange({ [field]: value });
+      onItemChange({
+        frontBranding: next,
+        printFaces: nextFaces,
+        printEnabled: anyFacePrint || item.printExtraM2 > 0,
+      });
     }
   }
 
+  function toggle(step: ChecklistStepId) {
+    onOpenStep(openStep === step ? null : step);
+  }
+
+  // Step summaries
+  const basicsSummary = `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · ${materialLabel[materialChoice]}${item.includeBody ? ` ${item.bodyThicknessMm} mm` : ""}`;
+  const sidesSummary =
+    item.sideCount === 0
+      ? "No side panels"
+      : `${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${effectiveSideD}×${effectiveSideH} cm) · ${brandingLabel(item.sideBranding)}`;
+  const backSummary =
+    item.backKind === "none"
+      ? "Open / no back"
+      : `${item.backKind === "mdf_6" ? "MDF 6 mm" : item.backKind === "same_board" ? `Same board (${item.bodyThicknessMm} mm)` : "Perforated metal"} · ${brandingLabel(item.backBranding)}`;
+  const headerSummary =
+    item.headerKind === "none"
+      ? "No header"
+      : `${item.headerKind === "lightbox" ? "Lightbox" : "Header"} ${effectiveHeaderW}×${item.headerDepthCm}×${item.headerHeightCm} cm · ${brandingLabel(item.headerBranding)}`;
+  const shelvesSummary =
+    item.shelfCount === 0
+      ? "No shelves"
+      : `${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${item.shelfDepthCm} cm deep)${item.shelfEdge !== "none" ? " + price strip" : ""}`;
+  const hooksSummary = item.hookCount === 0 ? "No hooks" : `${item.hookCount} hooks`;
+  const baseParts: string[] = [];
+  if (item.plinthKind !== "none") baseParts.push(`${item.plinthKind} ${item.plinthHeightCm} cm`);
+  if (item.footrailMeters > 0) baseParts.push(`Footrail ${item.footrailMeters} m`);
+  if (item.doorCount > 0) baseParts.push(`${item.doorCount} ${item.doorCount === 1 ? "door" : "doors"}`);
+  if (item.drawerCount > 0) baseParts.push(`${item.drawerCount} ${item.drawerCount === 1 ? "drawer" : "drawers"}`);
+  if (item.frontBranding !== "none") baseParts.push(`Front ${brandingLabel(item.frontBranding)}`);
+  const baseSummary = baseParts.length > 0 ? baseParts.join(" · ") : "Open base, no footrail or storage";
+
+  const extrasParts: string[] = [];
+  if (ledM > 0) extrasParts.push(`${ledM} m LED`);
+  if (item.spotlightCount > 0) extrasParts.push(`${item.spotlightCount} spots`);
+  if (item.tvCount > 0) extrasParts.push(`${item.tvCount} TV`);
+  if (item.floorEnabled) extrasParts.push(item.floorKind === "carpet" ? "Carpet" : `Floor +${item.floorElevationCm} cm`);
+  if (printM2 > 0) extrasParts.push(`${printM2} m² print`);
+  const extrasSummary = extrasParts.length > 0 ? extrasParts.join(" · ") : "No lighting, TV, or flooring";
+
+  const deliveryParts: string[] = [];
+  deliveryParts.push(config.laborAuto ? "Auto labor" : "Custom labor");
+  if (config.transportTrips > 0) deliveryParts.push(`${config.transportTrips} transport`);
+  if (config.installHours > 0) deliveryParts.push(`${config.installHours}h install`);
+  if (config.wrappingRolls > 0) deliveryParts.push("Wrapped");
+  const deliverySummary = deliveryParts.join(" · ");
+
   return (
     <div className="space-y-2.5">
-      {/* 1. Dimensions & Body */}
-      <Card icon={Box} title="Dimensions & body (cm)" summary={bodySummary} defaultOpen>
-        <div className="grid grid-cols-3 gap-2">
-          <NumberField
-            label="Width"
-            prefix="W"
-            suffix="cm"
-            value={item.widthCm}
-            step={5}
-            onCommit={(widthCm) => onItemChange({ widthCm: Math.max(10, Math.min(2000, widthCm)) })}
-          />
-          <NumberField
-            label="Depth"
-            prefix="D"
-            suffix="cm"
-            value={item.depthCm}
-            step={5}
-            onCommit={(depthCm) => onItemChange({ depthCm: Math.max(5, Math.min(2000, depthCm)) })}
-          />
-          <NumberField
-            label="Height"
-            prefix="H"
-            suffix="cm"
-            value={item.heightCm}
-            step={5}
-            onCommit={(heightCm) => onItemChange({ heightCm: Math.max(10, Math.min(1000, heightCm)) })}
-          />
+      {/* 1. SIZE & MATERIAL (No MDF toggle — direct material selection) */}
+      <StepCard
+        stepNumber={1}
+        stepId="basics"
+        icon={Ruler}
+        title="Size & Material"
+        summary={basicsSummary}
+        done={answered.has("basics")}
+        open={openStep === "basics"}
+        onToggle={() => toggle("basics")}
+        onConfirm={() => onConfirmStep("basics")}
+      >
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Overall stand dimensions (cm)</span>
+          <div className="grid grid-cols-3 gap-2">
+            <NumberInput label="Width (W)" value={item.widthCm} unit="cm" min={10} max={2000} onChange={(v) => onItemChange({ widthCm: v })} />
+            <NumberInput
+              label="Depth (D)"
+              value={item.depthCm}
+              unit="cm"
+              min={5}
+              max={2000}
+              onChange={(v) =>
+                onItemChange({
+                  depthCm: v,
+                  shelfDepthCm: Math.min(item.shelfDepthCm, Math.max(10, v - 3)),
+                })
+              }
+            />
+            <NumberInput label="Height (H)" value={item.heightCm} unit="cm" min={10} max={1000} onChange={(v) => onItemChange({ heightCm: v })} />
+          </div>
         </div>
 
-        <ToggleRow
-          label="Build wooden / MDF body"
-          detail="Sides, top, base, back panel & plinth cut from boards"
-          checked={item.includeBody}
-          onChange={(includeBody) => onItemChange({ includeBody })}
-        />
-
-        <PillGroup
-          label="Main board material"
-          value={item.bodyMaterial}
-          options={BODY_MATERIAL_OPTIONS.map((m) => ({ id: m.id, label: m.label }))}
-          onChange={(bodyMaterial) => {
-            const found = BODY_MATERIAL_OPTIONS.find((m) => m.id === bodyMaterial);
-            onItemChange({
-              bodyMaterial,
-              bodyMaterialId: undefined,
-              bodyThicknessMm: found?.defaultThickness ?? item.bodyThicknessMm,
-              shelfMaterial: bodyMaterial,
-              shelfThicknessMm: found?.defaultThickness ?? item.shelfThicknessMm,
-            });
-          }}
-        />
-
-        <div className="grid grid-cols-2 gap-2.5">
-          <div>
-            <p className="mb-1.5 text-[11px] font-semibold text-muted">Board thickness (mm)</p>
-            <div className="flex flex-wrap gap-1">
-              {THICKNESS_PRESETS.map((mm) => (
-                <button
-                  key={mm}
-                  type="button"
-                  aria-pressed={item.bodyThicknessMm === mm}
-                  onClick={() => onItemChange({ bodyThicknessMm: mm, shelfThicknessMm: mm })}
-                  className={`rounded-md border px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
-                    item.bodyThicknessMm === mm
-                      ? "border-accent bg-accent-soft text-accent"
-                      : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  {mm}
-                </button>
-              ))}
-            </div>
-          </div>
-          <label className="block">
-            <span className="mb-1.5 block text-[11px] font-semibold text-muted">Specific sheet (optional)</span>
-            <SelectField
-              compact
-              value={item.bodyMaterialId ?? ""}
-              onChange={(event) => {
-                const nextId = event.target.value || undefined;
-                const found = nextId ? specialSheets.find((s) => s.id === nextId) : undefined;
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Choose main material</span>
+          <PillGroup<MaterialChoice>
+            columns={3}
+            value={materialChoice}
+            onChange={(next) => {
+              if (next === "none") {
+                onItemChange({ includeBody: false });
+              } else {
                 onItemChange({
-                  bodyMaterialId: nextId,
-                  ...(found?.thicknessMm ? { bodyThicknessMm: found.thicknessMm } : {}),
+                  includeBody: true,
+                  bodyMaterial: next,
+                  bodyMaterialId: undefined,
+                  shelfMaterial: next,
+                  bodyThicknessMm: next === "glass" ? 8 : item.bodyThicknessMm < 6 ? 17 : item.bodyThicknessMm,
                 });
-              }}
-            >
-              <option value="">Auto-pick best board</option>
-              {specialSheets.map((sheet) => (
-                <option key={sheet.id} value={sheet.id}>
-                  {sheet.name}
-                </option>
-              ))}
-            </SelectField>
-          </label>
+              }
+            }}
+            options={[
+              { value: "paint", label: "Painted MDF", hint: "Primer + PU paint" },
+              { value: "mdf", label: "Raw MDF", hint: "Unpainted board" },
+              { value: "laminate", label: "Melamine", hint: "Lamica + edging" },
+              { value: "wood", label: "Plywood", hint: "Structural wood" },
+              { value: "glass", label: "Acrylic / Plexi", hint: "Clear / opal sheet" },
+              { value: "none", label: "No carcass", hint: "Dressing / sign only" },
+            ]}
+          />
         </div>
 
         {item.includeBody ? (
           <>
-            <PillGroup label="Back panel" value={item.backKind} options={BACK_OPTIONS} onChange={(backKind) => onItemChange({ backKind })} />
-
-            <div className="grid grid-cols-2 gap-2">
-              <Stepper label="Side panels" value={item.sideCount} min={0} max={2} onChange={(sideCount) => onItemChange({ sideCount })} />
-              <ToggleRow label="CNC curved / shaped" checked={item.shapedSides} onChange={(shapedSides) => onItemChange({ shapedSides })} />
+            <div>
+              <span className="mb-1.5 block text-[11px] font-medium text-muted">Board thickness</span>
+              <div className="flex flex-wrap gap-1.5">
+                {BODY_THICKNESSES.map((mm) => (
+                  <button
+                    key={mm}
+                    type="button"
+                    onClick={() => onItemChange({ bodyThicknessMm: mm, shelfThicknessMm: mm, bodyMaterialId: undefined })}
+                    className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                      item.bodyThicknessMm === mm
+                        ? "border-accent bg-accent-soft text-accent shadow-soft"
+                        : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+                    }`}
+                  >
+                    {mm} mm
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <ToggleRow label="Top panel" checked={item.includeTop} onChange={(includeTop) => onItemChange({ includeTop })} />
-              <ToggleRow label="Base panel" checked={item.includeBase} onChange={(includeBase) => onItemChange({ includeBase })} />
+            <div className="space-y-1">
+              <span className="block text-[11px] font-medium text-muted">Specific sheet from Price Book (optional)</span>
+              <CustomSelect
+                ariaLabel="Specific body sheet from Price Book"
+                searchPlaceholder="Search MDF, melamine, acrylic, PVC…"
+                value={item.bodyMaterialId ?? ""}
+                options={boardOptions}
+                onChange={(nextId) => {
+                  const found = priceBook.materials.find((mat) => mat.id === nextId);
+                  onItemChange({
+                    bodyMaterialId: nextId || undefined,
+                    ...(found?.thicknessMm ? { bodyThicknessMm: found.thicknessMm, shelfThicknessMm: found.thicknessMm } : {}),
+                  });
+                }}
+              />
             </div>
 
-            <PillGroup label="Base / Plinth" value={item.plinthKind} options={PLINTH_OPTIONS} onChange={(plinthKind) => onItemChange({ plinthKind })} />
+            <div className="flex flex-wrap gap-1.5">
+              <ToggleChip label="Top panel" checked={item.includeTop} onChange={(v) => onItemChange({ includeTop: v })} />
+              <ToggleChip label="Base panel" checked={item.includeBase} onChange={(v) => onItemChange({ includeBase: v })} />
+            </div>
+          </>
+        ) : null}
+      </StepCard>
 
-            {item.plinthKind !== "none" && item.plinthKind !== "wheels" ? (
-              <Stepper
-                label="Plinth height"
-                value={item.plinthHeightCm}
-                min={4}
-                max={40}
-                step={2}
-                suffix="cm"
-                onChange={(plinthHeightCm) => onItemChange({ plinthHeightCm })}
+      {/* 2. SIDES (Count, W/D/H in cm, Print or 3D Letters on Sides) */}
+      <StepCard
+        stepNumber={2}
+        stepId="sides"
+        icon={Columns2}
+        title="Sides"
+        summary={sidesSummary}
+        done={answered.has("sides")}
+        open={openStep === "sides"}
+        onToggle={() => toggle("sides")}
+        onConfirm={() => onConfirmStep("sides")}
+      >
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Does this stand have side panels?</span>
+          <PillGroup<string>
+            columns={3}
+            value={String(item.sideCount)}
+            onChange={(v) => {
+              const count = Number(v);
+              onItemChange({
+                sideCount: count,
+                ...(count === 0 ? { sideBranding: "none", sideLettersKind: "none" } : {}),
+              });
+            }}
+            options={[
+              { value: "0", label: "No sides", hint: "Open sides" },
+              { value: "1", label: "1 side", hint: "Single wall" },
+              { value: "2", label: "2 sides", hint: "Left & right" },
+            ]}
+          />
+        </div>
+
+        {item.sideCount > 0 ? (
+          <>
+            <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-ink">Side panel dimensions (cm)</span>
+                {item.sideDepthCm !== undefined || item.sideHeightCm !== undefined ? (
+                  <button
+                    type="button"
+                    onClick={() => onItemChange({ sideDepthCm: undefined, sideHeightCm: undefined })}
+                    className="text-[10.5px] font-medium text-accent hover:underline"
+                  >
+                    Match stand size
+                  </button>
+                ) : (
+                  <span className="font-mono text-[10.5px] text-muted">Thk: {item.bodyThicknessMm} mm</span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <NumberInput
+                  label="Depth (D)"
+                  value={effectiveSideD}
+                  unit="cm"
+                  min={5}
+                  max={2000}
+                  onChange={(v) => onItemChange({ sideDepthCm: v })}
+                />
+                <NumberInput
+                  label="Height (H)"
+                  value={effectiveSideH}
+                  unit="cm"
+                  min={10}
+                  max={1000}
+                  onChange={(v) => onItemChange({ sideHeightCm: v })}
+                />
+                <NumberInput
+                  label="Thickness"
+                  value={item.bodyThicknessMm}
+                  unit="mm"
+                  min={1}
+                  max={100}
+                  onChange={(v) => onItemChange({ bodyThicknessMm: v })}
+                />
+              </div>
+              <ToggleChip
+                label="Shaped / curved CNC cut sides"
+                checked={item.shapedSides}
+                onChange={(v) => onItemChange({ shapedSides: v })}
+              />
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on sides (print or 3D letters)</span>
+              <PillGroup<SurfaceBrandingKind>
+                columns={4}
+                value={item.sideBranding}
+                onChange={(next) => patchBranding("sides", next)}
+                options={BRANDING_OPTIONS}
+              />
+            </div>
+
+            {item.sideBranding === "print" || item.sideBranding === "both" ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line/50 bg-accent-soft/40 px-3 py-2 text-xs">
+                <span className="font-medium text-ink">Sides print area ({item.sideCount} × {effectiveSideD} × {effectiveSideH} cm)</span>
+                <span className="font-mono font-semibold text-accent">{sidePrintM2} m²</span>
+              </div>
+            ) : null}
+
+            {item.sideBranding === "letters_3d" || item.sideBranding === "both" ? (
+              <LettersSubPanel
+                title={`3D Letters on sides (×${item.sideCount})`}
+                kind={effectiveSideLettersKind(item)}
+                materialId={item.sideLettersMaterialId}
+                widthCm={item.sideLettersWidthCm}
+                heightCm={item.sideLettersHeightCm}
+                count={item.sideLettersCount}
+                lit={item.sideLettersLit}
+                standoffs={item.sideLettersStandoffs}
+                sheetOptions={letterSheetOptions}
+                onChange={(patch) =>
+                  onItemChange({
+                    ...(patch.kind !== undefined ? { sideLettersKind: patch.kind } : {}),
+                    ...(patch.materialId !== undefined ? { sideLettersMaterialId: patch.materialId } : {}),
+                    ...(patch.widthCm !== undefined ? { sideLettersWidthCm: patch.widthCm } : {}),
+                    ...(patch.heightCm !== undefined ? { sideLettersHeightCm: patch.heightCm } : {}),
+                    ...(patch.count !== undefined ? { sideLettersCount: patch.count } : {}),
+                    ...(patch.lit !== undefined ? { sideLettersLit: patch.lit } : {}),
+                    ...(patch.standoffs !== undefined ? { sideLettersStandoffs: patch.standoffs } : {}),
+                  })
+                }
               />
             ) : null}
           </>
-        ) : item.preset === "dressing" ? (
-          <Stepper label="Cladding side panels" value={item.sideCount} min={0} max={2} onChange={(sideCount) => onItemChange({ sideCount })} />
         ) : null}
-      </Card>
+      </StepCard>
 
-      {/* 2. Shelves, Hooks & Storage */}
-      <Card icon={LayoutGrid} title="Shelves, hooks & storage" summary={shelvesSummary} defaultOpen={item.shelfCount > 0 || item.hookCount > 0 || item.doorCount > 0}>
-        <div className="grid grid-cols-2 gap-2">
-          <Stepper label="Shelves" value={item.shelfCount} min={0} max={20} onChange={(shelfCount) => onItemChange({ shelfCount })} />
-          {item.shelfCount > 0 ? (
-            <Stepper
-              label="Shelf depth"
-              value={item.shelfDepthCm}
-              min={10}
-              max={120}
-              step={5}
-              suffix="cm"
-              onChange={(shelfDepthCm) => onItemChange({ shelfDepthCm })}
-            />
-          ) : (
-            <div />
-          )}
+      {/* 3. BACK PANEL */}
+      <StepCard
+        stepNumber={3}
+        stepId="back"
+        icon={Grid2x2}
+        title="Back Panel"
+        summary={backSummary}
+        done={answered.has("back")}
+        open={openStep === "back"}
+        onToggle={() => toggle("back")}
+        onConfirm={() => onConfirmStep("back")}
+      >
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Choose back panel type</span>
+          <PillGroup<BackKind>
+            columns={2}
+            value={item.backKind}
+            onChange={(next) =>
+              onItemChange({
+                backKind: next,
+                ...(next === "none" ? { backBranding: "none" } : {}),
+              })
+            }
+            options={[
+              { value: "mdf_6", label: "MDF 6 mm", hint: "Standard closed back" },
+              { value: "same_board", label: `Same board (${item.bodyThicknessMm} mm)`, hint: "Heavy-duty / double-sided" },
+              { value: "metal_perforated", label: "Perforated metal", hint: "Powder-coated for hooks" },
+              { value: "none", label: "Open / No back", hint: "See-through or existing wall" },
+            ]}
+          />
         </div>
 
-        {item.shelfCount > 0 ? (
-          <PillGroup
-            label="Shelf front / price edge"
-            value={item.shelfEdge}
-            options={SHELF_EDGE_OPTIONS}
-            onChange={(shelfEdge) => onItemChange({ shelfEdge })}
-          />
+        {item.backKind !== "none" ? (
+          <>
+            <div>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on back panel</span>
+              <PillGroup<SurfaceBrandingKind>
+                columns={4}
+                value={item.backBranding}
+                onChange={(next) => patchBranding("back", next)}
+                options={BRANDING_OPTIONS}
+              />
+            </div>
+            {item.backBranding === "print" || item.backBranding === "both" ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line/50 bg-accent-soft/40 px-3 py-2 text-xs">
+                <span className="font-medium text-ink">Back print area ({item.widthCm} × {item.heightCm} cm)</span>
+                <span className="font-mono font-semibold text-accent">{backPrintM2} m²</span>
+              </div>
+            ) : null}
+          </>
         ) : null}
+      </StepCard>
 
-        <div className="space-y-2 border-t border-line/70 pt-3">
-          <Stepper label="Metal hooks" value={item.hookCount} min={0} max={300} step={5} onChange={(hookCount) => onItemChange({ hookCount })} />
-          {item.hookCount > 0 && hookItems.length > 0 ? (
-            <label className="block">
-              <span className="mb-1 block text-[11px] font-semibold text-muted">Hook type (Price Book)</span>
-              <SelectField compact value={item.hookItemId} onChange={(e) => onItemChange({ hookItemId: e.target.value })}>
-                {hookItems.map((hook) => (
-                  <option key={hook.id} value={hook.id}>
-                    {hook.name}
-                  </option>
-                ))}
-              </SelectField>
-            </label>
+      {/* 4. HEADER / TOPPER (W × D × H in cm + Print or 3D Letters on Header) */}
+      <StepCard
+        stepNumber={4}
+        stepId="header"
+        icon={LayoutPanelTop}
+        title="Header / Topper"
+        summary={headerSummary}
+        done={answered.has("header")}
+        open={openStep === "header"}
+        onToggle={() => toggle("header")}
+        onConfirm={() => onConfirmStep("header")}
+      >
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Does this stand have a header?</span>
+          <PillGroup<HeaderKind>
+            columns={3}
+            value={item.headerKind}
+            onChange={(next) =>
+              onItemChange({
+                headerKind: next,
+                ...(next === "lightbox"
+                  ? {
+                      headerDepthCm: Math.max(12, item.headerDepthCm),
+                      ledHeader: true,
+                      headerBranding: item.headerBranding === "none" ? "print" : item.headerBranding,
+                    }
+                  : {}),
+                ...(next === "none" ? { headerBranding: "none", lettersKind: "none" } : {}),
+              })
+            }
+            options={[
+              { value: "none", label: "No header", hint: "Flat top" },
+              { value: "flat_board", label: "Header panel", hint: "Flat or boxed" },
+              { value: "lightbox", label: "Lightbox", hint: "Backlit + plexi" },
+            ]}
+          />
+        </div>
+
+        {item.headerKind !== "none" ? (
+          <>
+            <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-ink">Header dimensions (W × D × H cm)</span>
+                {item.headerWidthCm !== undefined ? (
+                  <button
+                    type="button"
+                    onClick={() => onItemChange({ headerWidthCm: undefined })}
+                    className="text-[10.5px] font-medium text-accent hover:underline"
+                  >
+                    Match stand width
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-muted">D ≥ 5 cm adds box returns</span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <NumberInput
+                  label="Width (W)"
+                  value={effectiveHeaderW}
+                  unit="cm"
+                  min={10}
+                  max={2000}
+                  onChange={(v) => onItemChange({ headerWidthCm: v })}
+                />
+                <NumberInput
+                  label="Depth (D)"
+                  value={item.headerDepthCm}
+                  unit="cm"
+                  min={1}
+                  max={200}
+                  onChange={(v) => onItemChange({ headerDepthCm: v })}
+                />
+                <NumberInput
+                  label="Height (H)"
+                  value={item.headerHeightCm}
+                  unit="cm"
+                  min={10}
+                  max={200}
+                  onChange={(v) => onItemChange({ headerHeightCm: v })}
+                />
+              </div>
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on header (print or 3D letters)</span>
+              <PillGroup<SurfaceBrandingKind>
+                columns={4}
+                value={item.headerBranding}
+                onChange={(next) => patchBranding("header", next)}
+                options={BRANDING_OPTIONS}
+              />
+            </div>
+
+            {item.headerBranding === "print" || item.headerBranding === "both" ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line/50 bg-accent-soft/40 px-3 py-2 text-xs">
+                <span className="font-medium text-ink">Header print area ({effectiveHeaderW} × {item.headerHeightCm} cm)</span>
+                <span className="font-mono font-semibold text-accent">{headerPrintM2} m²</span>
+              </div>
+            ) : null}
+
+            {item.headerBranding === "letters_3d" || item.headerBranding === "both" ? (
+              <LettersSubPanel
+                title="3D Letters / Logo on Header"
+                kind={effectiveHeaderLettersKind(item)}
+                materialId={item.lettersMaterialId}
+                widthCm={item.lettersWidthCm}
+                heightCm={item.lettersHeightCm}
+                count={item.lettersCount}
+                lit={item.lettersLit}
+                standoffs={item.lettersStandoffs}
+                sheetOptions={letterSheetOptions}
+                onChange={(patch) =>
+                  onItemChange({
+                    ...(patch.kind !== undefined ? { lettersKind: patch.kind } : {}),
+                    ...(patch.materialId !== undefined ? { lettersMaterialId: patch.materialId } : {}),
+                    ...(patch.widthCm !== undefined ? { lettersWidthCm: patch.widthCm } : {}),
+                    ...(patch.heightCm !== undefined ? { lettersHeightCm: patch.heightCm } : {}),
+                    ...(patch.count !== undefined ? { lettersCount: patch.count } : {}),
+                    ...(patch.lit !== undefined ? { lettersLit: patch.lit } : {}),
+                    ...(patch.standoffs !== undefined ? { lettersStandoffs: patch.standoffs } : {}),
+                  })
+                }
+              />
+            ) : null}
+          </>
+        ) : null}
+      </StepCard>
+
+      {/* 5. SHELVES & PRICE STRIPS */}
+      <StepCard
+        stepNumber={5}
+        stepId="shelves"
+        icon={Layers}
+        title="Shelves & Price Strips"
+        summary={shelvesSummary}
+        done={answered.has("shelves")}
+        open={openStep === "shelves"}
+        onToggle={() => toggle("shelves")}
+        onConfirm={() => onConfirmStep("shelves")}
+      >
+        <YesNoChoice
+          label="Does this stand have shelves?"
+          value={item.shelfCount > 0}
+          noLabel="No shelves"
+          yesLabel="Yes, add shelves"
+          onChange={(yes) =>
+            onItemChange({
+              shelfCount: yes ? Math.max(1, item.shelfCount || 4) : 0,
+              ...(!yes ? { shelfEdge: "none", ledUnderShelves: false } : {}),
+            })
+          }
+        />
+
+        {item.shelfCount > 0 ? (
+          <>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Stepper label="Number of shelves" value={item.shelfCount} min={1} max={30} onChange={(v) => onItemChange({ shelfCount: v })} />
+              <NumberInput
+                label="Shelf depth"
+                value={item.shelfDepthCm}
+                unit="cm"
+                min={5}
+                max={200}
+                onChange={(v) => onItemChange({ shelfDepthCm: v })}
+              />
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Shelf front / price edge</span>
+              <PillGroup<ShelfEdgeKind>
+                columns={2}
+                value={item.shelfEdge}
+                onChange={(v) => onItemChange({ shelfEdge: v })}
+                options={[
+                  { value: "none", label: "Plain edge", hint: "Painted / banded" },
+                  { value: "plexi_polycarbonate", label: "Plexi + polycarb", hint: "2 mm + 0.5 mm pocket" },
+                  { value: "data_strip", label: "Plastic data strip", hint: "130 cm clip-on" },
+                  { value: "printed_plexi_strip", label: "Printed plexi strip", hint: "2 mm + tape" },
+                  { value: "alu_price_rail", label: "Aluminium price rail", hint: "Per linear meter" },
+                ]}
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              <ToggleChip label="Under-shelf LED strip" checked={item.ledUnderShelves} onChange={(v) => onItemChange({ ledUnderShelves: v })} />
+              <ToggleChip
+                label="Print shelf front strips"
+                checked={item.printFaces.shelves}
+                onChange={(v) =>
+                  onItemChange({
+                    printEnabled: true,
+                    printFaces: { ...item.printFaces, shelves: v },
+                  })
+                }
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Stepper label="Shelf talkers" value={item.shelfTalkerCount} max={200} onChange={(v) => onItemChange({ shelfTalkerCount: v })} />
+              <Stepper label="Wobblers" value={item.wobblerCount} max={200} onChange={(v) => onItemChange({ wobblerCount: v })} />
+            </div>
+          </>
+        ) : null}
+      </StepCard>
+
+      {/* 6. HOOKS */}
+      <StepCard
+        stepNumber={6}
+        stepId="hooks"
+        icon={Pin}
+        title="Hooks"
+        summary={hooksSummary}
+        done={answered.has("hooks")}
+        open={openStep === "hooks"}
+        onToggle={() => toggle("hooks")}
+        onConfirm={() => onConfirmStep("hooks")}
+      >
+        <YesNoChoice
+          label="Are there display hooks on this stand?"
+          value={item.hookCount > 0}
+          noLabel="No hooks"
+          yesLabel="Yes, add hooks"
+          onChange={(yes) => onItemChange({ hookCount: yes ? Math.max(1, item.hookCount || 20) : 0 })}
+        />
+
+        {item.hookCount > 0 ? (
+          <>
+            <Stepper label="How many hooks?" value={item.hookCount} min={1} max={500} onChange={(v) => onItemChange({ hookCount: v })} />
+
+            <div className="flex flex-wrap gap-1.5">
+              {[10, 15, 20, 30, 40, 50].map((presetQty) => (
+                <button
+                  key={presetQty}
+                  type="button"
+                  onClick={() => onItemChange({ hookCount: presetQty })}
+                  className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                    item.hookCount === presetQty
+                      ? "border-accent bg-accent-soft text-accent"
+                      : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+                  }`}
+                >
+                  {presetQty} hooks
+                </button>
+              ))}
+            </div>
+
+            {hookOptions.length > 0 ? (
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-muted">Hook type (from Price Book)</span>
+                <CustomSelect
+                  ariaLabel="Hook type from Price Book"
+                  searchPlaceholder="Search hook types…"
+                  value={item.hookItemId}
+                  options={hookOptions}
+                  onChange={(nextId) => onItemChange({ hookItemId: nextId })}
+                />
+              </div>
+            ) : null}
+
+            {item.backKind !== "metal_perforated" ? (
+              <p className="rounded-lg border border-line bg-raised/45 px-2.5 py-1.5 text-[11px] text-muted">
+                Tip: Most hook stands use a <span className="font-semibold text-ink">Perforated metal</span> back panel (Step 3).
+              </p>
+            ) : null}
+          </>
+        ) : null}
+      </StepCard>
+
+      {/* 7. BASE, FOOTRAIL & STORAGE */}
+      <StepCard
+        stepNumber={7}
+        stepId="base_storage"
+        icon={Box}
+        title="Base, Footrail & Storage"
+        summary={baseSummary}
+        done={answered.has("base_storage")}
+        open={openStep === "base_storage"}
+        onToggle={() => toggle("base_storage")}
+        onConfirm={() => onConfirmStep("base_storage")}
+      >
+        {/* Base / Plinth */}
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Base / Plinth</span>
+          <PillGroup<PlinthKind>
+            value={item.plinthKind}
+            onChange={(v) =>
+              onItemChange({
+                plinthKind: v,
+                plinthHeightCm: v === "none" ? 0 : Math.max(8, item.plinthHeightCm || 10),
+              })
+            }
+            options={[
+              { value: "none", label: "None" },
+              { value: "flush", label: "Flush plinth" },
+              { value: "setback", label: "Setback plinth" },
+              { value: "feet", label: "Levelling feet" },
+              { value: "wheels", label: "Wheels" },
+            ]}
+          />
+          {item.plinthKind !== "none" && item.plinthKind !== "wheels" ? (
+            <div className="mt-2 max-w-[160px]">
+              <NumberInput label="Plinth height" value={item.plinthHeightCm} unit="cm" min={4} max={60} onChange={(v) => onItemChange({ plinthHeightCm: v })} />
+            </div>
           ) : null}
         </div>
 
-        <div className="space-y-2 border-t border-line/70 pt-3">
-          <div className="grid grid-cols-2 gap-2">
-            <Stepper label="Hinged doors" value={item.doorCount} min={0} max={10} onChange={(doorCount) => onItemChange({ doorCount })} />
-            <Stepper label="Drawers" value={item.drawerCount} min={0} max={10} onChange={(drawerCount) => onItemChange({ drawerCount })} />
+        {/* Footrail (Explicit Yes / No + Length) */}
+        <div className="border-t border-line/70 pt-3 space-y-2">
+          <YesNoChoice
+            label="Is there a stainless / metal footrail?"
+            value={item.footrailMeters > 0}
+            noLabel="No footrail"
+            yesLabel="Yes, add footrail"
+            onChange={(yes) =>
+              onItemChange({
+                footrailMeters: yes ? Math.max(0.5, item.footrailMeters || Math.round((item.widthCm / 100) * 2) / 2) : 0,
+              })
+            }
+          />
+          {item.footrailMeters > 0 ? (
+            <div className="space-y-2 rounded-xl border border-line bg-raised/30 p-3">
+              <div className="flex items-end gap-2">
+                <div className="flex-1">
+                  <NumberInput
+                    label="Footrail length"
+                    value={item.footrailMeters}
+                    unit="m"
+                    min={0.5}
+                    max={50}
+                    step={0.5}
+                    onChange={(v) => onItemChange({ footrailMeters: v })}
+                  />
+                </div>
+                <div className="flex gap-1 pb-0.5">
+                  {[1, 1.5, 2, 3].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => onItemChange({ footrailMeters: m })}
+                      className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-medium ${
+                        item.footrailMeters === m
+                          ? "border-accent bg-accent-soft text-accent"
+                          : "border-line bg-bg text-muted hover:text-ink"
+                      }`}
+                    >
+                      {m}m
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-[11px] text-muted">
+                Auto-includes stainless tube, mounting brackets ({Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1)} pcs) &amp; end fittings.
+              </p>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Front / Footer Branding */}
+        <div className="border-t border-line/70 pt-3">
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Front / Footer branding</span>
+          <PillGroup<SurfaceBrandingKind>
+            columns={4}
+            value={item.frontBranding}
+            onChange={(next) => patchBranding("front", next)}
+            options={BRANDING_OPTIONS}
+          />
+        </div>
+
+        {/* Doors & Drawers */}
+        <div className="border-t border-line/70 pt-3 space-y-2.5">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Stepper label="Storage doors" value={item.doorCount} max={20} onChange={(v) => onItemChange({ doorCount: v })} />
+            <Stepper label="Drawers" value={item.drawerCount} max={20} onChange={(v) => onItemChange({ drawerCount: v })} />
           </div>
 
           {item.doorCount > 0 ? (
-            <PillGroup
-              label="Door latch / lock (soft-close hinges added auto)"
-              value={item.doorLatch}
-              options={DOOR_LATCH_OPTIONS}
-              onChange={(doorLatch) => onItemChange({ doorLatch })}
-            />
+            <div>
+              <span className="mb-1.5 block text-[11px] font-medium text-muted">Door latch / lock (soft-close hinges auto-added)</span>
+              <PillGroup<DoorLatchKind>
+                columns={3}
+                value={item.doorLatch}
+                onChange={(v) => onItemChange({ doorLatch: v })}
+                options={[
+                  { value: "push_chinese", label: "Push (Std)" },
+                  { value: "push_italian", label: "Push (Italian)" },
+                  { value: "lock", label: "Key lock" },
+                ]}
+              />
+            </div>
           ) : null}
 
           {item.drawerCount > 0 ? (
-            <div className="grid grid-cols-2 gap-2">
-              <label className="block">
-                <span className="mb-1 block text-[11px] font-semibold text-muted">Drawer slide</span>
-                <SelectField compact value={item.drawerSlideItemId} onChange={(e) => onItemChange({ drawerSlideItemId: e.target.value })}>
-                  {slideItems.map((slide) => (
-                    <option key={slide.id} value={slide.id}>
-                      {slide.name.replace("Telescopic drawer slide, soft-close, ", "")}
-                    </option>
-                  ))}
-                </SelectField>
-              </label>
-              <div className="flex items-end">
-                <ToggleRow label="Drawer locks" checked={item.drawerLocks} onChange={(drawerLocks) => onItemChange({ drawerLocks })} />
-              </div>
+            <div className="space-y-2 rounded-xl border border-line bg-raised/30 p-3">
+              {slideOptions.length > 0 ? (
+                <div className="space-y-1">
+                  <span className="block text-[11px] font-medium text-muted">Drawer slide length</span>
+                  <CustomSelect
+                    ariaLabel="Drawer slide length"
+                    value={item.drawerSlideItemId}
+                    options={slideOptions}
+                    onChange={(nextId) => onItemChange({ drawerSlideItemId: nextId })}
+                  />
+                </div>
+              ) : null}
+              <ToggleChip label="Add locks to drawers" checked={item.drawerLocks} onChange={(v) => onItemChange({ drawerLocks: v })} />
             </div>
           ) : null}
         </div>
+      </StepCard>
 
-        <div className="grid grid-cols-2 gap-2 border-t border-line/70 pt-3">
-          <Stepper label="Shelf talkers" value={item.shelfTalkerCount} min={0} max={100} onChange={(shelfTalkerCount) => onItemChange({ shelfTalkerCount })} />
-          <Stepper label="Wobblers" value={item.wobblerCount} min={0} max={100} onChange={(wobblerCount) => onItemChange({ wobblerCount })} />
-        </div>
-      </Card>
-
-      {/* 3. Header & 3D Letters */}
-      <Card icon={Sparkles} title="Header & 3D letters" summary={headerSummary} defaultOpen={item.preset === "signage" || item.lettersKind !== "none"}>
-        <PillGroup label="Header / topper" value={item.headerKind} options={HEADER_OPTIONS} onChange={(headerKind) => onItemChange({ headerKind })} />
-
-        {item.headerKind !== "none" ? (
-          <Stepper
-            label="Header height"
-            value={item.headerHeightCm}
-            min={10}
-            max={120}
-            step={5}
-            suffix="cm"
-            onChange={(headerHeightCm) => onItemChange({ headerHeightCm })}
+      {/* 8. LIGHTING, PRINT FINISH, TV & FLOORING */}
+      <StepCard
+        stepNumber={8}
+        stepId="lighting_extras"
+        icon={Lightbulb}
+        title="Lighting, TV & Extras"
+        summary={extrasSummary}
+        done={answered.has("lighting_extras")}
+        open={openStep === "lighting_extras"}
+        onToggle={() => toggle("lighting_extras")}
+        onConfirm={() => onConfirmStep("lighting_extras")}
+      >
+        {/* Print finish selector when any surface has print */}
+        <div className="space-y-2 rounded-xl border border-line bg-raised/30 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-ink">
+              <Paintbrush size={12.5} className="text-accent" aria-hidden="true" />
+              Print media &amp; extra graphics
+            </span>
+            <span className="font-mono text-[11px] font-semibold text-accent">{printM2} m² total</span>
+          </div>
+          {anyPrint ? (
+            <CustomSelect
+              ariaLabel="Print media finish"
+              value={item.printType}
+              options={PRINT_MEDIA_OPTIONS}
+              onChange={(next) => onItemChange({ printType: next as PrintType })}
+            />
+          ) : (
+            <p className="text-[11px] text-muted">No surface print selected yet. Add extra print area below if needed.</p>
+          )}
+          <NumberInput
+            label="Extra print area (optional)"
+            value={item.printExtraM2}
+            unit="m²"
+            min={0}
+            max={500}
+            step={0.25}
+            onChange={(v) => onItemChange({ printExtraM2: v, ...(v > 0 ? { printEnabled: true } : {}) })}
           />
-        ) : null}
-
-        <div className="space-y-3 border-t border-line/70 pt-3">
-          <PillGroup
-            label="3D Letters / Embossed logo"
-            value={item.lettersKind}
-            options={LETTERS_OPTIONS}
-            onChange={(lettersKind) => onItemChange({ lettersKind })}
-          />
-
-          {item.lettersKind !== "none" ? (
-            <>
-              {item.lettersKind !== "built_up" && letterSheets.length > 0 ? (
-                <label className="block">
-                  <span className="mb-1 block text-[11px] font-semibold text-muted">3D letter sheet material</span>
-                  <SelectField compact value={item.lettersMaterialId} onChange={(e) => onItemChange({ lettersMaterialId: e.target.value })}>
-                    {letterSheets.map((sheet) => (
-                      <option key={sheet.id} value={sheet.id}>
-                        {sheet.name}
-                      </option>
-                    ))}
-                  </SelectField>
-                </label>
-              ) : null}
-
-              <div className="grid grid-cols-3 gap-2">
-                <NumberField
-                  label="Logo width"
-                  prefix="W"
-                  suffix="cm"
-                  value={item.lettersWidthCm}
-                  step={5}
-                  onCommit={(lettersWidthCm) => onItemChange({ lettersWidthCm: Math.max(5, Math.min(1000, lettersWidthCm)) })}
-                />
-                <NumberField
-                  label="Logo height"
-                  prefix="H"
-                  suffix="cm"
-                  value={item.lettersHeightCm}
-                  step={5}
-                  onCommit={(lettersHeightCm) => onItemChange({ lettersHeightCm: Math.max(5, Math.min(300, lettersHeightCm)) })}
-                />
-                <NumberField
-                  label="Letters count"
-                  prefix="#"
-                  value={item.lettersCount}
-                  step={1}
-                  onCommit={(lettersCount) => onItemChange({ lettersCount: Math.max(1, Math.min(100, Math.round(lettersCount))) })}
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <ToggleRow label="Backlit / LED" checked={item.lettersLit} onChange={(lettersLit) => onItemChange({ lettersLit })} />
-                <ToggleRow label="Stand-offs" checked={item.lettersStandoffs} onChange={(lettersStandoffs) => onItemChange({ lettersStandoffs })} />
-              </div>
-            </>
-          ) : null}
         </div>
-      </Card>
 
-      {/* 4. Printing & Branding */}
-      <Card icon={ImageIcon} title="Printing & branding" summary={printSummary} defaultOpen={item.printEnabled}>
-        <ToggleRow
-          label="Include branding & print"
-          detail={printM2 > 0 ? `Auto-calculated ${printM2} m² per unit` : "Pick faces below or enter m²"}
-          checked={item.printEnabled}
-          onChange={(printEnabled) => onItemChange({ printEnabled })}
-        />
+        {/* LED Lighting */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-ink">Lighting &amp; Electrical</span>
+            {ledM > 0 ? (
+              <span className="rounded-full bg-accent-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-accent">
+                {ledM} m LED · Driver auto-sized
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <ToggleChip label="Header LED" checked={item.ledHeader} onChange={(v) => onItemChange({ ledHeader: v })} />
+            <ToggleChip label="Under-shelf LED" checked={item.ledUnderShelves} onChange={(v) => onItemChange({ ledUnderShelves: v })} />
+            <ToggleChip label="Indirect floor LED" checked={item.ledFloorIndirect} onChange={(v) => onItemChange({ ledFloorIndirect: v })} />
+            <ToggleChip label="12V Dimmer" checked={item.includeDimmer} onChange={(v) => onItemChange({ includeDimmer: v })} />
+          </div>
 
-        {item.printEnabled ? (
-          <>
-            <PillGroup label="Print finish / media" value={item.printType} options={PRINT_OPTIONS} onChange={(printType) => onItemChange({ printType })} />
-
+          {ledM > 0 ? (
             <div>
-              <p className="mb-1.5 text-[11px] font-semibold text-muted">Printed faces (auto-calculated from cm size)</p>
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    { key: "header", label: "Header" },
-                    { key: "sides", label: "Left & Right sides" },
-                    { key: "back", label: "Back wall" },
-                    { key: "front", label: "Front / Footer" },
-                    { key: "shelves", label: "Shelf strips" },
-                  ] as const
-                ).map(({ key, label }) => {
-                  const active = item.printFaces[key];
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() =>
-                        onItemChange({
-                          printFaces: { ...item.printFaces, [key]: !active },
-                        })
-                      }
-                      className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
-                        active
-                          ? "border-accent bg-accent-soft text-accent shadow-soft"
-                          : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <Stepper
-              label="Extra print area"
-              value={item.printExtraM2}
-              min={0}
-              max={200}
-              step={0.5}
-              suffix="m²"
-              onChange={(printExtraM2) => onItemChange({ printExtraM2 })}
-            />
-          </>
-        ) : null}
-      </Card>
-
-      {/* 5. Lighting, Electrical, Screens & Extras */}
-      <Card icon={Lightbulb} title="Lighting, screens & extras" summary={lightingSummary}>
-        <div className="space-y-2">
-          <ToggleRow
-            label="LED strip under shelves"
-            detail={item.shelfCount > 0 ? `${item.shelfCount} shelves × ${(item.widthCm / 100).toFixed(2)} m` : "Add shelves first"}
-            checked={item.ledUnderShelves}
-            onChange={(ledUnderShelves) => onItemChange({ ledUnderShelves })}
-          />
-          <ToggleRow
-            label="LED strip on header / logo"
-            detail="Adds LED rolls + auto-sized power supply & cable"
-            checked={item.ledHeader}
-            onChange={(ledHeader) => onItemChange({ ledHeader })}
-          />
-          {item.floorEnabled ? (
-            <ToggleRow
-              label="Indirect LED under floor elevation"
-              checked={item.ledFloorIndirect}
-              onChange={(ledFloorIndirect) => onItemChange({ ledFloorIndirect })}
-            />
-          ) : null}
-          <Stepper
-            label="Extra LED strip"
-            value={item.ledExtraMeters}
-            min={0}
-            max={200}
-            step={1}
-            suffix="m"
-            onChange={(ledExtraMeters) => onItemChange({ ledExtraMeters })}
-          />
-        </div>
-
-        {ledMeters > 0 ? (
-          <>
-            <PillGroup
-              label={`LED aluminium profile (${ledMeters} m total · driver & wire added auto)`}
-              value={item.ledProfileKind}
-              options={LED_PROFILE_OPTIONS}
-              onChange={(ledProfileKind) => onItemChange({ ledProfileKind })}
-            />
-            <ToggleRow label="12V Dimmer" checked={item.includeDimmer} onChange={(includeDimmer) => onItemChange({ includeDimmer })} />
-          </>
-        ) : null}
-
-        <div className="grid grid-cols-2 gap-2 border-t border-line/70 pt-3">
-          <Stepper label="Neon flex" value={item.neonMeters} min={0} max={100} step={1} suffix="m" onChange={(neonMeters) => onItemChange({ neonMeters })} />
-          <Stepper label="Spotlights" value={item.spotlightCount} min={0} max={40} onChange={(spotlightCount) => onItemChange({ spotlightCount })} />
-          <Stepper label="T5 tubes" value={item.t5TubeCount} min={0} max={40} onChange={(t5TubeCount) => onItemChange({ t5TubeCount })} />
-          <Stepper label="Power strips" value={item.powerStripCount} min={0} max={20} onChange={(powerStripCount) => onItemChange({ powerStripCount })} />
-        </div>
-
-        <ToggleRow label="Breaker box" checked={item.includeBreaker} onChange={(includeBreaker) => onItemChange({ includeBreaker })} />
-
-        <div className="space-y-2 border-t border-line/70 pt-3">
-          <Stepper
-            label="TV 55″ + mount + player"
-            value={item.tvCount}
-            min={0}
-            max={10}
-            onChange={(tvCount) => onItemChange({ tvCount })}
-          />
-          <ToggleRow
-            label="Flooring / Raised platform"
-            detail={`${((item.widthCm * item.depthCm) / 10000).toFixed(2)} m² footprint`}
-            checked={item.floorEnabled}
-            onChange={(floorEnabled) => onItemChange({ floorEnabled })}
-          />
-          {item.floorEnabled ? (
-            <div className="space-y-2 rounded-lg border border-line bg-raised/35 p-2.5">
-              <PillGroup label="Floor type" value={item.floorKind} options={FLOOR_OPTIONS} onChange={(floorKind) => onItemChange({ floorKind })} />
-              {item.floorKind === "raised_platform" ? (
-                <Stepper
-                  label="Elevation height"
-                  value={item.floorElevationCm}
-                  min={4}
-                  max={30}
-                  step={2}
-                  suffix="cm"
-                  onChange={(floorElevationCm) => onItemChange({ floorElevationCm })}
-                />
-              ) : null}
+              <span className="mb-1.5 block text-[11px] font-medium text-muted">LED aluminium profile</span>
+              <PillGroup<LedProfileKind>
+                columns={4}
+                value={item.ledProfileKind}
+                onChange={(v) => onItemChange({ ledProfileKind: v })}
+                options={[
+                  { value: "surface", label: "Surface" },
+                  { value: "recessed", label: "Recessed" },
+                  { value: "alu_12x7", label: "12×7 mm" },
+                  { value: "none", label: "No profile" },
+                ]}
+              />
             </div>
           ) : null}
 
           <div className="grid grid-cols-2 gap-2">
-            <Stepper
-              label="Footrail"
-              value={item.footrailMeters}
-              min={0}
-              max={20}
-              step={0.5}
-              suffix="m"
-              onChange={(footrailMeters) => onItemChange({ footrailMeters })}
-            />
-            <Stepper
-              label="Steel frame"
-              value={item.steelFrameKg}
-              min={0}
-              max={2000}
-              step={10}
-              suffix="kg"
-              onChange={(steelFrameKg) => onItemChange({ steelFrameKg })}
-            />
+            <NumberInput label="Extra LED strip" value={item.ledExtraMeters} unit="m" min={0} max={500} step={0.5} onChange={(v) => onItemChange({ ledExtraMeters: v })} />
+            <NumberInput label="Neon flex" value={item.neonMeters} unit="m" min={0} max={200} step={0.5} onChange={(v) => onItemChange({ neonMeters: v })} />
+            <Stepper label="Spotlights" value={item.spotlightCount} max={100} onChange={(v) => onItemChange({ spotlightCount: v })} />
+            <Stepper label="T5 tubes" value={item.t5TubeCount} max={100} onChange={(v) => onItemChange({ t5TubeCount: v })} />
           </div>
+        </div>
 
-          <ToggleRow
-            label="Clear plexi cover box on top"
-            detail="4 mm acrylic 5-sided display box + acrylic glue (for glorifiers)"
-            checked={item.plexiTopBox}
-            onChange={(plexiTopBox) => onItemChange({ plexiTopBox })}
+        {/* TV / Screen */}
+        <div className="border-t border-line/70 pt-3 space-y-2">
+          <YesNoChoice
+            label="TV / Display screen? (auto-includes mount, HDMI & player)"
+            value={item.tvCount > 0}
+            noLabel="No TV"
+            yesLabel="Yes, add TV"
+            onChange={(yes) => onItemChange({ tvCount: yes ? Math.max(1, item.tvCount || 1) : 0 })}
+          />
+          {item.tvCount > 0 ? (
+            <Stepper label="Number of screens" value={item.tvCount} min={1} max={20} onChange={(v) => onItemChange({ tvCount: v })} />
+          ) : null}
+        </div>
+
+        {/* Flooring */}
+        <div className="border-t border-line/70 pt-3 space-y-2">
+          <span className="block text-[11px] font-semibold text-ink">Flooring / Platform</span>
+          <PillGroup<string>
+            columns={3}
+            value={!item.floorEnabled ? "none" : item.floorKind}
+            onChange={(v) => {
+              if (v === "none") onItemChange({ floorEnabled: false });
+              else onItemChange({ floorEnabled: true, floorKind: v as "carpet" | "raised_platform" });
+            }}
+            options={[
+              { value: "none", label: "No floor" },
+              { value: "carpet", label: "Carpet" },
+              { value: "raised_platform", label: "Raised MDF" },
+            ]}
+          />
+          {item.floorEnabled && item.floorKind === "raised_platform" ? (
+            <div className="max-w-[170px]">
+              <NumberInput label="Platform elevation" value={item.floorElevationCm} unit="cm" min={2} max={50} onChange={(v) => onItemChange({ floorElevationCm: v })} />
+            </div>
+          ) : null}
+        </div>
+
+        {/* Steel, Plexi cover, Electrical */}
+        <div className="border-t border-line/70 pt-3 space-y-2.5">
+          <div className="grid grid-cols-2 gap-2">
+            <NumberInput label="Steel support frame" value={item.steelFrameKg} unit="kg" min={0} max={5000} step={5} onChange={(v) => onItemChange({ steelFrameKg: v })} />
+            <Stepper label="Power strips" value={item.powerStripCount} max={20} onChange={(v) => onItemChange({ powerStripCount: v })} />
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <ToggleChip label="Clear plexi cover box (4 mm)" checked={item.plexiTopBox} onChange={(v) => onItemChange({ plexiTopBox: v })} />
+            <ToggleChip label="Electrical breaker" checked={item.includeBreaker} onChange={(v) => onItemChange({ includeBreaker: v })} />
+          </div>
+        </div>
+      </StepCard>
+
+      {/* 9. LABOR, WRAPPING & DELIVERY (Job-wide) */}
+      <StepCard
+        stepNumber={9}
+        stepId="delivery_labor"
+        icon={Truck}
+        title="Labor, Wrapping & Delivery"
+        summary={deliverySummary}
+        done={config.deliveryConfirmed}
+        open={openStep === "delivery_labor"}
+        isLast
+        onToggle={() => toggle("delivery_labor")}
+        onConfirm={() => onConfirmStep("delivery_labor")}
+      >
+        <div>
+          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hardware &amp; consumables pack</span>
+          <PillGroup<HardwarePack>
+            columns={4}
+            value={config.hardwarePack}
+            onChange={(v) => onConfigChange({ hardwarePack: v })}
+            options={[
+              { value: "none", label: "None" },
+              { value: "light", label: "Light", hint: "Signage" },
+              { value: "standard", label: "Standard", hint: "1–2 stands" },
+              { value: "heavy", label: "Heavy", hint: "Booth / bulk" },
+            ]}
           />
         </div>
-      </Card>
 
-      {/* 6. Whole-Job Labor, Hardware & Logistics */}
-      <Card icon={HardHat} title="Labor, wrapping & delivery" summary={laborSummary}>
-        <PillGroup
-          label="Hardware & consumables pack (screws, glue, tape, sanding)"
-          value={config.hardwarePack}
-          options={HARDWARE_PACK_OPTIONS}
-          onChange={(hardwarePack) => onConfigChange({ hardwarePack })}
-        />
-
-        <div className="space-y-2 border-t border-line/70 pt-3">
+        <div className="space-y-2 rounded-xl border border-line bg-raised/30 p-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-[11px] font-semibold text-muted">Workshop labor hours</p>
-            <button
-              type="button"
-              onClick={() =>
+            <span className="text-xs font-semibold text-ink">Workshop labor hours</span>
+            <ToggleChip
+              label="Auto-estimate"
+              checked={config.laborAuto}
+              onChange={(auto) =>
                 onConfigChange(
-                  config.laborAuto
-                    ? {
+                  auto
+                    ? { laborAuto: true }
+                    : {
                         laborAuto: false,
                         workshopHours: suggestedLabor.workshopHours,
                         paintHours: suggestedLabor.paintHours,
                         cncHours: suggestedLabor.cncHours,
                         laserHours: suggestedLabor.laserHours,
                         artworkHours: suggestedLabor.artworkHours,
-                      }
-                    : { laborAuto: true },
+                      },
                 )
               }
-              className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
-                config.laborAuto
-                  ? "bg-accent-soft text-accent"
-                  : "border border-line bg-bg text-muted hover:text-ink"
-              }`}
-            >
-              {config.laborAuto ? "Auto-calculated (click to edit)" : "Manual hours · Reset to auto"}
-            </button>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <Stepper
-              label="Carpentry"
-              value={activeLabor.workshopHours}
-              min={0}
-              max={500}
-              step={0.5}
-              suffix="h"
-              onChange={(v) => editLaborHour("workshopHours", v)}
-            />
-            <Stepper
-              label="Painting"
-              value={activeLabor.paintHours}
-              min={0}
-              max={500}
-              step={0.5}
-              suffix="h"
-              onChange={(v) => editLaborHour("paintHours", v)}
-            />
-            <Stepper
-              label="CNC router"
-              value={activeLabor.cncHours}
-              min={0}
-              max={200}
-              step={0.5}
-              suffix="h"
-              onChange={(v) => editLaborHour("cncHours", v)}
-            />
-            <Stepper
-              label="Laser cutting"
-              value={activeLabor.laserHours}
-              min={0}
-              max={200}
-              step={0.5}
-              suffix="h"
-              onChange={(v) => editLaborHour("laserHours", v)}
-            />
-            <Stepper
-              label="Artwork prep"
-              value={activeLabor.artworkHours}
-              min={0}
-              max={100}
-              step={0.5}
-              suffix="h"
-              onChange={(v) => editLaborHour("artworkHours", v)}
             />
           </div>
+
+          {config.laborAuto ? (
+            <div className="grid grid-cols-2 gap-1.5 text-[11px] text-muted sm:grid-cols-3">
+              <span>Carpentry: <strong className="font-mono text-ink">{suggestedLabor.workshopHours} h</strong></span>
+              <span>Painting: <strong className="font-mono text-ink">{suggestedLabor.paintHours} h</strong></span>
+              <span>CNC: <strong className="font-mono text-ink">{suggestedLabor.cncHours} h</strong></span>
+              <span>Laser: <strong className="font-mono text-ink">{suggestedLabor.laserHours} h</strong></span>
+              <span>Artwork: <strong className="font-mono text-ink">{suggestedLabor.artworkHours} h</strong></span>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <NumberInput label="Carpentry" value={config.workshopHours} unit="h" max={2000} step={0.5} onChange={(v) => onConfigChange({ workshopHours: v })} />
+              <NumberInput label="Painting" value={config.paintHours} unit="h" max={2000} step={0.5} onChange={(v) => onConfigChange({ paintHours: v })} />
+              <NumberInput label="CNC" value={config.cncHours} unit="h" max={500} step={0.5} onChange={(v) => onConfigChange({ cncHours: v })} />
+              <NumberInput label="Laser" value={config.laserHours} unit="h" max={500} step={0.5} onChange={(v) => onConfigChange({ laserHours: v })} />
+              <NumberInput label="Artwork" value={config.artworkHours} unit="h" max={500} step={0.5} onChange={(v) => onConfigChange({ artworkHours: v })} />
+            </div>
+          )}
         </div>
 
-        <div className="space-y-2 border-t border-line/70 pt-3">
-          <p className="text-[11px] font-semibold text-muted">Wrapping, delivery &amp; site work</p>
-          <div className="grid grid-cols-2 gap-2">
-            <Stepper label="Nylon stretch" value={config.wrappingRolls} min={0} max={50} suffix="roll" onChange={(wrappingRolls) => onConfigChange({ wrappingRolls })} />
-            <Stepper label="Bubble wrap" value={config.bubbleWrapRolls} min={0} max={50} suffix="roll" onChange={(bubbleWrapRolls) => onConfigChange({ bubbleWrapRolls })} />
-            <Stepper label="Site visit" value={config.siteVisitCount} min={0} max={20} onChange={(siteVisitCount) => onConfigChange({ siteVisitCount })} />
-            <Stepper label="Truck trips" value={config.transportTrips} min={0} max={30} onChange={(transportTrips) => onConfigChange({ transportTrips })} />
-            <Stepper label="Installation" value={config.installHours} min={0} max={200} step={1} suffix="h" onChange={(installHours) => onConfigChange({ installHours })} />
-            <Stepper label="Dismantling" value={config.dismantleHours} min={0} max={200} step={1} suffix="h" onChange={(dismantleHours) => onConfigChange({ dismantleHours })} />
-            <Stepper label="Electrician" value={config.electricianHours} min={0} max={100} step={1} suffix="h" onChange={(electricianHours) => onConfigChange({ electricianHours })} />
-            <Stepper label="Packing sets" value={config.packagingSets} min={0} max={50} onChange={(packagingSets) => onConfigChange({ packagingSets })} />
-          </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <Stepper label="Stretch wrap" value={config.wrappingRolls} max={100} unit="roll" onChange={(v) => onConfigChange({ wrappingRolls: v })} />
+          <Stepper label="Bubble wrap" value={config.bubbleWrapRolls} max={100} unit="roll" onChange={(v) => onConfigChange({ bubbleWrapRolls: v })} />
+          <Stepper label="Packaging sets" value={config.packagingSets} max={100} onChange={(v) => onConfigChange({ packagingSets: v })} />
+          <Stepper label="Site visit" value={config.siteVisitCount} max={50} onChange={(v) => onConfigChange({ siteVisitCount: v })} />
+          <Stepper label="Truck trips" value={config.transportTrips} max={50} onChange={(v) => onConfigChange({ transportTrips: v })} />
+          <Stepper label="Install (hrs)" value={config.installHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ installHours: v })} />
+          <Stepper label="Dismantle (hrs)" value={config.dismantleHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ dismantleHours: v })} />
+          <Stepper label="Electrician (hrs)" value={config.electricianHours} max={500} step={1} unit="h" onChange={(v) => onConfigChange({ electricianHours: v })} />
         </div>
-      </Card>
+      </StepCard>
     </div>
   );
 }

@@ -5,7 +5,8 @@ import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNod
 import type { ImageRegion } from "@/lib/ai/image-edit";
 import { BrandMark } from "@/components/workspace/brand";
 import { Menu, useCloseMenu } from "@/components/workspace/menu";
-import { formatCents } from "@/lib/format";
+import { formatPrice } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { constraintNumber, findSku, LIMIT_DEFAULTS, seedCatalog, SKU } from "@/lib/systems/catalog";
 import type { CostLine } from "@/lib/systems/costing";
 import { QUOTATION_FOOTER, clientSections, quotationTerms, quoteTotals, sectionMark, sectionSizeText, type QuoteMeta, type QuoteSection } from "@/lib/systems/sections";
@@ -46,6 +47,7 @@ export function QuotePaper({
   dateLabel?: string;
   refLabel?: string;
 }) {
+  const canReadPrices = useCanReadPrices();
   const priced = clientSections(document, lines, marginPercent, quote, sections);
   const totals = quoteTotals(priced, quote.vatPercent);
   const heading = quote.title.trim() || title;
@@ -117,7 +119,7 @@ export function QuotePaper({
                   <p>{section.title}</p>
                   {size ? <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p> : null}
                 </div>
-                <p className="font-semibold">{formatCents(section.sellCents)}</p>
+                <p className="font-semibold">{formatPrice(section.sellCents, canReadPrices)}</p>
               </div>
             );
           })}
@@ -136,13 +138,13 @@ export function QuotePaper({
         </div>
         <div className="space-y-1 text-right text-sm">
           <p>
-            <span className="font-semibold text-[#e10600]">Total HTC in USD :</span> {formatCents(totals.sellCents)}
+            <span className="font-semibold text-[#e10600]">Total HTC in USD :</span> {formatPrice(totals.sellCents, canReadPrices)}
           </p>
           <p>
-            <span className="font-semibold">VAT {quote.vatPercent}%</span> {formatCents(totals.vatCents)}
+            <span className="font-semibold">VAT {quote.vatPercent}%</span> {formatPrice(totals.vatCents, canReadPrices)}
           </p>
           <p>
-            <span className="font-semibold text-[#e10600]">Grand Total TTC in USD :</span> {formatCents(totals.grandTotalCents)}
+            <span className="font-semibold text-[#e10600]">Grand Total TTC in USD :</span> {formatPrice(totals.grandTotalCents, canReadPrices)}
           </p>
         </div>
       </div>
@@ -182,6 +184,7 @@ export function QuotePreview({
   onOpenChecks?: () => void;
   onClose?: () => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const priced = clientSections(document, lines, marginPercent, quote, sections);
   const heading = quote.title.trim() || title;
   return (
@@ -192,16 +195,22 @@ export function QuotePreview({
             Fix errors in Checks
           </button>
         ) : null}
-        <button
-          type="button"
-          disabled={pending || blocked || priced.length === 0}
-          title={blocked ? blockedHint : undefined}
-          onClick={onDownload}
-          className="btn btn-primary px-3.5 py-2 text-xs"
-        >
-          {pending ? <BrandMark size={15} spinning onAccent /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
-          {pending ? "Preparing PDF…" : "Download PDF"}
-        </button>
+        {canReadPrices ? (
+          <button
+            type="button"
+            disabled={pending || blocked || priced.length === 0}
+            title={blocked ? blockedHint : undefined}
+            onClick={onDownload}
+            className="btn btn-primary px-3.5 py-2 text-xs"
+          >
+            {pending ? <BrandMark size={15} spinning onAccent /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
+            {pending ? "Preparing PDF…" : "Download PDF"}
+          </button>
+        ) : (
+          <span className="rounded-lg border border-line bg-raised px-2.5 py-1.5 text-[11.5px] font-medium text-muted">
+            Prices hidden (Admin / Manager only)
+          </span>
+        )}
       </PreviewBar>
       {priced.length === 0 ? (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-raised/40 p-6">

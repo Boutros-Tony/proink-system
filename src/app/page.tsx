@@ -1,7 +1,9 @@
 import { randomInt } from "node:crypto";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import Studio from "@/components/workspace/studio";
 import { PROVIDERS } from "@/lib/ai/models";
+import { PREVIEW_ROLE_COOKIE, resolveEffectiveAccess } from "@/lib/studio/permissions";
 import { createClient } from "@/lib/supabase/server";
 
 export default async function Home() {
@@ -31,6 +33,12 @@ export default async function Home() {
     data.user.new_email.toLowerCase() !== userEmail.toLowerCase()
       ? data.user.new_email.trim()
       : null;
+  const cookieStore = await cookies();
+  const access = resolveEffectiveAccess({
+    realRole: typeof profile.role === "string" ? profile.role : null,
+    email: userEmail,
+    previewCookie: cookieStore.get(PREVIEW_ROLE_COOKIE)?.value ?? null,
+  });
   const initialProviders = Object.fromEntries(PROVIDERS.map((provider) => [provider.id, Boolean(process.env[provider.env])]));
   // Generated once on the server so SSR and client hydration render the exact same rotating greeting.
   const greetingSeed = randomInt(0, 997);
@@ -44,7 +52,12 @@ export default async function Home() {
         displayName: fullName,
         email: userEmail,
         pendingEmail,
-        role: typeof profile.role === "string" ? profile.role : null,
+        role: access.role,
+        realRole: access.realRole,
+        canReadPrices: access.canReadPrices,
+        canManageTeam: access.canManageTeam,
+        canPreviewAsTeam: access.canPreviewAsTeam,
+        previewingAsTeam: access.previewingAsTeam,
       }}
     />
   );

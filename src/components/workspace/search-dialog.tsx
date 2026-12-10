@@ -19,7 +19,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import { BrandMark } from "@/components/workspace/brand";
 import type { ChatClient } from "@/components/workspace/client-picker";
 import type { StudioModalId } from "@/components/workspace/studio-modal";
-import { formatCents } from "@/lib/format";
+import { formatPrice } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import {
   formatRelativeDate,
   highlightSegments,
@@ -158,6 +159,7 @@ export function SearchDialog({
   onOpenModal?: (modal: StudioModalId) => void;
 }) {
   const router = useRouter();
+  const canReadPrices = useCanReadPrices();
   const openSection = useCallback(
     (modal: StudioModalId, fallbackHref: string) => {
       onClose();
@@ -271,7 +273,7 @@ export function SearchDialog({
       items.push({
         kind: "action",
         id: "action:price-book",
-        label: "Open Price book",
+        label: canReadPrices ? "Open Price book" : "Open Materials & rules",
         detail: "Boards, items & rules",
         icon: "price-book",
         run: () => openSection("materials", "/settings/materials"),
@@ -288,7 +290,7 @@ export function SearchDialog({
       });
     }
     return items;
-  }, [clientFilter, scope, trimmedQuery, onNewChat, onClose, openSection]);
+  }, [clientFilter, scope, trimmedQuery, onNewChat, onClose, openSection, canReadPrices]);
 
   const sections = useMemo<SectionGroup[]>(() => {
     const groups: SectionGroup[] = [];
@@ -364,7 +366,7 @@ export function SearchDialog({
   }, []);
 
   const copyMaterial = useCallback(async (hit: MaterialSearchHit) => {
-    const line = `${hit.title} — ${formatCents(hit.priceCents)}${hit.unit ? ` / ${hit.unit}` : ""}`;
+    const line = `${hit.title} — ${formatPrice(hit.priceCents, canReadPrices)}${hit.unit ? ` / ${hit.unit}` : ""}`;
     try {
       await navigator.clipboard.writeText(line);
       setCopiedId(hit.id);
@@ -375,7 +377,7 @@ export function SearchDialog({
       // Clipboard may be blocked; fall back to opening the price book.
       openSection("materials", "/settings/materials");
     }
-  }, [openSection]);
+  }, [openSection, canReadPrices]);
 
   const activateEntry = useCallback(
     (entry: ListEntry) => {
@@ -784,12 +786,16 @@ export function SearchDialog({
                           </button>
 
                           <div className="flex shrink-0 items-center gap-2">
-                            {entry.grandTotalCents > 0 ? (
-                              <span className="font-mono text-[12px] font-medium tabular-nums text-ink">
-                                {formatCents(entry.grandTotalCents)}
-                              </span>
-                            ) : null}
-                            {entry.pdfPath ? (
+                            {canReadPrices ? (
+                              entry.grandTotalCents !== null && entry.grandTotalCents > 0 ? (
+                                <span className="font-mono text-[12px] font-medium tabular-nums text-ink">
+                                  {formatPrice(entry.grandTotalCents, canReadPrices)}
+                                </span>
+                              ) : null
+                            ) : (
+                              <span className="font-mono text-[12px] font-medium tabular-nums text-muted">—</span>
+                            )}
+                            {canReadPrices && entry.pdfPath ? (
                               <button
                                 type="button"
                                 disabled={openingPdf}
@@ -854,7 +860,7 @@ export function SearchDialog({
                               </span>
                             ) : (
                               <span className="font-mono text-[12px] font-medium tabular-nums text-ink">
-                                {formatCents(entry.priceCents)}
+                                {formatPrice(entry.priceCents, canReadPrices)}
                                 {entry.unit ? <span className="font-sans text-[11px] font-normal text-subtle"> /{entry.unit}</span> : null}
                               </span>
                             )}

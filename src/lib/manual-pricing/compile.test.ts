@@ -7,7 +7,7 @@ import { produceDesign } from "@/lib/systems/modular/produce";
 import { clientSections, emptyQuoteMeta } from "@/lib/systems/sections";
 import { compileManualQuote, generatedPiecesForItem, ledMetersForItem, printAreaM2ForItem } from "./compile";
 import { createManualItem, createManualQuote } from "./presets";
-import { readManualConfig } from "./schema";
+import { checklistProgress, ITEM_CHECKLIST_STEPS, readManualConfig } from "./schema";
 
 describe("manual stand pricer compiler", () => {
   const book = defaultPriceBook();
@@ -149,5 +149,78 @@ describe("manual stand pricer compiler", () => {
     item.printExtraM2 = 0.5;
     // Header: 1.0 * 0.3 = 0.3, Sides: 2 * 0.5 * 2.0 = 2.0, Extra: 0.5 => 2.8 m²
     expect(printAreaM2ForItem(item)).toBe(2.8);
+  });
+
+  it("supports custom side D×H and header W×D×H with per-part print + 3D letters", () => {
+    const config = createManualQuote("display_stand");
+    config.items[0] = {
+      ...config.items[0],
+      widthCm: 100,
+      depthCm: 50,
+      heightCm: 200,
+      sideCount: 2,
+      sideDepthCm: 40,
+      sideHeightCm: 160,
+      sideBranding: "both",
+      sideLettersKind: "built_up",
+      sideLettersWidthCm: 35,
+      sideLettersHeightCm: 15,
+      sideLettersCount: 4,
+      sideLettersLit: true,
+      sideLettersStandoffs: true,
+      headerKind: "flat_board",
+      headerWidthCm: 110,
+      headerDepthCm: 15,
+      headerHeightCm: 35,
+      headerBranding: "both",
+      lettersKind: "flat_cut",
+      lettersMaterialId: "acrylic-opal-4",
+      lettersWidthCm: 80,
+      lettersHeightCm: 20,
+      lettersCount: 6,
+      lettersLit: false,
+      lettersStandoffs: true,
+    };
+
+    const pieces = generatedPiecesForItem(config.items[0]);
+    expect(pieces.some((p) => p.name === "Left & right sides" && p.widthCm === 40 && p.heightCm === 160)).toBe(true);
+    expect(pieces.some((p) => p.name === "Header panel" && p.widthCm === 110 && p.heightCm === 35)).toBe(true);
+    // Boxed header (D=15cm >= 5cm) adds return strips
+    expect(pieces.some((p) => p.name === "Header top & bottom returns" && p.widthCm === 110 && p.heightCm === 15)).toBe(true);
+    expect(pieces.some((p) => p.name === "Header side returns" && p.widthCm === 15 && p.heightCm === 35)).toBe(true);
+    expect(pieces.some((p) => p.name === "Header 3D flat-cut letters sheet")).toBe(true);
+
+    // Print area: header (1.1 * 0.35 = 0.385) + 2 sides (2 * 0.4 * 1.6 = 1.28) = 1.67 m²
+    expect(printAreaM2ForItem(config.items[0])).toBe(1.67);
+
+    const result = compileManualQuote(config, book, createEmptyDesign(), emptyCosting());
+    // Side built-up 3D letters: 4 letters * 2 sides = 8
+    expect(result.costing.extras.some((l) => l.description.includes("Side built-up 3D lit letters") && l.quantity === 8)).toBe(true);
+    // Side standoffs: 4 * 2 * 2 sides = 16
+    expect(result.costing.extras.some((l) => l.description.includes("side 3D letters") && l.quantity === 16)).toBe(true);
+    // Side lit letters add LED strip meters
+    expect(ledMetersForItem(config.items[0])).toBeGreaterThan(0);
+  });
+
+  it("tracks guided checklist completion across all steps and multiple items", () => {
+    const config = createManualQuote("display_stand");
+    const initial = checklistProgress(config, config.items[0]);
+    expect(initial.doneCount).toBe(0);
+    expect(initial.totalCount).toBe(9);
+    expect(initial.allItemsDone).toBe(false);
+    expect(initial.nextPending).toBe("basics");
+
+    // Confirm all item steps + delivery
+    config.items[0] = { ...config.items[0], answeredSteps: [...ITEM_CHECKLIST_STEPS] };
+    config.deliveryConfirmed = true;
+    const done = checklistProgress(config, config.items[0]);
+    expect(done.doneCount).toBe(9);
+    expect(done.allItemsDone).toBe(true);
+    expect(done.nextPending).toBeNull();
+
+    // Adding a second unconfirmed item drops allItemsDone back to false
+    config.items.push(createManualItem("hook_stand"));
+    const withSecond = checklistProgress(config, config.items[0]);
+    expect(withSecond.allItemsDone).toBe(false);
   });
 });

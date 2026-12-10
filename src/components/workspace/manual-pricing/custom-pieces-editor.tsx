@@ -2,8 +2,9 @@
 
 import { ChevronDown, Layers, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { useMemo, useState } from "react";
-import { SelectField } from "@/components/workspace/fields";
-import { formatCents } from "@/lib/format";
+import { CustomSelect, type SelectOption } from "@/components/workspace/manual-pricing/custom-select";
+import { formatPrice } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import type { PricedBoard } from "@/lib/ai/price-boards";
 import type { GeneratedPiecePreview } from "@/lib/manual-pricing/compile";
 import { newManualId, type ManualCustomPiece, type ManualItemConfig } from "@/lib/manual-pricing/schema";
@@ -25,6 +26,7 @@ export function CustomPiecesEditor({
   priceBook: PriceBook;
   onChange: (patch: Partial<ManualItemConfig>) => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const [expanded, setExpanded] = useState(false);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
@@ -38,6 +40,27 @@ export function CustomPiecesEditor({
   const boardMaterials = useMemo(
     () => priceBook.materials.filter((mat) => mat.unit === "board" || mat.unit === "m2"),
     [priceBook.materials],
+  );
+
+  const pieceMaterialOptions = useMemo<SelectOption[]>(
+    () => PIECE_MATERIALS.map((m) => ({ value: m.id, label: m.label })),
+    [],
+  );
+
+  const boardMaterialOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "Auto-match shop board", hint: "Uses default sheet for chosen material & thickness" },
+      ...boardMaterials.map((mat) => ({
+        value: mat.id,
+        label: mat.name,
+        hint:
+          mat.boardWidthMm && mat.boardHeightMm
+            ? `${Math.round(mat.boardWidthMm / 10)} × ${Math.round(mat.boardHeightMm / 10)} cm`
+            : undefined,
+        badge: canReadPrices ? `${formatPrice(mat.priceCents, true)}/${mat.unit}` : undefined,
+      })),
+    ],
+    [boardMaterials, canReadPrices],
   );
 
   const totalBoardSheets = boards.reduce((sum, board) => sum + board.boards, 0);
@@ -116,7 +139,7 @@ export function CustomPiecesEditor({
                 <span className="text-[11px] text-muted">
                   {board.boards} {board.unit}
                 </span>
-                <span className="ml-2 font-semibold text-ink">{formatCents(board.totalCents)}</span>
+                <span className="ml-2 font-semibold text-ink">{formatPrice(board.totalCents, canReadPrices)}</span>
               </div>
             </div>
           ))}
@@ -216,41 +239,32 @@ export function CustomPiecesEditor({
                   <input type="number" min={1} value={quantity} onChange={(e) => setQuantity(e.target.value)} className="field mt-1 py-1 font-mono text-xs" />
                 </label>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <label className="text-[10.5px] font-medium text-muted">
-                  Finish / group
-                  <div className="mt-1">
-                    <SelectField compact value={material} onChange={(e) => setMaterial(e.target.value as PartMaterial)}>
-                      {PIECE_MATERIALS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </SelectField>
-                  </div>
-                </label>
-                <label className="text-[10.5px] font-medium text-muted">
-                  Specific sheet (optional)
-                  <div className="mt-1">
-                    <SelectField
-                      compact
-                      value={materialId}
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setMaterialId(nextId);
-                        const found = boardMaterials.find((mat) => mat.id === nextId);
-                        if (found?.thicknessMm) setThicknessMm(String(found.thicknessMm));
-                      }}
-                    >
-                      <option value="">Auto-match shop board</option>
-                      {boardMaterials.map((mat) => (
-                        <option key={mat.id} value={mat.id}>
-                          {mat.name}
-                        </option>
-                      ))}
-                    </SelectField>
-                  </div>
-                </label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="block text-[10.5px] font-medium text-muted">Finish / group</span>
+                  <CustomSelect
+                    compact
+                    ariaLabel="Finish or material group"
+                    value={material}
+                    options={pieceMaterialOptions}
+                    onChange={(next) => setMaterial(next as PartMaterial)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <span className="block text-[10.5px] font-medium text-muted">Specific sheet (optional)</span>
+                  <CustomSelect
+                    compact
+                    ariaLabel="Specific sheet"
+                    searchPlaceholder="Search boards & plexi…"
+                    value={materialId}
+                    options={boardMaterialOptions}
+                    onChange={(nextId) => {
+                      setMaterialId(nextId);
+                      const found = boardMaterials.find((mat) => mat.id === nextId);
+                      if (found?.thicknessMm) setThicknessMm(String(found.thicknessMm));
+                    }}
+                  />
+                </div>
               </div>
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setAdding(false)} className="btn btn-ghost px-2.5 py-1.5 text-xs">

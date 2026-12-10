@@ -68,6 +68,7 @@ import { CuttingPreview } from "@/components/workspace/cutting-preview";
 import { EditPanel } from "@/components/workspace/edit-panel";
 import { ManualPricingPanel } from "@/components/workspace/manual-pricing/manual-pricing-panel";
 import { ProfileMenu } from "@/components/workspace/profile-menu";
+import { PreviewRoleBanner } from "@/components/workspace/preview-role-banner";
 import { EditorToolbar } from "@/components/workspace/editor-toolbar";
 import { DEFAULT_SNAP, type GizmoMode, type PickModifiers, type SnapSetting } from "@/components/workspace/editor-types";
 import { NumberField, SelectField } from "@/components/workspace/fields";
@@ -80,6 +81,7 @@ import { jobBrief } from "@/lib/ai/job-brief";
 import { providerById } from "@/lib/ai/models";
 import { addModelFile } from "@/lib/files/add-model";
 import type { OpenedProject } from "@/lib/files/project-file";
+import { initStudioAccess } from "@/lib/studio/access";
 import { getAssets, restoreAssets } from "@/lib/studio/assets";
 import { clientMarginFor } from "@/lib/studio/clients";
 import {
@@ -300,6 +302,15 @@ export default function Studio({
   initialProviders?: Record<string, boolean>;
   greetingSeed?: number;
 }) {
+  // Initialize access store synchronously before ChatProvider mounts and triggers cloud loads.
+  if (account) {
+    initStudioAccess({
+      userId: account.userId,
+      email: account.email,
+      realRole: account.realRole,
+      previewingAsTeam: account.previewingAsTeam,
+    });
+  }
   const document = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   // The chat lives above the workspace, so the workspace hands its handlers up through this ref.
   const actions = useRef<Actions>({ openPanel: () => {}, newChat: () => {} });
@@ -958,8 +969,15 @@ function Workspace({
     link.click();
   }
 
+  const canReadPrices = account?.canReadPrices ?? false;
+  const canManageTeam = account?.canManageTeam ?? false;
+  const canPreviewAsTeam = account?.canPreviewAsTeam ?? false;
+  const previewingAsTeam = account?.previewingAsTeam ?? false;
+
   return (
-    <div className="flex h-dvh overflow-hidden bg-bg text-ink">
+    <div className="flex h-dvh flex-col overflow-hidden bg-bg text-ink">
+      {previewingAsTeam ? <PreviewRoleBanner /> : null}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Far Left: collapsible & width-resizable Jobs & Settings sidebar (drag narrow to collapse) */}
       <aside
         style={{ width: sidebarOpen ? sidebarWidth : 56 }}
@@ -998,7 +1016,7 @@ function Workspace({
           >
             <SideItem icon={Calculator} label="Manual price" open={sidebarOpen} onClick={startNewManualQuote} />
             <SideItem icon={Search} label="Search" open={sidebarOpen} onClick={() => setSearchOpen(true)} />
-            <SideItem icon={BookOpen} label="Price book" open={sidebarOpen} onClick={() => setActiveModal("materials")} />
+            <SideItem icon={BookOpen} label={canReadPrices ? "Price book" : "Materials"} open={sidebarOpen} onClick={() => setActiveModal("materials")} />
             <SideItem icon={Users} label="Clients" open={sidebarOpen} onClick={() => setActiveModal("clients")} />
           </nav>
         </div>
@@ -1016,6 +1034,10 @@ function Workspace({
             open={sidebarOpen}
             displayName={account?.displayName || userName}
             email={account?.email}
+            canReadPrices={canReadPrices}
+            canManageTeam={canManageTeam}
+            canPreviewAsTeam={canPreviewAsTeam}
+            previewingAsTeam={previewingAsTeam}
             onOpenModal={setActiveModal}
           />
           <button
@@ -1146,6 +1168,7 @@ function Workspace({
                   priceBook={priceBook}
                   onCommit={commitManualPricing}
                   onStartPricing={handleStartManualPricing}
+                  onOpenQuote={openQuote}
                 />
               ) : null}
             </div>
@@ -1732,6 +1755,7 @@ function Workspace({
           onClose={() => setActiveModal(null)}
         />
       ) : null}
+      </div>
     </div>
   );
 }

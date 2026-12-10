@@ -8,6 +8,7 @@ import { loadLetterFont } from "@/lib/files/letter-geometry";
 import { buildProjectZip, openDesignFile, openProjectArchive, projectKind, type OpenedProject } from "@/lib/files/project-file";
 import { getAssets } from "@/lib/studio/assets";
 import { getMesh } from "@/lib/studio/meshes";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import type { Costing } from "@/lib/systems/costing";
 import type { CompiledModel } from "@/lib/systems/modular/compile";
 import type { DesignDocument } from "@/lib/systems/modular/schema";
@@ -30,6 +31,7 @@ export function ProjectFiles({
   /** Add a 3D file's pieces to the stand. Resolves to a sentence about what was added. */
   onAddModel: (file: File) => Promise<string>;
 }) {
+  const canReadPrices = useCanReadPrices();
   const [busy, setBusy] = useState<"export" | "open" | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,7 +56,15 @@ export function ProjectFiles({
       } catch {
         modelFailed = true;
       }
-      const result = await buildProjectZip({ title: jobTitle, document, costing, glb, assets: getAssets(), findMesh: getMesh });
+      const result = await buildProjectZip({
+        title: jobTitle,
+        document,
+        costing,
+        glb,
+        assets: getAssets(),
+        findMesh: getMesh,
+        hidePrices: !canReadPrices,
+      });
       const url = URL.createObjectURL(new Blob([result.bytes as BlobPart], { type: "application/zip" }));
       const link = window.document.createElement("a");
       link.href = url;

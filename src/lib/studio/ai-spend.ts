@@ -47,6 +47,7 @@ export type UserSpendRow = {
 
 export type UsageSummary = {
   range: UsageRange;
+  personalOnly?: boolean;
   googleReady: boolean;
   activeModels: {
     studio: string;

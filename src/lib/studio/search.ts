@@ -1,3 +1,4 @@
+import { isPriceHidden } from "@/lib/studio/access";
 import { createClient } from "@/lib/supabase/client";
 
 export type SearchScope = "all" | "chats" | "clients" | "quotations" | "materials";
@@ -38,7 +39,7 @@ export type QuotationSearchHit = {
   title: string;
   clientName: string;
   snippet: string;
-  grandTotalCents: number;
+  grandTotalCents: number | null;
   currency: string;
   projectId: string | null;
   chatId: string | null;
@@ -54,7 +55,7 @@ export type MaterialSearchHit = {
   title: string;
   subtitle: string;
   unit: string;
-  priceCents: number;
+  priceCents: number | null;
   group: string | null;
   updatedAt: string;
   rank: number;
@@ -123,6 +124,8 @@ function parseHit(row: RpcRow): SearchHit | null {
   }
 
   if (row.kind === "quotation") {
+    const hidePrices = isPriceHidden();
+    const rawTotal = meta.grandTotalCents;
     return {
       kind: "quotation",
       id: row.id,
@@ -132,17 +135,19 @@ function parseHit(row: RpcRow): SearchHit | null {
       title: row.title,
       clientName: asString(meta.clientName, row.subtitle ?? ""),
       snippet,
-      grandTotalCents: asNumber(meta.grandTotalCents, 0),
+      grandTotalCents: hidePrices || rawTotal == null ? null : asNumber(rawTotal, 0),
       currency: asString(meta.currency, "USD"),
       projectId: asNullableString(meta.projectId),
       chatId: asNullableString(meta.chatId),
-      pdfPath: asNullableString(meta.pdfPath),
+      pdfPath: hidePrices ? null : asNullableString(meta.pdfPath),
       updatedAt,
       rank,
     };
   }
 
   if (row.kind === "material") {
+    const hidePrices = isPriceHidden();
+    const rawPrice = meta.priceCents;
     return {
       kind: "material",
       id: row.id,
@@ -150,7 +155,7 @@ function parseHit(row: RpcRow): SearchHit | null {
       title: row.title,
       subtitle: row.subtitle ?? "",
       unit: asString(meta.unit),
-      priceCents: asNumber(meta.priceCents, 0),
+      priceCents: hidePrices || rawPrice == null ? null : asNumber(rawPrice, 0),
       group: asNullableString(meta.group),
       updatedAt,
       rank,
@@ -172,6 +177,7 @@ export async function searchStudio(options: {
     p_scope: options.scope,
     p_client: options.client?.trim() || null,
     p_limit: options.limit ?? 30,
+    p_mask_prices: isPriceHidden(),
   });
   if (error) throw new Error(error.message);
   if (!Array.isArray(data)) return [];
@@ -182,6 +188,7 @@ export async function searchStudio(options: {
 }
 
 export async function resolveQuotationPdfUrl(pdfPath: string): Promise<string | null> {
+  if (isPriceHidden()) return null;
   const supabase = createClient();
   const { data, error } = await supabase.storage.from("studio-quotations").createSignedUrl(pdfPath, 60 * 60);
   if (error || !data?.signedUrl) return null;

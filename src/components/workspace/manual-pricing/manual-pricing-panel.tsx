@@ -4,6 +4,9 @@ import {
   ArrowRight,
   Box,
   Calculator,
+  Check,
+  CheckCircle2,
+  FileText,
   Frame,
   LayoutGrid,
   Minus,
@@ -31,7 +34,12 @@ import {
   STAND_PRESETS,
 } from "@/lib/manual-pricing/presets";
 import {
+  ALL_CHECKLIST_STEPS,
+  CHECKLIST_STEP_LABEL,
+  ITEM_CHECKLIST_STEPS,
+  checklistProgress,
   readManualConfig,
+  type ChecklistStepId,
   type ManualItemConfig,
   type ManualQuoteConfig,
   type StandPresetId,
@@ -51,22 +59,44 @@ const PRESET_ICON: Record<StandPresetId, LucideIcon> = {
   custom: SlidersHorizontal,
 };
 
+const SHORT_STEP_LABEL: Record<ChecklistStepId, string> = {
+  basics: "Material",
+  sides: "Sides",
+  back: "Back",
+  header: "Header",
+  shelves: "Shelves",
+  hooks: "Hooks",
+  base_storage: "Base & Rail",
+  lighting_extras: "Extras",
+  delivery_labor: "Delivery",
+};
+
+function scrollStepIntoView(stepId: ChecklistStepId) {
+  requestAnimationFrame(() => {
+    const el = window.document.getElementById(`manual-step-${stepId}`);
+    el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+}
+
 export function ManualPricingPanel({
   document,
   costing,
   priceBook,
   onCommit,
   onStartPricing,
+  onOpenQuote,
 }: {
   document: DesignDocument;
   costing: Costing;
   priceBook: PriceBook;
   onCommit: (nextDocument: DesignDocument, nextCosting: Costing) => void;
   onStartPricing: (title: string) => void;
+  onOpenQuote?: () => void;
 }) {
   const config = useMemo(() => readManualConfig(costing.manual), [costing.manual]);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [addingItem, setAddingItem] = useState(false);
+  const [openStep, setOpenStep] = useState<ChecklistStepId | null>("basics");
 
   const activeItem = useMemo(() => {
     if (!config || config.items.length === 0) return null;
@@ -83,6 +113,22 @@ export function ManualPricingPanel({
     [activeItem],
   );
 
+  const progress = useMemo(
+    () => (config && activeItem ? checklistProgress(config, activeItem) : null),
+    [config, activeItem],
+  );
+
+  const firstPendingOtherItem = useMemo(() => {
+    if (!config || !activeItem) return null;
+    return (
+      config.items.find(
+        (item) =>
+          item.id !== activeItem.id &&
+          ITEM_CHECKLIST_STEPS.some((step) => !item.answeredSteps.includes(step)),
+      ) ?? null
+    );
+  }, [config, activeItem]);
+
   function applyConfig(nextConfig: ManualQuoteConfig, startTitle?: string) {
     const compiled = compileManualQuote(nextConfig, priceBook, document, costing);
     onCommit(compiled.document, compiled.costing);
@@ -93,6 +139,7 @@ export function ManualPricingPanel({
     const fresh = createManualQuote(preset);
     setSelectedItemId(fresh.items[0].id);
     setAddingItem(false);
+    setOpenStep("basics");
     applyConfig(fresh, fresh.items[0].name);
   }
 
@@ -102,6 +149,7 @@ export function ManualPricingPanel({
     const next: ManualQuoteConfig = { ...config, items: [...config.items, added] };
     setSelectedItemId(added.id);
     setAddingItem(false);
+    setOpenStep("basics");
     applyConfig(next);
   }
 
@@ -126,6 +174,43 @@ export function ManualPricingPanel({
     applyConfig({ ...config, ...patch });
   }
 
+  function confirmStep(stepId: ChecklistStepId) {
+    if (!config || !activeItem) return;
+
+    const nextConfig: ManualQuoteConfig =
+      stepId === "delivery_labor"
+        ? { ...config, deliveryConfirmed: true }
+        : {
+            ...config,
+            items: config.items.map((item) => {
+              if (item.id !== activeItem.id) return item;
+              if (item.answeredSteps.includes(stepId)) return item;
+              return { ...item, answeredSteps: [...item.answeredSteps, stepId] };
+            }),
+          };
+
+    applyConfig(nextConfig);
+
+    // Advance cleanly to the next unanswered step (preferring after current index)
+    const updatedItem = nextConfig.items.find((i) => i.id === activeItem.id) ?? activeItem;
+    const nextProgress = checklistProgress(nextConfig, updatedItem);
+    const currentIndex = ALL_CHECKLIST_STEPS.indexOf(stepId);
+    const afterCurrent = nextProgress.steps.slice(currentIndex + 1).find((s) => !s.done);
+    const target = afterCurrent?.id ?? nextProgress.nextPending;
+
+    if (target) {
+      setOpenStep(target);
+      scrollStepIntoView(target);
+    } else {
+      setOpenStep(null);
+    }
+  }
+
+  function jumpToStep(stepId: ChecklistStepId) {
+    setOpenStep(stepId);
+    scrollStepIntoView(stepId);
+  }
+
   function resetManual() {
     if (!window.confirm("Clear the manual builder selections on this job? Any custom items you added in Price will stay.")) return;
     let cleared = replaceCutExtras(costing, []);
@@ -133,11 +218,12 @@ export function ManualPricingPanel({
     cleared = { ...cleared, manual: undefined };
     setSelectedItemId(null);
     setAddingItem(false);
+    setOpenStep("basics");
     onCommit({ ...document, groups: {} }, cleared);
   }
 
   /* --- Welcome / Start screen -------------------------------------------------------------- */
-  if (!config || !activeItem || !preview) {
+  if (!config || !activeItem || !preview || !progress) {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-bg px-4 py-6 sm:px-6">
         <div className="mx-auto w-full max-w-xl animate-rise">
@@ -149,7 +235,7 @@ export function ManualPricingPanel({
               <div className="min-w-0 flex-1">
                 <h1 className="text-[17px] font-semibold tracking-tight text-ink">Manual stand pricing</h1>
                 <p className="mt-1 text-xs leading-5 text-muted">
-                  Build a quote by clicking what you need — wooden MDF stands, shelves, hooks, 3D letters, printing, lighting, and delivery. Boards, paint, and totals update live on the right.
+                  Step-by-step clickable pricing checklist — pick materials, sides, header, 3D letters, printing, shelves, hooks, footrails, lighting, and delivery so nothing is ever missed.
                 </p>
               </div>
             </div>
@@ -203,15 +289,19 @@ export function ManualPricingPanel({
     );
   }
 
-  /* --- Active clickable builder ------------------------------------------------------------ */
+  const pct = Math.round((progress.doneCount / progress.totalCount) * 100);
+  const remainingSteps = progress.totalCount - progress.doneCount;
+
+  /* --- Active clickable guided builder ----------------------------------------------------- */
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-bg">
-      {/* Sticky item switcher + title + qty bar */}
+      {/* Sticky item switcher + title + qty + checklist progress bar */}
       <div className="shrink-0 space-y-2.5 border-b border-line bg-panel px-3.5 py-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {config.items.map((item, index) => {
             const active = item.id === activeItem.id;
             const code = sectionCode(index);
+            const itemComplete = ITEM_CHECKLIST_STEPS.every((s) => item.answeredSteps.includes(s));
             return (
               <button
                 key={item.id}
@@ -219,8 +309,10 @@ export function ManualPricingPanel({
                 onClick={() => {
                   setSelectedItemId(item.id);
                   setAddingItem(false);
+                  const nextForItem = checklistProgress(config, item).nextPending;
+                  setOpenStep(nextForItem ?? "basics");
                 }}
-                className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex max-w-[185px] items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
                   active
                     ? "border-accent bg-accent-soft text-accent shadow-soft"
                     : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
@@ -229,6 +321,10 @@ export function ManualPricingPanel({
                 <span className="font-mono text-[10.5px] font-bold">{code}</span>
                 <span className="truncate">{item.name}</span>
                 {item.quantity > 1 ? <span className="font-mono text-[10px] opacity-80">×{item.quantity}</span> : null}
+                <span
+                  title={itemComplete ? "All item steps confirmed" : "Pending checklist steps"}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${itemComplete ? "bg-success" : "bg-warn"}`}
+                />
               </button>
             );
           })}
@@ -329,6 +425,52 @@ export function ManualPricingPanel({
             </button>
           ) : null}
         </div>
+
+        {/* Guided Checklist Progress Bar + Clickable Step Pills */}
+        <div className="space-y-1.5 pt-0.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-muted">
+              Checklist progress
+            </span>
+            <span className={`font-mono font-semibold ${progress.doneCount === progress.totalCount ? "text-success" : "text-ink"}`}>
+              {progress.doneCount} / {progress.totalCount} confirmed
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-raised">
+            <div
+              style={{ width: `${pct}%` }}
+              className={`h-full rounded-full transition-all duration-300 ${
+                progress.doneCount === progress.totalCount ? "bg-success" : "bg-accent"
+              }`}
+            />
+          </div>
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {progress.steps.map((step, index) => {
+              const isOpen = openStep === step.id;
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  onClick={() => jumpToStep(step.id)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors ${
+                    isOpen
+                      ? "border-accent bg-accent text-on-accent"
+                      : step.done
+                        ? "border-success/30 bg-success-soft/75 text-success hover:bg-success-soft"
+                        : "border-line bg-bg text-muted hover:border-line-strong hover:text-ink"
+                  }`}
+                >
+                  {step.done ? (
+                    <Check size={9.5} strokeWidth={2.8} aria-hidden="true" />
+                  ) : (
+                    <span className="font-mono text-[9.5px] opacity-75">{index + 1}</span>
+                  )}
+                  <span>{SHORT_STEP_LABEL[step.id]}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* Scrollable clickable configuration cards */}
@@ -349,6 +491,9 @@ export function ManualPricingPanel({
           config={config}
           priceBook={priceBook}
           suggestedLabor={preview.suggestedLabor}
+          openStep={openStep}
+          onOpenStep={setOpenStep}
+          onConfirmStep={confirmStep}
           onItemChange={updateActiveItem}
           onConfigChange={updateConfig}
         />
@@ -361,6 +506,72 @@ export function ManualPricingPanel({
           priceBook={priceBook}
           onChange={updateActiveItem}
         />
+      </div>
+
+      {/* Sticky Quote Readiness Footer — ensures every step is answered before generating quote */}
+      <div className="shrink-0 border-t border-line bg-panel px-3.5 py-2.5">
+        {progress.allItemsDone ? (
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="flex min-w-0 items-center gap-2 text-success">
+              <CheckCircle2 size={16} strokeWidth={2.3} className="shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="truncate text-xs font-semibold text-ink">All steps confirmed</p>
+                <p className="truncate text-[10.5px] text-muted">Quote is ready to review &amp; export</p>
+              </div>
+            </div>
+            {onOpenQuote ? (
+              <button
+                type="button"
+                onClick={onOpenQuote}
+                className="btn btn-primary shrink-0 px-3.5 py-2 text-xs shadow-soft"
+              >
+                <FileText size={13.5} strokeWidth={2.2} aria-hidden="true" />
+                <span>Open Quotation</span>
+                <ArrowRight size={13} strokeWidth={2.3} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : progress.nextPending ? (
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold text-ink">
+                {remainingSteps} {remainingSteps === 1 ? "step" : "steps"} left to confirm
+              </p>
+              <p className="truncate text-[10.5px] text-muted">
+                Confirm every section to unlock final quotation
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => jumpToStep(progress.nextPending!)}
+              className="btn btn-primary shrink-0 px-3 py-2 text-xs shadow-soft"
+            >
+              <span>Next: {CHECKLIST_STEP_LABEL[progress.nextPending]}</span>
+              <ArrowRight size={13} strokeWidth={2.3} aria-hidden="true" />
+            </button>
+          </div>
+        ) : firstPendingOtherItem ? (
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold text-ink">This item is done</p>
+              <p className="truncate text-[10.5px] text-muted">
+                Confirm remaining steps on {firstPendingOtherItem.name}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedItemId(firstPendingOtherItem.id);
+                const nextStep = checklistProgress(config, firstPendingOtherItem).nextPending;
+                setOpenStep(nextStep ?? "basics");
+              }}
+              className="btn btn-primary shrink-0 px-3 py-2 text-xs shadow-soft"
+            >
+              <span>Finish {firstPendingOtherItem.name}</span>
+              <ArrowRight size={13} strokeWidth={2.3} aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -2,7 +2,8 @@
 
 import { SlidersHorizontal, Truck, Undo2 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
-import { formatCents } from "@/lib/format";
+import { formatPrice, PRICE_DASH } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { getActiveProjectId } from "@/lib/studio/cloud";
 import { getCosting, setCosting } from "@/lib/studio/costing";
 import { listQuotes, QUOTE_STATUSES, setQuoteStatus, subscribeQuotes, type IssuedQuote } from "@/lib/studio/quotes";
@@ -51,7 +52,7 @@ function PriceInput({ label, cents, onCommit }: { label: string; cents: number; 
   );
 }
 
-function Row({ rows, index }: { rows: QuoteSection[]; index: number }) {
+function Row({ rows, index, canReadPrices }: { rows: QuoteSection[]; index: number; canReadPrices: boolean }) {
   const row = rows[index];
   const mark = sectionMark(rows, index);
   const name = mark ? `Item ${mark}` : row.title;
@@ -92,7 +93,7 @@ function Row({ rows, index }: { rows: QuoteSection[]; index: number }) {
         onKeyDown={blurOnEnter}
         className="-ml-1 min-w-0 flex-1 truncate rounded-lg border border-transparent bg-transparent px-2 py-1 text-[13.5px] font-medium text-ink transition-colors outline-none hover:border-line hover:bg-raised/40 focus:border-accent-line focus:bg-panel"
       />
-      {row.sellEdited ? (
+      {canReadPrices && row.sellEdited ? (
         <button
           type="button"
           onClick={() => save({ sellEdited: false })}
@@ -103,7 +104,13 @@ function Row({ rows, index }: { rows: QuoteSection[]; index: number }) {
           <Undo2 size={13} strokeWidth={2.25} aria-hidden="true" />
         </button>
       ) : null}
-      <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
+      {canReadPrices ? (
+        <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
+      ) : (
+        <span className="w-28 shrink-0 py-1.5 pr-2.5 text-right font-mono text-[13.5px] font-semibold text-muted tabular-nums">
+          {PRICE_DASH}
+        </span>
+      )}
     </li>
   );
 }
@@ -123,6 +130,7 @@ export function QuoteSections({
   quote: QuoteMeta;
   jobTitle: string;
 }) {
+  const canReadPrices = useCanReadPrices();
   const [issued, setIssued] = useState<IssuedQuote[]>([]);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const projectId = getActiveProjectId();
@@ -210,7 +218,7 @@ export function QuoteSections({
       {rows.length > 0 ? (
         <ul className="mt-2.5 divide-y divide-line/80">
           {rows.map((row, index) => (
-            <Row key={row.id} rows={rows} index={index} />
+            <Row key={row.id} rows={rows} index={index} canReadPrices={canReadPrices} />
           ))}
         </ul>
       ) : (
@@ -228,19 +236,25 @@ export function QuoteSections({
                   {item.ref}
                   {item.revision > 1 ? ` rev ${item.revision}` : ""}
                 </span>
-                <span className="font-mono text-muted tabular-nums">{formatCents(item.grand_total_cents)}</span>
-                <select
-                  aria-label={`Status of ${item.ref}`}
-                  value={item.status}
-                  onChange={(event) => void changeStatus(item.id, event.target.value)}
-                  className="ml-auto rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-ink capitalize outline-none focus:border-accent-line"
-                >
-                  {QUOTE_STATUSES.map((status) => (
-                    <option key={status} value={status}>
-                      {status}
-                    </option>
-                  ))}
-                </select>
+                <span className="font-mono text-muted tabular-nums">{formatPrice(item.grand_total_cents, canReadPrices)}</span>
+                {canReadPrices ? (
+                  <select
+                    aria-label={`Status of ${item.ref}`}
+                    value={item.status}
+                    onChange={(event) => void changeStatus(item.id, event.target.value)}
+                    className="ml-auto rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-ink capitalize outline-none focus:border-accent-line"
+                  >
+                    {QUOTE_STATUSES.map((status) => (
+                      <option key={status} value={status}>
+                        {status}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="ml-auto rounded-lg border border-line bg-raised px-2 py-0.5 text-[11px] font-medium text-muted capitalize">
+                    {item.status}
+                  </span>
+                )}
               </li>
             ))}
           </ul>

@@ -13,6 +13,17 @@ export async function GET(request: Request) {
   if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
   const projectId = new URL(request.url).searchParams.get("projectId");
   if (!projectId) return Response.json({ error: "Choose a job first." }, { status: 400 });
+  const rpc = await gate.supabase.rpc("studio_list_quotations", {
+    p_project_id: projectId,
+    p_client_name: null,
+    p_mask_prices: !gate.canReadPrices,
+  });
+  if (!rpc.error && Array.isArray(rpc.data)) {
+    return Response.json({ quotes: rpc.data });
+  }
+  if (!gate.canReadPrices) {
+    return Response.json({ quotes: [] });
+  }
   const { data, error } = await gate.supabase
     .from("studio_quotations")
     .select("id, ref, revision, status, title, grand_total_cents, issued_at")
@@ -25,6 +36,7 @@ export async function GET(request: Request) {
 export async function PATCH(request: Request) {
   const gate = await requireStudio();
   if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
+  if (!gate.canReadPrices) return Response.json({ error: "Only admins and managers can update quotations." }, { status: 403 });
   const body = (await request.json()) as { id?: string; status?: string };
   if (!body.id || !body.status || !STATUSES.has(body.status)) {
     return Response.json({ error: "Choose a status." }, { status: 400 });
@@ -37,6 +49,7 @@ export async function PATCH(request: Request) {
 export async function POST(request: Request) {
   const gate = await requireStudio();
   if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
+  if (!gate.canReadPrices) return Response.json({ error: "Only admins and managers can issue quotation PDFs." }, { status: 403 });
   const body = (await request.json()) as {
     document?: unknown;
     marginPercent?: number;

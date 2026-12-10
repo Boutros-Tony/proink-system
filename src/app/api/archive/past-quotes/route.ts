@@ -3,7 +3,9 @@ import { listPastQuotes, pastQuotesAvailable } from "@/lib/archive/past-quotes";
 import { requireStudio } from "@/lib/studio/server-data";
 
 export async function GET() {
-  if (!(await requireStudio())) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const gate = await requireStudio();
+  if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
+  if (!gate.canReadPrices) return Response.json({ error: "Price access required." }, { status: 403 });
   if (!pastQuotesAvailable()) return Response.json({ quotes: null, showFiles: false });
   return Response.json({ quotes: listPastQuotes(), showFiles: jobFilesAvailable() });
 }

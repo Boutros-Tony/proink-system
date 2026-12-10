@@ -3,7 +3,7 @@ import type { DesignDocument } from "@/lib/systems/modular/schema";
 import { getActiveProjectId } from "@/lib/studio/cloud";
 
 /** A quotation that was downloaded for the client. Each download is numbered and kept. */
-export type IssuedQuote = { id: string; ref: string; revision: number; status: string; title: string; grand_total_cents: number };
+export type IssuedQuote = { id: string; ref: string; revision: number; status: string; title: string; grand_total_cents: number | null };
 
 export const QUOTE_STATUSES = ["draft", "sent", "won", "lost", "cancelled"] as const;
 

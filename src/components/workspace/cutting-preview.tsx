@@ -2,7 +2,8 @@
 
 import { Download, Scissors } from "lucide-react";
 import { PreviewBar } from "@/components/workspace/preview";
-import { formatCents } from "@/lib/format";
+import { formatPrice } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { cuttingPlanSvg } from "@/lib/production/cutting-svg";
 import { formatBoardSize, labelPoint, shapeOnBoard, tallyText, type CutBoard, type CuttingPlan, type PlacedPiece } from "@/lib/production/cutting";
 
@@ -22,6 +23,7 @@ export function CuttingPreview({
   onOpenModel?: () => void;
   onClose?: () => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const boards = plan.groups.reduce((sum, group) => sum + group.boards.length, 0);
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
@@ -85,7 +87,7 @@ export function CuttingPreview({
                   <p className="mt-1 font-mono text-xs text-muted">
                     {group.tally
                       .filter((line) => line.count > 0)
-                      .map((line) => `${line.count} × ${line.name}${line.totalCents === null ? "" : ` · ${formatCents(line.totalCents)}`}`)
+                      .map((line) => `${line.count} × ${line.name}${line.totalCents === null ? "" : ` · ${formatPrice(line.totalCents, canReadPrices)}`}`)
                       .join(" · ")}
                   </p>
                 ) : null}

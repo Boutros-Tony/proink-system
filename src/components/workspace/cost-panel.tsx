@@ -35,10 +35,12 @@ import { createPortal } from "react-dom";
 import { BrandMark } from "@/components/workspace/brand";
 import { QuoteSections } from "@/components/workspace/quote-sections";
 import { dataRefs, type DataRef } from "@/lib/ai/cost-review";
-import { formatCents, formatQuantity } from "@/lib/format";
+import { formatQuantity } from "@/lib/format";
 import { organizeWorkshopCosts } from "@/lib/studio/cost-tiers";
 import { getCosting, setCosting } from "@/lib/studio/costing";
+import { formatPrice, PRICE_DASH } from "@/lib/studio/permissions";
 import { setPriceBook } from "@/lib/studio/price-book";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { seedCatalog } from "@/lib/systems/catalog";
 import {
   extraKey,
@@ -162,6 +164,7 @@ function QuantityAndPrice({
   quantity,
   unit,
   unitCents,
+  canReadPrices,
   onQuantity,
   onPrice,
 }: {
@@ -169,6 +172,7 @@ function QuantityAndPrice({
   quantity: number;
   unit: string;
   unitCents: number;
+  canReadPrices: boolean;
   onQuantity: (value: number) => void;
   onPrice: (cents: number) => void;
 }) {
@@ -178,7 +182,14 @@ function QuantityAndPrice({
         <Cell label={`${name}, quantity`} value={quantity} onCommit={onQuantity} suffix={unitLabel(unit)} />
       </Field>
       <Field label={`Unit price (${unitLabel(unit)})`}>
-        <Cell label={`${name}, price per ${unitLabel(unit)}`} value={unitCents / 100} prefix="$" onCommit={(value) => onPrice(Math.round(value * 100))} />
+        {canReadPrices ? (
+          <Cell label={`${name}, price per ${unitLabel(unit)}`} value={unitCents / 100} prefix="$" onCommit={(value) => onPrice(Math.round(value * 100))} />
+        ) : (
+          <div className="field flex items-center justify-between bg-raised/50 py-2 font-mono text-[13px] text-muted">
+            <span>{PRICE_DASH}</span>
+            <span className="text-[10.5px] font-sans text-subtle">Hidden</span>
+          </div>
+        )}
       </Field>
     </div>
   );
@@ -199,11 +210,11 @@ function extraTag(line: Pick<ExtraLine, "source" | "unitCents" | "reason">): Tag
   return null;
 }
 
-function Meta({ quantity, unit, unitCents, tags }: { quantity: number; unit: string; unitCents: number; tags: Tag[] }) {
+function Meta({ quantity, unit, unitCents, tags, canReadPrices }: { quantity: number; unit: string; unitCents: number; tags: Tag[]; canReadPrices: boolean }) {
   return (
     <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] leading-4 text-muted">
       <span className="font-mono text-muted">
-        {formatQuantity(quantity)} {unitLabel(unit)} × {formatCents(unitCents)}
+        {formatQuantity(quantity)} {unitLabel(unit)} × {formatPrice(unitCents, canReadPrices)}
       </span>
       {tags.map((tag) => (
         <span key={tag.text} className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium ${TAG_TONE[tag.tone]}`}>
@@ -268,6 +279,7 @@ function AddItemPicker({
   onSelect: (ref: string) => void;
   onAddCustom: (name?: string) => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [bucket, setBucket] = useState<RefBucket>("all");
@@ -457,7 +469,7 @@ function AddItemPicker({
                           {item.name}
                         </span>
                         <span className="shrink-0 font-mono text-[11px] text-muted tabular-nums">
-                          {formatCents(item.unitCents)}
+                          {formatPrice(item.unitCents, canReadPrices)}
                           <span className="text-subtle">/{unitLabel(item.unit)}</span>
                         </span>
                       </button>
@@ -514,6 +526,7 @@ export function CostPanel({
   onDownload: () => void;
   downloading: boolean;
 }) {
+  const canReadPrices = useCanReadPrices();
   // One row is open for editing at a time.
   const [open, setOpen] = useState<string | null>(null);
   // Workshop cost category boxes start collapsed by default so the summary scans cleanly.
@@ -680,11 +693,11 @@ export function CostPanel({
               <p className="text-[11px] font-medium tracking-wide text-muted uppercase">Client price</p>
               <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
                 <p className="font-mono text-[30px] leading-none font-semibold tracking-tight text-brand-navy tabular-nums">
-                  {formatCents(clientCents)}
+                  {formatPrice(clientCents, canReadPrices)}
                 </p>
                 {costing.quote.vatPercent > 0 ? (
                   <span className="font-mono text-xs font-medium text-muted tabular-nums">
-                    +{costing.quote.vatPercent}% VAT ({formatCents(totals.grandTotalCents)})
+                    +{costing.quote.vatPercent}% VAT ({formatPrice(totals.grandTotalCents, canReadPrices)})
                   </span>
                 ) : null}
               </div>
@@ -694,37 +707,46 @@ export function CostPanel({
                 <Eye size={13.5} strokeWidth={2.1} aria-hidden="true" />
                 Preview
               </button>
-              <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-primary h-8.5 px-3.5 text-xs">
-                {downloading ? <BrandMark size={14} spinning onAccent /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
-                {downloading ? "Preparing…" : "PDF"}
-              </button>
+              {canReadPrices ? (
+                <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-primary h-8.5 px-3.5 text-xs">
+                  {downloading ? <BrandMark size={14} spinning onAccent /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
+                  {downloading ? "Preparing…" : "PDF"}
+                </button>
+              ) : null}
             </div>
           </div>
 
           <div className="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line/70 pt-3 text-xs">
             <div className="flex items-baseline gap-1.5">
               <span className="text-muted">Cost</span>
-              <span className="font-mono text-[13px] font-semibold text-ink tabular-nums">{formatCents(costed.subtotalCents)}</span>
+              <span className="font-mono text-[13px] font-semibold text-ink tabular-nums">{formatPrice(costed.subtotalCents, canReadPrices)}</span>
             </div>
             <span aria-hidden="true" className="h-3.5 w-px bg-line" />
-            <label className="flex items-center gap-1.5" title="Margin added on top of workshop cost">
-              <span className="text-muted">Margin</span>
-              <span className="inline-flex items-center rounded-md border border-line bg-raised/50 px-1.5 py-0.5 focus-within:border-accent focus-within:bg-panel">
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={marginPercent}
-                  onChange={(event) => onMargin(Number(event.target.value))}
-                  aria-label="Margin percent"
-                  className="w-9 bg-transparent text-right font-mono text-[12.5px] font-semibold text-ink outline-none"
-                />
-                <span className="ml-0.5 text-[11px] font-medium text-muted">%</span>
-              </span>
-              <span className="font-mono text-[12.5px] font-medium text-accent tabular-nums">
-                {marginCents >= 0 ? "+" : ""}{formatCents(marginCents)}
-              </span>
-            </label>
+            {canReadPrices ? (
+              <label className="flex items-center gap-1.5" title="Margin added on top of workshop cost">
+                <span className="text-muted">Margin</span>
+                <span className="inline-flex items-center rounded-md border border-line bg-raised/50 px-1.5 py-0.5 focus-within:border-accent focus-within:bg-panel">
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={marginPercent}
+                    onChange={(event) => onMargin(Number(event.target.value))}
+                    aria-label="Margin percent"
+                    className="w-9 bg-transparent text-right font-mono text-[12.5px] font-semibold text-ink outline-none"
+                  />
+                  <span className="ml-0.5 text-[11px] font-medium text-muted">%</span>
+                </span>
+                <span className="font-mono text-[12.5px] font-medium text-accent tabular-nums">
+                  {marginCents >= 0 ? "+" : ""}{formatPrice(marginCents, canReadPrices)}
+                </span>
+              </label>
+            ) : (
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-muted">Margin</span>
+                <span className="font-mono text-[13px] font-semibold text-muted tabular-nums">{PRICE_DASH}</span>
+              </div>
+            )}
           </div>
         </header>
 
@@ -827,10 +849,10 @@ export function CostPanel({
                         </span>
                       </div>
                       <div className="flex items-baseline gap-2 font-mono text-[12px] tabular-nums">
-                        {tier.sharePercent > 0 ? (
+                        {canReadPrices && tier.sharePercent > 0 ? (
                           <span className="text-[11px] text-subtle">{tier.sharePercent}%</span>
                         ) : null}
-                        <span className="font-semibold text-ink">{formatCents(tier.totalCents)}</span>
+                        <span className="font-semibold text-ink">{formatPrice(tier.totalCents, canReadPrices)}</span>
                       </div>
                     </div>
 
@@ -877,17 +899,17 @@ export function CostPanel({
                                   >
                                     {QUOTE_GROUP_LABEL[group]}
                                   </span>
-                                  {missingPriceCount > 0 ? (
+                                  {canReadPrices && missingPriceCount > 0 ? (
                                     <span className="shrink-0 rounded-full bg-danger-soft px-1.5 py-0.5 text-[10px] leading-none font-medium text-danger">
                                       Set price
                                     </span>
-                                  ) : estimateCount > 0 ? (
+                                  ) : canReadPrices && estimateCount > 0 ? (
                                     <span className="shrink-0 rounded-full bg-warn-soft px-1.5 py-0.5 text-[10px] leading-none font-medium text-warn">
                                       Estimate
                                     </span>
                                   ) : null}
                                 </span>
-                                {!allExcluded && sharePercent > 0 ? (
+                                {canReadPrices && !allExcluded && sharePercent > 0 ? (
                                   <span className="hidden items-center gap-1.5 sm:inline-flex" title={`${sharePercent}% of workshop cost`}>
                                     <span className="h-1 w-9 overflow-hidden rounded-full bg-raised" aria-hidden="true">
                                       <span
@@ -903,7 +925,7 @@ export function CostPanel({
                                     allExcluded ? "text-subtle line-through" : "text-ink"
                                   }`}
                                 >
-                                  {formatCents(totalCents)}
+                                  {formatPrice(totalCents, canReadPrices)}
                                 </span>
                               </button>
                               {allExcluded ? (
@@ -936,8 +958,8 @@ export function CostPanel({
                                   const editing = open === line.key;
                                   const tags: Tag[] = [];
                                   if (line.excluded) tags.push({ text: "Hidden", tone: "plain" });
-                                  if (line.priceEdited || line.quantityEdited) tags.push({ text: "Edited", tone: "accent" });
-                                  const tag = extra ? extraTag(extra) : null;
+                                  if ((canReadPrices && line.priceEdited) || line.quantityEdited) tags.push({ text: "Edited", tone: "accent" });
+                                  const tag = canReadPrices && extra ? extraTag(extra) : null;
                                   if (tag) tags.push(tag);
                                   return (
                                     <li
@@ -956,10 +978,10 @@ export function CostPanel({
                                             <span className={`block text-[13px] leading-5 font-medium ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>
                                               {line.description}
                                             </span>
-                                            <Meta quantity={line.quantity} unit={line.unit} unitCents={line.unitCostCents} tags={tags} />
+                                            <Meta quantity={line.quantity} unit={line.unit} unitCents={line.unitCostCents} tags={tags} canReadPrices={canReadPrices} />
                                           </span>
                                           <span className={`shrink-0 pt-0.5 font-mono text-[13px] font-semibold tabular-nums ${line.excluded ? "text-subtle line-through" : "text-ink"}`}>
-                                            {formatCents(line.totalCents)}
+                                            {formatPrice(line.totalCents, canReadPrices)}
                                           </span>
                                         </button>
                                         {extra ? (
@@ -1000,11 +1022,12 @@ export function CostPanel({
                                             quantity={line.quantity}
                                             unit={line.unit}
                                             unitCents={line.unitCostCents}
+                                            canReadPrices={canReadPrices}
                                             onQuantity={(quantity) => (extra ? updateExtra(extra.id, { quantity }) : editLine(line, { quantity }))}
                                             onPrice={(unitCents) => (extra ? updateExtra(extra.id, { unitCents }) : editLine(line, { unitCents }))}
                                           />
                                           <div className="flex flex-wrap items-center gap-1.5">
-                                            {line.priceEdited || line.quantityEdited ? (
+                                            {(canReadPrices && line.priceEdited) || line.quantityEdited ? (
                                               <ActionButton
                                                 icon={<Undo2 size={12.5} strokeWidth={2} aria-hidden="true" />}
                                                 label="Reset"
@@ -1018,7 +1041,7 @@ export function CostPanel({
                                                 onClick={() => editLine(line, { excluded: !line.excluded })}
                                               />
                                             ) : null}
-                                            {extra && extra.source !== "data" ? (
+                                            {canReadPrices && extra && extra.source !== "data" ? (
                                               <ActionButton
                                                 icon={<BookmarkPlus size={12.5} strokeWidth={2} aria-hidden="true" />}
                                                 label="Save price"
@@ -1052,7 +1075,7 @@ export function CostPanel({
                 );
               })}
 
-              {reviewItems.length > 0 ? (
+              {canReadPrices && reviewItems.length > 0 ? (
                 <div className="overflow-hidden rounded-xl border border-line bg-panel">
                   <div className="flex items-center justify-between gap-2 border-b border-line bg-warn-soft/55 px-3.5 py-2">
                     <div className="flex items-center gap-1.5">
@@ -1067,7 +1090,7 @@ export function CostPanel({
                       </span>
                     </div>
                     <span className="font-mono text-[12px] font-semibold text-ink tabular-nums">
-                      {formatCents(reviewItems.reduce((sum, item) => sum + item.line.totalCents, 0))}
+                      {formatPrice(reviewItems.reduce((sum, item) => sum + item.line.totalCents, 0), canReadPrices)}
                     </span>
                   </div>
                   <div className="divide-y divide-line/65">
@@ -1089,7 +1112,7 @@ export function CostPanel({
                             </span>
                           ) : (
                             <span className="font-mono text-[12.5px] font-semibold text-ink tabular-nums">
-                              {formatCents(line.totalCents)}
+                              {formatPrice(line.totalCents, canReadPrices)}
                             </span>
                           )}
                           <ChevronRight size={13} strokeWidth={2.1} className="text-subtle" aria-hidden="true" />
@@ -1108,6 +1131,7 @@ export function CostPanel({
         <DeleteGroupDialog
           label={QUOTE_GROUP_LABEL[pendingDeleteGroup.group]}
           totalCents={pendingDeleteGroup.lines.reduce((sum, line) => sum + (line.excluded ? 0 : line.totalCents), 0)}
+          canReadPrices={canReadPrices}
           onCancel={() => setPendingDeleteGroup(null)}
           onConfirm={() => deleteGroup(pendingDeleteGroup.group, pendingDeleteGroup.lines)}
         />
@@ -1120,11 +1144,13 @@ export function CostPanel({
 function DeleteGroupDialog({
   label,
   totalCents,
+  canReadPrices,
   onCancel,
   onConfirm,
 }: {
   label: string;
   totalCents: number;
+  canReadPrices: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -1161,7 +1187,7 @@ function DeleteGroupDialog({
               Delete {label}?
             </h2>
             <p className="mt-1 font-mono text-xs text-muted tabular-nums">
-              {formatCents(totalCents)}
+              {formatPrice(totalCents, canReadPrices)}
             </p>
           </div>
         </div>

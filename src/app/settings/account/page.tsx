@@ -1,13 +1,14 @@
 import { redirect } from "next/navigation";
 import { AccountSettings } from "@/components/settings/account-settings";
-import { createClient } from "@/lib/supabase/server";
+import { requireStudio } from "@/lib/studio/server-data";
 
 export default async function AccountPage() {
-  const supabase = await createClient();
-  const { data } = await supabase.auth.getUser();
+  const gate = await requireStudio();
+  if (!gate) redirect("/login");
+  const { data } = await gate.supabase.auth.getUser();
   if (!data.user) redirect("/login");
 
-  const { data: profile } = await supabase
+  const { data: profile } = await gate.supabase
     .from("studio_profiles")
     .select("full_name, role")
     .eq("id", data.user.id)
@@ -32,7 +33,7 @@ export default async function AccountPage() {
       initialDisplayName={displayName}
       initialEmail={email}
       initialPendingEmail={pendingEmail}
-      role={typeof profile?.role === "string" ? profile.role : null}
+      role={gate.role}
     />
   );
 }

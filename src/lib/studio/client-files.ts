@@ -1,3 +1,4 @@
+import { isPriceHidden } from "@/lib/studio/access";
 import { getPriceBook } from "@/lib/studio/price-book";
 import { createClient } from "@/lib/supabase/client";
 import { seedCatalog } from "@/lib/systems/catalog";
@@ -219,23 +220,24 @@ export async function loadClientFiles(client: {
           .order("created_at", { ascending: false })
       : Promise.resolve({ data: [] as AttachmentRow[], error: null });
 
-  const quotationPromises = [];
-  if (projectIds.length > 0) {
+  const hidePrices = isPriceHidden();
+  const quotationPromises: Array<PromiseLike<{ data: QuotationRow[] | null }>> = [];
+  for (const pid of projectIds) {
     quotationPromises.push(
-      supabase
-        .from("studio_quotations")
-        .select("id, project_id, ref, revision, status, title, grand_total_cents, pdf_path, issued_at")
-        .in("project_id", projectIds)
-        .order("issued_at", { ascending: false }),
+      supabase.rpc("studio_list_quotations", {
+        p_project_id: pid,
+        p_client_name: null,
+        p_mask_prices: hidePrices,
+      }) as PromiseLike<{ data: QuotationRow[] | null }>,
     );
   }
   if (trimmedName) {
     quotationPromises.push(
-      supabase
-        .from("studio_quotations")
-        .select("id, project_id, ref, revision, status, title, grand_total_cents, pdf_path, issued_at")
-        .ilike("client_name", escapeIlike(trimmedName))
-        .order("issued_at", { ascending: false }),
+      supabase.rpc("studio_list_quotations", {
+        p_project_id: null,
+        p_client_name: trimmedName,
+        p_mask_prices: hidePrices,
+      }) as PromiseLike<{ data: QuotationRow[] | null }>,
     );
   }
 
@@ -310,7 +312,7 @@ export async function loadClientFiles(client: {
         kind: "quotation",
         name: row.title?.trim() || `${ref}${revSuffix}.pdf`,
         bucket: "studio-quotations",
-        path: row.pdf_path || null,
+        path: hidePrices ? null : row.pdf_path || null,
         mime: "application/pdf",
         bytes: null,
         projectTitle: project ? resolveProjectTitle(project) : "",
@@ -318,31 +320,33 @@ export async function loadClientFiles(client: {
         quoteRef: ref,
         quoteRevision: rev,
         quoteStatus: row.status || "draft",
-        grandTotalCents: typeof row.grand_total_cents === "number" ? row.grand_total_cents : undefined,
+        grandTotalCents: !hidePrices && typeof row.grand_total_cents === "number" ? row.grand_total_cents : undefined,
       });
     }
   }
 
   // Live priced quotations on the client's projects that haven't been downloaded into studio_quotations yet
-  for (const project of projectMap.values()) {
-    if (issuedProjectIds.has(project.id)) continue;
-    const built = buildDraftQuote(project, trimmedName);
-    if (!built) continue;
-    entries.push({
-      id: `draft-quote:${project.id}`,
-      kind: "quotation",
-      name: built.draft.title,
-      bucket: "studio-quotations",
-      path: null,
-      mime: "application/pdf",
-      bytes: null,
-      projectTitle: resolveProjectTitle(project),
-      date: project.updated_at || "",
-      quoteRef: "Quote",
-      quoteStatus: "draft",
-      grandTotalCents: built.grandTotalCents,
-      draftQuote: built.draft,
-    });
+  if (!hidePrices) {
+    for (const project of projectMap.values()) {
+      if (issuedProjectIds.has(project.id)) continue;
+      const built = buildDraftQuote(project, trimmedName);
+      if (!built) continue;
+      entries.push({
+        id: `draft-quote:${project.id}`,
+        kind: "quotation",
+        name: built.draft.title,
+        bucket: "studio-quotations",
+        path: null,
+        mime: "application/pdf",
+        bytes: null,
+        projectTitle: resolveProjectTitle(project),
+        date: project.updated_at || "",
+        quoteRef: "Quote",
+        quoteStatus: "draft",
+        grandTotalCents: built.grandTotalCents,
+        draftQuote: built.draft,
+      });
+    }
   }
 
   // Sort newest first.

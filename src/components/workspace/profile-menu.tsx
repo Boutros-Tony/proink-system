@@ -4,9 +4,11 @@ import {
   BookOpen,
   Brain,
   ChevronsUpDown,
+  Eye,
   FileClock,
   Gauge,
   LogOut,
+  ShieldCheck,
   SunMoon,
   UserRound,
   Users,
@@ -16,6 +18,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BrandMark } from "@/components/workspace/brand";
+import { switchPreviewAsTeam } from "@/components/workspace/preview-role-banner";
 import type { StudioModalId } from "@/components/workspace/studio-modal";
 import { ThemeToggle } from "@/components/workspace/theme-toggle";
 import { createClient } from "@/lib/supabase/client";
@@ -24,14 +27,17 @@ type NavModalItem = {
   id: StudioModalId;
   label: string;
   Icon: LucideIcon;
+  requiresPriceAccess?: boolean;
+  requiresAdmin?: boolean;
 };
 
 const MENU_LINKS: NavModalItem[] = [
   { id: "account", label: "Account", Icon: UserRound },
+  { id: "team", label: "Team & access", Icon: ShieldCheck, requiresAdmin: true },
   { id: "materials", label: "Price book", Icon: BookOpen },
   { id: "clients", label: "Clients", Icon: Users },
   { id: "lessons", label: "Agent memory", Icon: Brain },
-  { id: "past-quotes", label: "Past quotes", Icon: FileClock },
+  { id: "past-quotes", label: "Past quotes", Icon: FileClock, requiresPriceAccess: true },
   { id: "usage", label: "Usage", Icon: Gauge },
 ];
 
@@ -40,16 +46,25 @@ export function ProfileMenu({
   open: sidebarOpen,
   displayName,
   email,
+  canReadPrices = true,
+  canManageTeam = false,
+  canPreviewAsTeam = false,
+  previewingAsTeam = false,
   onOpenModal,
 }: {
   open: boolean;
   displayName?: string;
   email?: string;
+  canReadPrices?: boolean;
+  canManageTeam?: boolean;
+  canPreviewAsTeam?: boolean;
+  previewingAsTeam?: boolean;
   onOpenModal: (modal: StudioModalId) => void;
 }) {
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [switchingPreview, setSwitchingPreview] = useState(false);
   const [coords, setCoords] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -125,6 +140,23 @@ export function ProfileMenu({
     }
   }
 
+  async function togglePreview() {
+    if (switchingPreview) return;
+    setSwitchingPreview(true);
+    try {
+      setMenuOpen(false);
+      await switchPreviewAsTeam(!previewingAsTeam);
+    } finally {
+      setSwitchingPreview(false);
+    }
+  }
+
+  const visibleLinks = MENU_LINKS.filter((item) => {
+    if (item.requiresAdmin && !canManageTeam) return false;
+    if (item.requiresPriceAccess && !canReadPrices) return false;
+    return true;
+  });
+
   const avatar = (
     <span
       aria-hidden="true"
@@ -199,22 +231,50 @@ export function ProfileMenu({
 
               {/* Page popup triggers */}
               <div className="space-y-0.5">
-                {MENU_LINKS.map(({ id, label: itemLabel, Icon }) => (
+                {visibleLinks.map(({ id, label: itemLabel, Icon }) => {
+                  const shownLabel = id === "materials" && !canReadPrices ? "Materials & rules" : itemLabel;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenModal(id);
+                      }}
+                      className="flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-ink/85 transition-colors hover:bg-raised hover:text-ink"
+                    >
+                      <Icon size={15} strokeWidth={1.9} aria-hidden="true" className="shrink-0 text-muted" />
+                      <span className="truncate">{shownLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {canPreviewAsTeam ? (
+                <>
+                  <div className="my-1 border-t border-line/80" role="separator" />
                   <button
-                    key={id}
                     type="button"
                     role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenModal(id);
-                    }}
-                    className="flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-ink/85 transition-colors hover:bg-raised hover:text-ink"
+                    disabled={switchingPreview}
+                    onClick={() => void togglePreview()}
+                    className={`flex h-8.5 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13px] font-medium transition-colors disabled:opacity-50 ${
+                      previewingAsTeam
+                        ? "bg-warn-soft text-warn hover:bg-warn-soft/80"
+                        : "text-ink/85 hover:bg-raised hover:text-ink"
+                    }`}
                   >
-                    <Icon size={15} strokeWidth={1.9} aria-hidden="true" className="shrink-0 text-muted" />
-                    <span className="truncate">{itemLabel}</span>
+                    <span className="flex items-center gap-2.5">
+                      <Eye size={15} strokeWidth={1.9} aria-hidden="true" className={previewingAsTeam ? "shrink-0 text-warn" : "shrink-0 text-muted"} />
+                      <span className="truncate">{previewingAsTeam ? "Exit Team preview" : "Preview as Team"}</span>
+                    </span>
+                    {previewingAsTeam ? (
+                      <span className="rounded-full bg-warn/15 px-1.5 py-0.5 text-[10px] font-semibold">ON</span>
+                    ) : null}
                   </button>
-                ))}
-              </div>
+                </>
+              ) : null}
 
               <div className="my-1 border-t border-line/80" role="separator" />
 

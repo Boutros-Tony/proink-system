@@ -5,11 +5,13 @@ import { readPriceBook, type PriceBook, type PriceItem } from "@/lib/systems/mat
 import { createEmptyDesign } from "@/lib/systems/modular/patch";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 import { installAssets, localAssets, onAssetSaved, type StudioAsset } from "./assets";
+import { isPriceHidden } from "./access";
 import { clampClientMargin, getClients, replaceClients, subscribeClients, type Client } from "./clients";
 import { getCosting, setCosting, subscribeCosting } from "./costing";
 import { getJob, setJob, subscribeJob, type SourceKind } from "./job";
 import { getBooth, replaceBooth, subscribeBooth } from "./local-booth";
 import { installMeshes, localMeshes, onMeshSaved, type StoredMesh } from "./meshes";
+import { stripCostingPrices, stripDocumentPrices, stripPriceBookPrices } from "./permissions";
 import { getPriceBook, setPriceBook, subscribePriceBook } from "./price-book";
 import { clearSimulation, setSimulation } from "./simulation";
 import { readStoredFileLink } from "./stored-files";
@@ -201,7 +203,7 @@ export function startCloudSync() {
   if (started || typeof window === "undefined") return;
   started = true;
   subscribePriceBook(() => {
-    if (!applying) schedule("book", savePriceBook);
+    if (!applying && !isPriceHidden()) schedule("book", savePriceBook);
   });
   subscribeClients(() => {
     if (!applying) schedule("clients", saveClients);
@@ -296,11 +298,14 @@ async function pruneBlankNewChats(supabase: ReturnType<typeof client>, list: Sav
   if (candidates.length === 0) return list;
   const projectIds = candidates.map((job) => job.projectId);
   const chatIds = candidates.map((job) => job.chatId);
+  const hidePrices = isPriceHidden();
   const [chatsRes, projectsRes, attachmentsRes, quotesRes, correctionsRes] = await Promise.all([
     supabase.from("studio_chats").select("id, messages").in("id", chatIds),
     supabase.from("studio_projects").select("id, costing").in("id", projectIds),
     supabase.from("studio_attachments").select("project_id").in("project_id", projectIds),
-    supabase.from("studio_quotations").select("project_id").in("project_id", projectIds),
+    hidePrices
+      ? Promise.resolve({ data: [] as Array<{ project_id: string }>, error: null })
+      : supabase.from("studio_quotations").select("project_id").in("project_id", projectIds),
     supabase.from("studio_corrections").select("project_id").in("project_id", projectIds),
   ]);
   if (chatsRes.error || projectsRes.error || attachmentsRes.error || quotesRes.error || correctionsRes.error) {
@@ -336,7 +341,8 @@ export async function loadStudio(): Promise<SavedJob[]> {
   // Refresh shop price book and clients in parallel without blocking the chat list (localStorage already provides cached values).
   void loadShop().catch(() => undefined);
 
-  const rpc = await supabase.rpc("studio_list_chats");
+  const hidePrices = isPriceHidden();
+  const rpc = await supabase.rpc("studio_list_chats", { p_mask_prices: hidePrices });
   if (!rpc.error && Array.isArray(rpc.data)) {
     const list: SavedJob[] = (rpc.data as ListChatRpcRow[]).map((row) => ({
       projectId: row.project_id,
@@ -346,7 +352,7 @@ export async function loadStudio(): Promise<SavedJob[]> {
       sourceKind: row.source_kind,
       clientId: row.client_id,
       clientName: row.client_name ?? "",
-      margin: clampClientMargin(row.margin_percent),
+      margin: hidePrices ? 20 : clampClientMargin(row.margin_percent),
       document: createEmptyDesign(),
       costing: readCosting(null),
       messages: [],
@@ -514,10 +520,13 @@ export function showJob(job: SavedJob) {
 
 export async function deleteJob(id: string) {
   const supabase = client();
+  const hidePrices = isPriceHidden();
   // Every simulation is kept under the project's folder, not only the latest one on the project row.
   const [attachments, quotes, project, simulations] = await Promise.all([
     supabase.from("studio_attachments").select("bucket, path").eq("project_id", id),
-    supabase.from("studio_quotations").select("id, pdf_path").eq("project_id", id),
+    hidePrices
+      ? Promise.resolve({ data: [] as Array<{ id: string; pdf_path: string | null }>, error: null })
+      : supabase.from("studio_quotations").select("id, pdf_path").eq("project_id", id),
     supabase.from("studio_projects").select("simulation_path").eq("id", id).maybeSingle(),
     supabase.storage.from("studio-simulations").list(id, { limit: 1000 }),
   ]);
@@ -566,7 +575,7 @@ export function scheduleChatMeta(id: string, meta: { title?: string; mode?: Chat
 /** One chat as stored (slim UI payload without providerMetadata/legacy document snapshots). Null when unreadable. */
 export async function loadChatState(id: string): Promise<{ messages: UIMessage[]; running: boolean } | null> {
   const supabase = client();
-  const rpc = await supabase.rpc("studio_load_chat", { p_chat_id: id });
+  const rpc = await supabase.rpc("studio_load_chat", { p_chat_id: id, p_mask_prices: isPriceHidden() });
   if (!rpc.error && Array.isArray(rpc.data)) {
     const row = rpc.data[0] as { messages?: unknown; run_started_at?: string | null } | undefined;
     if (!row) return null;
@@ -595,21 +604,52 @@ export type LoadedProjectWork = {
 
 /** Fetch a single project's heavy workspace payload (document, costing, simulation_path) asynchronously. */
 export async function loadProjectWork(targetProjectId: string): Promise<LoadedProjectWork | null> {
-  const { data, error } = await client()
+  const supabase = client();
+  const hidePrices = isPriceHidden();
+  const rpc = await supabase.rpc("studio_load_project_work", {
+    p_project_id: targetProjectId,
+    p_mask_prices: hidePrices,
+  });
+  if (!rpc.error && Array.isArray(rpc.data) && rpc.data[0]) {
+    const row = rpc.data[0] as {
+      document: unknown;
+      costing: unknown;
+      simulation_path: string | null;
+      client_id: string | null;
+      client_name: string | null;
+      source_kind: SourceKind | null;
+      margin_percent: number | null;
+    };
+    const opened = openDesignDocument(row.document);
+    const doc = opened.status === "ready" ? opened.document : createEmptyDesign();
+    const costing = readCosting(row.costing);
+    return {
+      document: hidePrices ? stripDocumentPrices(doc) : doc,
+      costing: hidePrices ? stripCostingPrices(costing) : costing,
+      simulationPath: typeof row.simulation_path === "string" && row.simulation_path ? row.simulation_path : null,
+      clientId: row.client_id ?? null,
+      clientName: row.client_name ?? "",
+      sourceKind: row.source_kind ?? "description",
+      margin: hidePrices ? 20 : clampClientMargin(row.margin_percent),
+    };
+  }
+  const { data, error } = await supabase
     .from("studio_projects")
     .select("document, costing, simulation_path, client_id, client_name, source_kind, margin_percent")
     .eq("id", targetProjectId)
     .maybeSingle();
   if (error || !data) return null;
   const opened = openDesignDocument(data.document);
+  const doc = opened.status === "ready" ? opened.document : createEmptyDesign();
+  const costing = readCosting(data.costing);
   return {
-    document: opened.status === "ready" ? opened.document : createEmptyDesign(),
-    costing: readCosting(data.costing),
+    document: hidePrices ? stripDocumentPrices(doc) : doc,
+    costing: hidePrices ? stripCostingPrices(costing) : costing,
     simulationPath: typeof data.simulation_path === "string" && data.simulation_path ? data.simulation_path : null,
     clientId: (data.client_id as string | null) ?? null,
     clientName: (data.client_name as string | null) ?? "",
     sourceKind: (data.source_kind as SourceKind) ?? "description",
-    margin: clampClientMargin(data.margin_percent),
+    margin: hidePrices ? 20 : clampClientMargin(data.margin_percent),
   };
 }
 
@@ -760,6 +800,66 @@ export async function ensureSimulationLoaded(path: string | null) {
 }
 
 async function pullPriceBook(supabase: ReturnType<typeof client>) {
+  const hidePrices = isPriceHidden();
+  const rpc = await supabase.rpc("studio_get_price_book", { p_mask_prices: hidePrices });
+  if (!rpc.error && rpc.data && typeof rpc.data === "object") {
+    const payload = rpc.data as {
+      pricesHidden?: boolean;
+      materials?: Array<{
+        id: string;
+        name: string;
+        piece: PriceBook["materials"][number]["piece"];
+        unit: "board" | "m2";
+        price_cents: number;
+        board_width_mm: number | null;
+        board_height_mm: number | null;
+        thickness_mm: number | null;
+        waste_percent: number;
+      }>;
+      items?: Array<{ id: string; name: string; group: PriceBook["items"][number]["group"]; unit: string; price_cents: number }>;
+      catalog?: Record<string, number>;
+      rules?: unknown;
+    };
+    const masked = hidePrices || Boolean(payload.pricesHidden);
+    const mats = Array.isArray(payload.materials) ? payload.materials : [];
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    if (!mats.length && !items.length) {
+      if (!masked) {
+        await writePriceBook(getPriceBook());
+      } else {
+        apply(() => setPriceBook(stripPriceBookPrices(getPriceBook())));
+      }
+      return;
+    }
+    const book = readPriceBook({
+      version: 1,
+      starter: 2,
+      materials: mats.map((row) => ({
+        id: row.id,
+        name: row.name,
+        piece: row.piece,
+        unit: row.unit,
+        priceCents: masked ? 0 : row.price_cents,
+        ...(row.board_width_mm ? { boardWidthMm: Number(row.board_width_mm) } : {}),
+        ...(row.board_height_mm ? { boardHeightMm: Number(row.board_height_mm) } : {}),
+        ...(row.thickness_mm ? { thicknessMm: Number(row.thickness_mm) } : {}),
+        wastePercent: Number(row.waste_percent),
+      })),
+      items: items.map((row) => ({
+        id: row.id,
+        name: row.name,
+        group: row.group,
+        unit: row.unit,
+        priceCents: masked ? 0 : row.price_cents,
+      })),
+      catalog: masked ? {} : payload.catalog && typeof payload.catalog === "object" ? payload.catalog : {},
+      rules: payload.rules ?? getPriceBook().rules,
+    });
+    apply(() => setPriceBook(masked ? stripPriceBookPrices(book) : book));
+    return;
+  }
+
+  // Fallback for an unmigrated database.
   const [materials, items, catalog, rules] = await Promise.all([
     supabase.from("studio_materials").select("*"),
     supabase.from("studio_price_items").select("*"),
@@ -767,37 +867,37 @@ async function pullPriceBook(supabase: ReturnType<typeof client>) {
     supabase.from("studio_settings").select("value").eq("key", "shop_rules").maybeSingle(),
   ]);
   if (!materials.data?.length && !items.data?.length) {
-    await writePriceBook(getPriceBook());
+    if (!hidePrices) await writePriceBook(getPriceBook());
+    else apply(() => setPriceBook(stripPriceBookPrices(getPriceBook())));
     return;
   }
   const prices: Record<string, number> = {};
-  for (const row of catalog.data ?? []) prices[row.sku] = row.price_cents;
-  apply(() =>
-    setPriceBook(
-      readPriceBook({
-        version: 1,
-        starter: 2,
-        materials: (materials.data ?? []).map((row) => ({
-          id: row.id,
-          name: row.name,
-          piece: row.piece,
-          unit: row.unit,
-          priceCents: row.price_cents,
-          ...(row.board_width_mm ? { boardWidthMm: Number(row.board_width_mm) } : {}),
-          ...(row.board_height_mm ? { boardHeightMm: Number(row.board_height_mm) } : {}),
-          ...(row.thickness_mm ? { thicknessMm: Number(row.thickness_mm) } : {}),
-          wastePercent: Number(row.waste_percent),
-        })),
-        items: (items.data ?? []).map((row) => ({ id: row.id, name: row.name, group: row.group, unit: row.unit, priceCents: row.price_cents })),
-        catalog: prices,
-        // Until the settings table exists, the rules set on this computer are kept.
-        rules: rules.data?.value ?? getPriceBook().rules,
-      }),
-    ),
-  );
+  if (!hidePrices) {
+    for (const row of catalog.data ?? []) prices[row.sku] = row.price_cents;
+  }
+  const book = readPriceBook({
+    version: 1,
+    starter: 2,
+    materials: (materials.data ?? []).map((row) => ({
+      id: row.id,
+      name: row.name,
+      piece: row.piece,
+      unit: row.unit,
+      priceCents: hidePrices ? 0 : row.price_cents,
+      ...(row.board_width_mm ? { boardWidthMm: Number(row.board_width_mm) } : {}),
+      ...(row.board_height_mm ? { boardHeightMm: Number(row.board_height_mm) } : {}),
+      ...(row.thickness_mm ? { thicknessMm: Number(row.thickness_mm) } : {}),
+      wastePercent: Number(row.waste_percent),
+    })),
+    items: (items.data ?? []).map((row) => ({ id: row.id, name: row.name, group: row.group, unit: row.unit, priceCents: hidePrices ? 0 : row.price_cents })),
+    catalog: prices,
+    rules: rules.data?.value ?? getPriceBook().rules,
+  });
+  apply(() => setPriceBook(hidePrices ? stripPriceBookPrices(book) : book));
 }
 
 async function savePriceBook() {
+  if (isPriceHidden()) return;
   await writePriceBook(getPriceBook());
 }
 
@@ -914,11 +1014,12 @@ async function writeClients(list: Client[]) {
   if (idsUpgraded) apply(() => replaceClients(next));
 
   if (next.length > 0) {
+    const hidePrices = isPriceHidden();
     const { error } = await supabase.from("studio_clients").upsert(
       next.map((item) => ({
         id: item.id,
         name: item.name,
-        margin_percent: item.marginPercent,
+        ...(hidePrices ? {} : { margin_percent: item.marginPercent }),
         created_at: new Date(item.createdAt || Date.now()).toISOString(),
       })),
     );
@@ -1003,6 +1104,17 @@ async function writeClients(list: Client[]) {
 }
 
 async function saveCostingFor(targetProjectId: string, costing: Costing) {
+  const hidePrices = isPriceHidden();
+  if (hidePrices) {
+    const { error } = await client().rpc("studio_save_project_work", {
+      p_project_id: targetProjectId,
+      p_document: null,
+      p_costing: costing,
+      p_mask_prices: true,
+    });
+    if (error) fail(error);
+    return;
+  }
   const { error } = await client().from("studio_projects").update({ costing, updated_at: new Date().toISOString() }).eq("id", targetProjectId);
   if (error) fail(error);
 }
@@ -1010,21 +1122,32 @@ async function saveCostingFor(targetProjectId: string, costing: Costing) {
 async function saveDesignFor(targetProjectId: string, document: DesignDocument) {
   const key = designKey(document);
   const supabase = client();
-  const { error } = await supabase.from("studio_projects").update({ document, updated_at: new Date().toISOString() }).eq("id", targetProjectId);
-  if (error) return fail(error);
+  if (isPriceHidden()) {
+    const { error } = await supabase.rpc("studio_save_project_work", {
+      p_project_id: targetProjectId,
+      p_document: document,
+      p_costing: null,
+      p_mask_prices: true,
+    });
+    if (error) return fail(error);
+  } else {
+    const { error } = await supabase.from("studio_projects").update({ document, updated_at: new Date().toISOString() }).eq("id", targetProjectId);
+    if (error) return fail(error);
+  }
   if (key === designStamps.get(targetProjectId)) return;
   designStamps.set(targetProjectId, key);
   await supabase.from("studio_design_versions").insert({ project_id: targetProjectId, document, design_key: key, author: "user" });
 }
 
 async function saveJobMetaFor(targetProjectId: string, meta: ReturnType<typeof getJob>) {
+  const hidePrices = isPriceHidden();
   const { error } = await client()
     .from("studio_projects")
     .update({
       client_id: uuidOrNull(meta.client.id),
       client_name: meta.client.name,
       source_kind: meta.sourceKind,
-      margin_percent: meta.margin,
+      ...(hidePrices ? {} : { margin_percent: meta.margin }),
       updated_at: new Date().toISOString(),
     })
     .eq("id", targetProjectId);

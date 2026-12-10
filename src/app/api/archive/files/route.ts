@@ -42,7 +42,9 @@ function mediaTypeOf(value: string): string {
 }
 
 export async function GET(request: Request) {
-  if (!(await requireStudio())) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const gate = await requireStudio();
+  if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
+  if (!gate.canReadPrices) return Response.json({ error: "Price access required." }, { status: 403 });
   if (!jobFilesAvailable()) return Response.json({ error: "Not found." }, { status: 404 });
   const params = new URL(request.url).searchParams;
   const pi = params.get("pi") ?? "";
@@ -76,7 +78,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  if (!(await requireStudio())) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const gate = await requireStudio();
+  if (!gate) return Response.json({ error: "Sign in required." }, { status: 401 });
+  if (!gate.canReadPrices) return Response.json({ error: "Price access required." }, { status: 403 });
   if (!jobFilesAvailable()) return Response.json({ error: "Not found." }, { status: 404 });
   let payload: unknown;
   try {

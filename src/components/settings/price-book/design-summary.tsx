@@ -2,9 +2,11 @@
 
 import { AlertTriangle } from "lucide-react";
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { formatCents, formatQuantity } from "@/lib/format";
+import { formatQuantity } from "@/lib/format";
 import { getBooth, getServerBooth, subscribeBooth } from "@/lib/studio/local-booth";
+import { formatPrice } from "@/lib/studio/permissions";
 import { getPriceBook, getServerPriceBook, subscribePriceBook } from "@/lib/studio/price-book";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { estimateMaterials, type MaterialUsage } from "@/lib/systems/materials";
 import { bookForJob } from "@/lib/systems/modular/job-materials";
 import { Drawer } from "./controls";
@@ -25,6 +27,7 @@ function unpricedNote(count: number) {
 }
 
 export function DesignSummary() {
+  const canReadPrices = useCanReadPrices();
   const book = useSyncExternalStore(subscribePriceBook, getPriceBook, getServerPriceBook);
   const design = useSyncExternalStore(subscribeBooth, getBooth, getServerBooth);
   const estimate = useMemo(() => estimateMaterials(design.parts, bookForJob(book, design)), [design, book]);
@@ -36,7 +39,7 @@ export function DesignSummary() {
   const bought = boughtSummary(estimate.usage);
 
   let summary = "Nothing drawn yet";
-  if (estimate.usage.length > 0) summary = bought ? `${formatCents(totalCents)} · ${bought}` : formatCents(totalCents);
+  if (estimate.usage.length > 0) summary = bought ? `${formatPrice(totalCents, canReadPrices)} · ${bought}` : formatPrice(totalCents, canReadPrices);
   else if (estimate.unpriced.length > 0) {
     const count = estimate.unpriced.length;
     summary = `${count} ${count === 1 ? "piece" : "pieces"} not priced`;
@@ -70,7 +73,7 @@ export function DesignSummary() {
           footer={
             <>
               <span className="text-[13px] font-semibold">Total</span>
-              <span className="ml-auto font-mono text-[13px] font-medium text-accent">{formatCents(totalCents)}</span>
+              <span className="ml-auto font-mono text-[13px] font-medium text-accent">{formatPrice(totalCents, canReadPrices)}</span>
             </>
           }
         >
@@ -96,7 +99,7 @@ export function DesignSummary() {
                     <p className="font-mono text-[13px] font-medium">
                       {formatQuantity(usage.quantity)} {usage.unit === "board" ? (usage.quantity === 1 ? "board" : "boards") : "m²"}
                     </p>
-                    <p className="mt-0.5 font-mono text-xs text-muted">{formatCents(usage.totalCents)}</p>
+                    <p className="mt-0.5 font-mono text-xs text-muted">{formatPrice(usage.totalCents, canReadPrices)}</p>
                   </div>
                 </li>
               ))}

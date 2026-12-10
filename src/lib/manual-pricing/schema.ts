@@ -42,6 +42,9 @@ export type HeaderKind = (typeof HEADER_KINDS)[number];
 export const LETTERS_KINDS = ["none", "flat_cut", "embossed_2d", "built_up"] as const;
 export type LettersKind = (typeof LETTERS_KINDS)[number];
 
+export const SURFACE_BRANDING_KINDS = ["none", "print", "letters_3d", "both"] as const;
+export type SurfaceBrandingKind = (typeof SURFACE_BRANDING_KINDS)[number];
+
 export const PRINT_TYPES = [
   "vinyl_laminated",
   "vinyl_only",
@@ -59,6 +62,35 @@ export type FloorKind = (typeof FLOOR_KINDS)[number];
 
 export const HARDWARE_PACKS = ["none", "light", "standard", "heavy"] as const;
 export type HardwarePack = (typeof HARDWARE_PACKS)[number];
+
+/** Ordered checklist steps every estimator confirms so nothing is missed on a quote. */
+export const ITEM_CHECKLIST_STEPS = [
+  "basics",
+  "sides",
+  "back",
+  "header",
+  "shelves",
+  "hooks",
+  "base_storage",
+  "lighting_extras",
+] as const;
+export type ItemChecklistStepId = (typeof ITEM_CHECKLIST_STEPS)[number];
+
+export type ChecklistStepId = ItemChecklistStepId | "delivery_labor";
+
+export const ALL_CHECKLIST_STEPS: ChecklistStepId[] = [...ITEM_CHECKLIST_STEPS, "delivery_labor"];
+
+export const CHECKLIST_STEP_LABEL: Record<ChecklistStepId, string> = {
+  basics: "Size & Material",
+  sides: "Sides",
+  back: "Back Panel",
+  header: "Header",
+  shelves: "Shelves",
+  hooks: "Hooks",
+  base_storage: "Base, Footrail & Storage",
+  lighting_extras: "Lighting & Extras",
+  delivery_labor: "Labor & Delivery",
+};
 
 export const manualCustomPieceSchema = z.object({
   id: z.string().min(1).max(60),
@@ -92,20 +124,34 @@ export const manualItemConfigSchema = z.object({
   depthCm: z.number().min(5).max(2000).default(50),
   heightCm: z.number().min(10).max(1000).default(200),
 
-  // Body & board structure
+  // Body & board structure (material chosen directly — no confusing MDF toggle)
   includeBody: z.boolean().default(true),
   bodyMaterial: partMaterialSchema.default("paint"),
   bodyMaterialId: z.string().max(80).optional(),
   bodyThicknessMm: z.number().min(1).max(100).default(17),
   sideCount: z.number().int().min(0).max(4).default(2),
+  /** Optional custom dimensions for side panels (cm). Defaults to stand depth × body height. */
+  sideDepthCm: z.number().min(5).max(2000).optional(),
+  sideHeightCm: z.number().min(10).max(1000).optional(),
+  sideBranding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
+  sideLettersKind: z.enum(LETTERS_KINDS).default("flat_cut"),
+  sideLettersMaterialId: z.string().max(80).default("acrylic-opal-4"),
+  sideLettersWidthCm: z.number().min(5).max(1000).default(40),
+  sideLettersHeightCm: z.number().min(5).max(300).default(20),
+  sideLettersCount: z.number().int().min(1).max(100).default(6),
+  sideLettersLit: z.boolean().default(false),
+  sideLettersStandoffs: z.boolean().default(false),
+
   includeTop: z.boolean().default(true),
   includeBase: z.boolean().default(true),
   backKind: z.enum(BACK_KINDS).default("mdf_6"),
+  backBranding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
   shapedSides: z.boolean().default(false),
 
   // Plinth / base
   plinthKind: z.enum(PLINTH_KINDS).default("flush"),
   plinthHeightCm: z.number().min(0).max(60).default(10),
+  frontBranding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
 
   // Shelves, hooks & storage
   shelfCount: z.number().int().min(0).max(30).default(4),
@@ -127,9 +173,12 @@ export const manualItemConfigSchema = z.object({
   shelfTalkerCount: z.number().int().min(0).max(200).default(0),
   wobblerCount: z.number().int().min(0).max(200).default(0),
 
-  // Header & 3D letters
+  // Header & 3D letters on header (with explicit W × D × H in cm)
   headerKind: z.enum(HEADER_KINDS).default("flat_board"),
+  headerWidthCm: z.number().min(10).max(2000).optional(),
+  headerDepthCm: z.number().min(1).max(200).default(15),
   headerHeightCm: z.number().min(10).max(200).default(30),
+  headerBranding: z.enum(SURFACE_BRANDING_KINDS).default("print"),
 
   lettersKind: z.enum(LETTERS_KINDS).default("none"),
   lettersMaterialId: z.string().max(80).default("acrylic-opal-4"),
@@ -139,7 +188,7 @@ export const manualItemConfigSchema = z.object({
   lettersLit: z.boolean().default(false),
   lettersStandoffs: z.boolean().default(false),
 
-  // Printing & branding
+  // Printing & branding media + optional extra area
   printEnabled: z.boolean().default(true),
   printType: z.enum(PRINT_TYPES).default("vinyl_laminated"),
   printFaces: printFacesSchema.default({ header: true, sides: true, back: false, front: false, shelves: false }),
@@ -169,6 +218,9 @@ export const manualItemConfigSchema = z.object({
 
   // Extra custom board cut pieces (cm)
   customPieces: z.array(manualCustomPieceSchema).max(60).default([]),
+
+  // Checklist steps confirmed by the estimator for this item
+  answeredSteps: z.array(z.string().max(40)).max(20).default([]),
 });
 export type ManualItemConfig = z.infer<typeof manualItemConfigSchema>;
 
@@ -196,6 +248,9 @@ export const manualQuoteConfigSchema = z.object({
   installHours: z.number().min(0).max(500).default(0),
   dismantleHours: z.number().min(0).max(500).default(0),
   electricianHours: z.number().min(0).max(500).default(0),
+
+  // Whether the estimator confirmed the final Labor & Delivery step
+  deliveryConfirmed: z.boolean().default(false),
 });
 export type ManualQuoteConfig = z.infer<typeof manualQuoteConfigSchema>;
 
@@ -207,4 +262,21 @@ export function readManualConfig(input: unknown): ManualQuoteConfig | null {
 
 export function newManualId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+}
+
+/** Progress summary across all required checklist steps for a quote. */
+export function checklistProgress(config: ManualQuoteConfig, activeItem: ManualItemConfig) {
+  const answered = new Set(activeItem.answeredSteps);
+  const steps = ALL_CHECKLIST_STEPS.map((id) => ({
+    id,
+    label: CHECKLIST_STEP_LABEL[id],
+    done: id === "delivery_labor" ? config.deliveryConfirmed : answered.has(id),
+  }));
+  const doneCount = steps.filter((s) => s.done).length;
+  const totalCount = steps.length;
+  const allItemsDone =
+    config.deliveryConfirmed &&
+    config.items.every((item) => ITEM_CHECKLIST_STEPS.every((step) => item.answeredSteps.includes(step)));
+  const nextPending = steps.find((s) => !s.done)?.id ?? null;
+  return { steps, doneCount, totalCount, allItemsDone, nextPending };
 }

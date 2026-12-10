@@ -3,6 +3,7 @@ import { readCosting, type Costing } from "@/lib/systems/costing";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
 import type { StudioAsset } from "@/lib/studio/assets";
 import type { StoredMesh } from "@/lib/studio/meshes";
+import { stripCostingPrices, stripDocumentPrices } from "@/lib/studio/permissions";
 
 /**
  * A stand saved as one folder, zipped. It holds the 3D model for other programs and everything the studio
@@ -101,6 +102,8 @@ export type BuildInput = {
   glb: ArrayBuffer | null;
   assets: StudioAsset[];
   findMesh: (id: string) => StoredMesh | undefined;
+  /** Strip prices from design.json and costing.json for non-price roles. */
+  hidePrices?: boolean;
 };
 
 export type BuiltProject = { folder: string; bytes: Uint8Array; pictures: number; meshes: number; missing: number };
@@ -157,8 +160,10 @@ export async function buildProjectZip(input: BuildInput): Promise<BuiltProject> 
       2,
     ),
   );
-  root.file("design.json", JSON.stringify(input.document, null, 2));
-  root.file("costing.json", JSON.stringify(input.costing, null, 2));
+  const exportDocument = input.hidePrices ? stripDocumentPrices(input.document) : input.document;
+  const exportCosting = input.hidePrices ? stripCostingPrices(input.costing) : input.costing;
+  root.file("design.json", JSON.stringify(exportDocument, null, 2));
+  root.file("costing.json", JSON.stringify(exportCosting, null, 2));
   if (input.glb) root.file("model.glb", input.glb);
   if (pictures.length > 0) pictureFolder?.file("manifest.json", JSON.stringify(pictures, null, 2));
   if (meshEntries.length > 0) meshFolder?.file("manifest.json", JSON.stringify(meshEntries, null, 2));

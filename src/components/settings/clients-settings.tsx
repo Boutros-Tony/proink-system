@@ -27,7 +27,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEv
 import { createPortal } from "react-dom";
 import { BrandMark } from "@/components/workspace/brand";
 import { QuotePaper } from "@/components/workspace/preview";
-import { formatCents } from "@/lib/format";
+import { formatPrice, PRICE_DASH } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
 import { loadClientFiles, resolveClientFileUrl, type ClientFileEntry } from "@/lib/studio/client-files";
 import {
   clientPhotoLink,
@@ -422,9 +423,11 @@ function ClientDetail({
 
   const bulkUploadLocationId = activePhotoFilter !== "all" && activePhotoFilter !== "unassigned" ? activePhotoFilter : null;
 
+  const canReadPrices = useCanReadPrices();
   return (
     <div className="space-y-6 border-t border-line bg-raised/30 px-5 py-5">
       {/* Default client margin */}
+      {canReadPrices ? (
       <section aria-label="Default margin" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5">
         <div className="min-w-0">
           <h4 className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
@@ -474,6 +477,18 @@ function ClientDetail({
           ) : null}
         </div>
       </section>
+      ) : (
+        <section aria-label="Default margin" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-panel px-3.5 py-2.5">
+          <div className="min-w-0">
+            <h4 className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+              <Percent size={13.5} className="text-muted" aria-hidden="true" />
+              Default margin
+            </h4>
+            <p className="mt-0.5 text-[11.5px] text-muted">Visible to admins and managers only.</p>
+          </div>
+          <span className="font-mono text-[13px] font-semibold text-muted">{PRICE_DASH}</span>
+        </section>
+      )}
 
       <section aria-label="Contacts">
         <div className="flex items-center justify-between">
@@ -950,6 +965,7 @@ function ClientFilePreviewDialog({
   onOpenQuotation?: (chatId: string) => void;
   onClose: () => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const entry = entries[index];
   const [resolved, setResolved] = useState<{ id: string; url: string | null; failed: boolean } | null>(null);
   const [dims, setDims] = useState<{ id: string; w: number; h: number } | null>(null);
@@ -1052,8 +1068,10 @@ function ClientFilePreviewDialog({
             <div className="min-w-0">
               <p className="truncate text-[13.5px] font-semibold leading-tight text-ink">{titleLabel}</p>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
-                {entry.kind === "quotation" && typeof entry.grandTotalCents === "number" && entry.grandTotalCents > 0 ? (
-                  <span className="font-mono font-medium text-ink tabular-nums">{formatCents(entry.grandTotalCents)}</span>
+                {entry.kind === "quotation" ? (
+                  <span className="font-mono font-medium text-ink tabular-nums">
+                    {formatPrice(entry.grandTotalCents, canReadPrices)}
+                  </span>
                 ) : null}
                 {naturalDims ? (
                   <span className="font-mono text-subtle">{naturalDims.w} × {naturalDims.h}</span>
@@ -1236,6 +1254,7 @@ function ClientFilesSection({
   photosVersion: number;
   onOpenQuotation?: (chatId: string) => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const [state, setState] = useState<
     | { status: "loading" }
     | { status: "ready"; files: ClientFileEntry[] }
@@ -1415,8 +1434,10 @@ function ClientFilesSection({
                         ) : null}
                       </span>
                       <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
-                        {entry.kind === "quotation" && typeof entry.grandTotalCents === "number" && entry.grandTotalCents > 0 ? (
-                          <span className="font-mono font-medium text-ink tabular-nums">{formatCents(entry.grandTotalCents)}</span>
+                        {entry.kind === "quotation" ? (
+                          <span className="font-mono font-medium text-ink tabular-nums">
+                            {formatPrice(entry.grandTotalCents, canReadPrices)}
+                          </span>
                         ) : null}
                         {entry.kind !== "quotation" && entry.projectTitle ? (
                           <span className="truncate">{entry.projectTitle}</span>
@@ -1490,6 +1511,7 @@ export function ClientsSettings({
   embedded?: boolean;
   onOpenQuotation?: (chatId: string) => void;
 }) {
+  const canReadPrices = useCanReadPrices();
   const clients = useSyncExternalStore(subscribeClients, getClients, getServerClients);
   const [search, setSearch] = useState("");
   const [name, setName] = useState("");
@@ -1601,14 +1623,14 @@ export function ClientsSettings({
                       className="min-w-0 flex-1 rounded-md bg-transparent px-2 py-1.5 text-[13px] font-medium outline-none transition-colors hover:bg-raised focus:bg-raised"
                     />
                     <span
-                      title={`Default margin ${client.marginPercent}%`}
+                      title={canReadPrices ? `Default margin ${client.marginPercent}%` : "Margin hidden"}
                       className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
-                        client.marginPercent !== DEFAULT_CLIENT_MARGIN
+                        canReadPrices && client.marginPercent !== DEFAULT_CLIENT_MARGIN
                           ? "bg-accent-soft font-medium text-accent"
                           : "bg-raised/70 text-subtle"
                       }`}
                     >
-                      {client.marginPercent}%
+                      {canReadPrices ? `${client.marginPercent}%` : PRICE_DASH}
                     </span>
                     <span className="shrink-0 text-xs text-subtle">
                       {client.contacts.length} {client.contacts.length === 1 ? "contact" : "contacts"} · {client.locations.length} {client.locations.length === 1 ? "location" : "locations"}

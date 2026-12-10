@@ -153,18 +153,21 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url);
   const chatIdParam = url.searchParams.get("chatId");
+  const personalOnly = !gate.canReadPrices;
 
   // Single-conversation usage breakdown for the chat composer popover.
   if (chatIdParam) {
     if (!UUID_RE.test(chatIdParam)) {
       return Response.json({ error: "Invalid chatId." }, { status: 400 });
     }
-    const { data, error } = await gate.supabase
+    let query = gate.supabase
       .from("studio_ai_runs")
       .select("chat_id, project_id, user_id, mode, feature, model, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, images, cost_mills, created_at")
       .eq("chat_id", chatIdParam)
       .eq("provider", DEFAULT_STUDIO_PROVIDER)
-      .eq("counted", true)
+      .eq("counted", true);
+    if (personalOnly) query = query.eq("user_id", gate.userId);
+    const { data, error } = await query
       .order("created_at", { ascending: false })
       .limit(2000);
 
@@ -185,11 +188,13 @@ export async function GET(request: Request) {
   const rawTz = Number(url.searchParams.get("tz"));
   const tzOffsetMinutes = Number.isFinite(rawTz) && Math.abs(rawTz) <= 840 ? rawTz : 0;
 
-  const { data, error } = await gate.supabase
+  let runsQuery = gate.supabase
     .from("studio_ai_runs")
     .select("chat_id, project_id, user_id, mode, feature, model, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, images, cost_mills, created_at")
     .eq("provider", DEFAULT_STUDIO_PROVIDER)
-    .eq("counted", true)
+    .eq("counted", true);
+  if (personalOnly) runsQuery = runsQuery.eq("user_id", gate.userId);
+  const { data, error } = await runsQuery
     .order("created_at", { ascending: false })
     .limit(10000);
 
@@ -275,7 +280,7 @@ export async function GET(request: Request) {
           .in("id", topChatIds)
       : Promise.resolve({ data: [], error: null }),
     userIds.length > 0
-      ? gate.supabase.from("studio_profiles").select("id, display_name, email").in("id", userIds)
+      ? gate.supabase.from("studio_profiles").select("id, full_name").in("id", userIds)
       : Promise.resolve({ data: [], error: null }),
   ]);
 
@@ -293,8 +298,8 @@ export async function GET(request: Request) {
   }
 
   const userNameById = new Map<string, string>();
-  for (const row of (profilesMeta.data ?? []) as Array<{ id: string; display_name?: string | null; email?: string | null }>) {
-    userNameById.set(row.id, (row.display_name || row.email || "Team member").trim());
+  for (const row of (profilesMeta.data ?? []) as Array<{ id: string; full_name?: string | null }>) {
+    userNameById.set(row.id, (row.full_name || "Team member").trim());
   }
 
   const byChat: ChatSpendRow[] = topChatEntries.map(([chatId, stats]) => {
@@ -321,6 +326,7 @@ export async function GET(request: Request) {
 
   const summary: UsageSummary = {
     range,
+    personalOnly,
     googleReady: Boolean(process.env.GOOGLE_GENERATIVE_AI_API_KEY),
     activeModels: {
       studio: DEFAULT_STUDIO_MODEL,

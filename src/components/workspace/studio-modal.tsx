@@ -1,24 +1,31 @@
 "use client";
 
-import { BookOpen, Brain, FileClock, Gauge, UserRound, Users, X, type LucideIcon } from "lucide-react";
+import { BookOpen, Brain, FileClock, Gauge, ShieldCheck, UserRound, Users, X, type LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AccountSettings } from "@/components/settings/account-settings";
 import { ClientsSettings } from "@/components/settings/clients-settings";
 import { LessonsSettings } from "@/components/settings/lessons-settings";
 import { MaterialsSettings } from "@/components/settings/materials-settings";
 import { PastQuotesSettings } from "@/components/settings/past-quotes-settings";
+import { TeamSettings } from "@/components/settings/team-settings";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { BrandMark } from "@/components/workspace/brand";
 import type { PastQuote } from "@/lib/archive/past-quotes";
+import type { StudioRole } from "@/lib/studio/permissions";
 
-export type StudioModalId = "account" | "materials" | "clients" | "lessons" | "past-quotes" | "usage";
+export type StudioModalId = "account" | "team" | "materials" | "clients" | "lessons" | "past-quotes" | "usage";
 
 export type StudioUserAccount = {
   userId: string;
   displayName: string;
   email: string;
   pendingEmail: string | null;
-  role: string | null;
+  role: StudioRole | string | null;
+  realRole: StudioRole;
+  canReadPrices: boolean;
+  canManageTeam: boolean;
+  canPreviewAsTeam: boolean;
+  previewingAsTeam: boolean;
 };
 
 type ModalConfig = {
@@ -34,6 +41,12 @@ const MODAL_CONFIG: Record<StudioModalId, ModalConfig> = {
     subtitle: "Name, email, and password",
     Icon: UserRound,
     widthClass: "max-w-[680px]",
+  },
+  team: {
+    title: "Team & access",
+    subtitle: "Add team members and control who can see prices",
+    Icon: ShieldCheck,
+    widthClass: "max-w-[880px]",
   },
   materials: {
     title: "Price book",
@@ -114,7 +127,7 @@ function PastQuotesBody() {
   return <PastQuotesSettings quotes={state.quotes} showFiles={state.showFiles} embedded />;
 }
 
-/** Focused modal dialog for Account, Price book, Clients, Past quotes, and Usage. */
+/** Focused modal dialog for Account, Team, Price book, Clients, Past quotes, and Usage. */
 export function StudioModal({
   modal,
   account,
@@ -126,7 +139,15 @@ export function StudioModal({
   onOpenQuotation?: (chatId: string) => void;
   onClose: () => void;
 }) {
-  const config = MODAL_CONFIG[modal];
+  const canReadPrices = account?.canReadPrices ?? false;
+  const canManageTeam = account?.canManageTeam ?? false;
+  const baseConfig = MODAL_CONFIG[modal];
+  const config =
+    modal === "materials" && !canReadPrices
+      ? { ...baseConfig, title: "Materials & rules", subtitle: "Boards, items, stand system, and finishing rules (prices hidden)" }
+      : modal === "usage" && !canReadPrices
+        ? { ...baseConfig, subtitle: "Your Google Gemini spend across chats, simulations, and tools" }
+        : baseConfig;
   const Icon = config.Icon;
 
   useEffect(() => {
@@ -183,6 +204,7 @@ export function StudioModal({
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto bg-bg">
+          {modal === "team" && canManageTeam ? <TeamSettings embedded /> : null}
           {modal === "materials" ? <MaterialsSettings embedded /> : null}
           {modal === "clients" ? (
             <ClientsSettings
@@ -211,7 +233,7 @@ export function StudioModal({
               }
             />
           ) : null}
-          {modal === "past-quotes" ? <PastQuotesBody /> : null}
+          {modal === "past-quotes" && canReadPrices ? <PastQuotesBody /> : null}
           {modal === "account" && account ? (
             <AccountSettings
               userId={account.userId}

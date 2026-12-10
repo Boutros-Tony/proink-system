@@ -5,6 +5,7 @@ import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { spendFor } from "@/lib/ai/spend";
 import { readDesignBody } from "@/lib/files/read-design";
 import { recordAiRun } from "@/lib/studio/ai-runs";
+import { redactPriceText } from "@/lib/studio/permissions";
 import { loadShopPriceBook, requireStudio } from "@/lib/studio/server-data";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { applyCosting, readCosting } from "@/lib/systems/costing";
@@ -63,7 +64,14 @@ export async function POST(request: Request) {
       usage: result.usage,
     });
     if (!review) return Response.json({ error: "The estimator did not return a usable list. Try again.", ...(spend ? { spend } : {}) }, { status: 502 });
-    return Response.json({ ...review, ...(spend ? { spend } : {}) });
+    const sanitized = gate.canReadPrices
+      ? review
+      : {
+          ...review,
+          summary: redactPriceText(review.summary),
+          suggestions: review.suggestions.map((line) => ({ ...line, unitCents: 0 })),
+        };
+    return Response.json({ ...sanitized, ...(spend ? { spend } : {}) });
   } catch (error) {
     console.error("Cost review failed", error);
     return Response.json({ error: error instanceof Error ? error.message : "The review failed." }, { status: 502 });

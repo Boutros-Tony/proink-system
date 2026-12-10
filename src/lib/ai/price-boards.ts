@@ -151,9 +151,9 @@ export function briefPriceBoards(output: unknown) {
   if (!output || typeof output !== "object") return "Done.";
   const record = output as {
     error?: string;
-    boards?: PricedBoard[];
-    other?: { description?: string; totalCents?: number }[];
-    totalCents?: number;
+    boards?: (Omit<PricedBoard, "totalCents"> & { totalCents: number | null })[];
+    other?: { description?: string; totalCents?: number | null }[];
+    totalCents?: number | null;
     unpriced?: { name?: string; reason?: string }[];
     sparse?: { board?: string; usedPercent?: number; pieceCount?: number; pieces?: string[] }[];
     suggested?: { name?: string; sheets?: number; pieces?: number; usedPercents?: number[] }[];
@@ -161,17 +161,17 @@ export function briefPriceBoards(output: unknown) {
     note?: string;
   };
   if (typeof record.error === "string" && record.error) return record.error;
-  const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+  const dollars = (cents: number | null | undefined) => (typeof cents === "number" ? `$${(cents / 100).toFixed(2)}` : "—");
   const lines: string[] = [];
   for (const board of record.boards ?? []) {
     const bits: string[] = [];
     if (typeof board.pieces === "number") bits.push(countNoun(board.pieces, "piece", "pieces"));
     if (board.usedPercents?.length) bits.push(`${board.usedPercents.map((value) => `${value}%`).join(", ")} used`);
     const extra = bits.length ? ` (${bits.join("; ")})` : "";
-    lines.push(`${boardLabel(board.name, board.size)}: ${board.boards} ${board.unit} at ${dollars(board.totalCents)}${extra}.`);
+    lines.push(`${boardLabel(board.name, board.size)}: ${board.boards} ${board.unit} (${dollars(board.totalCents)})${extra}.`);
   }
-  for (const line of record.other ?? []) lines.push(`${line.description ?? "Line"}: ${dollars(line.totalCents ?? 0)}.`);
-  lines.push(`Total: ${dollars(record.totalCents ?? 0)}.`);
+  for (const line of record.other ?? []) lines.push(`${line.description ?? "Line"}: ${dollars(line.totalCents)}.`);
+  lines.push(`Total: ${dollars(record.totalCents)}.`);
   for (const piece of record.unpriced ?? []) lines.push(`Could not price ${piece.name}: ${piece.reason}`);
   for (const sheet of record.suggested ?? []) {
     const percents = sheet.usedPercents ?? [];

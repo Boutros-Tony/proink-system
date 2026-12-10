@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { PRICE_DASH, redactPriceText } from "@/lib/studio/permissions";
 import type { StudioGate } from "@/lib/studio/server-data";
 import { foldText } from "@/lib/studio/search";
 import { readCosting } from "@/lib/systems/costing";
@@ -55,7 +56,7 @@ export type ClientLookupItem = ClientProfile & {
     revision: number;
     title: string;
     status: string;
-    grandTotalUsd: number;
+    grandTotalUsd: number | null;
     issuedAt: string;
   }>;
 };
@@ -92,7 +93,7 @@ export type StudioQuotationHit = {
   status: string;
   title: string;
   clientName: string;
-  grandTotalUsd: number;
+  grandTotalUsd: number | null;
   issuedAt: string;
   chatId: string | null;
   snippet: string;
@@ -107,7 +108,7 @@ export type PastChatDigest = {
   updatedAt: string;
   partCount: number;
   assembled: boolean;
-  quotations: Array<{ ref: string; revision: number; status: string; title: string; grandTotalUsd: number }>;
+  quotations: Array<{ ref: string; revision: number; status: string; title: string; grandTotalUsd: number | null }>;
   transcript: string;
 };
 
@@ -265,7 +266,9 @@ export async function loadActiveClientContext(
   }
 
   if (!clientRow) {
-    return trimmedName ? { id: "", name: trimmedName, marginPercent: 20, contacts: [], locations: [] } : null;
+    return trimmedName
+      ? { id: "", name: trimmedName, ...(gate.canReadPrices ? { marginPercent: 20 } : {}), contacts: [], locations: [] }
+      : null;
   }
 
   const [contactsRes, locationsRes, photosRes] = await Promise.all([
@@ -290,7 +293,7 @@ export async function loadActiveClientContext(
   return {
     id: clientRow.id,
     name: clientRow.name,
-    marginPercent: clientRow.marginPercent,
+    ...(gate.canReadPrices ? { marginPercent: clientRow.marginPercent } : {}),
     photoCount: totalPhotos,
     unassignedPhotoCount: unassignedPhotos,
     contacts: (contactsRes.data ?? []).map((c) => ({
@@ -424,7 +427,7 @@ export async function lookupClients(
     return {
       id: cid,
       name: String(row.name ?? ""),
-      marginPercent,
+      ...(gate.canReadPrices ? { marginPercent } : {}),
       photoCount: photoStats.total,
       unassignedPhotoCount: photoStats.unassigned,
       contacts: contactsByClient.get(cid) ?? [],
@@ -465,12 +468,11 @@ export async function lookupClients(
               .limit(8)
           : Promise.resolve({ data: [] }),
         profile.name
-          ? gate.supabase
-              .from("studio_quotations")
-              .select("ref, revision, title, status, grand_total_cents, issued_at, created_at")
-              .ilike("client_name", escaped)
-              .order("issued_at", { ascending: false, nullsFirst: false })
-              .limit(8)
+          ? gate.supabase.rpc("studio_list_quotations", {
+              p_project_id: null,
+              p_client_name: profile.name,
+              p_mask_prices: !gate.canReadPrices,
+            })
           : Promise.resolve({ data: [] }),
       ]);
 
@@ -489,12 +491,15 @@ export async function lookupClients(
       }
       recentChats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-      const quotations: ClientLookupItem["quotations"] = (quotesRes.data ?? []).map((q) => ({
+      const rawQuotes = Array.isArray(quotesRes.data) ? (quotesRes.data as Array<Record<string, unknown>>) : [];
+      const quotations: ClientLookupItem["quotations"] = rawQuotes.slice(0, 8).map((q) => ({
         ref: String(q.ref || "Draft"),
         revision: Number(q.revision) || 1,
         title: String(q.title || "Quotation"),
         status: String(q.status || "draft"),
-        grandTotalUsd: Math.round(((Number(q.grand_total_cents) || 0) / 100) * 100) / 100,
+        grandTotalUsd: gate.canReadPrices && q.grand_total_cents != null
+          ? Math.round(((Number(q.grand_total_cents) || 0) / 100) * 100) / 100
+          : null,
         issuedAt: String(q.issued_at || q.created_at || ""),
       }));
 
@@ -531,12 +536,14 @@ export async function searchPastChats(
       p_scope: "chats",
       p_client: client,
       p_limit: limit + 2,
+      p_mask_prices: !gate.canReadPrices,
     }),
     gate.supabase.rpc("studio_search", {
       p_query: query,
       p_scope: "quotations",
       p_client: client,
       p_limit: 6,
+      p_mask_prices: !gate.canReadPrices,
     }),
   ]);
 
@@ -548,6 +555,7 @@ export async function searchPastChats(
       const meta = (row.meta ?? {}) as Record<string, unknown>;
       const msgCount = Number(meta.messageCount) || 0;
       if (msgCount === 0) continue;
+      const rawSnippet = String(row.snippet || "").trim();
       chats.push({
         chatId: id,
         projectId: String(meta.projectId ?? ""),
@@ -556,7 +564,7 @@ export async function searchPastChats(
         mode: String(meta.mode || "quote"),
         messageCount: msgCount,
         updatedAt: String(row.updated_at || ""),
-        snippet: String(row.snippet || "").trim(),
+        snippet: gate.canReadPrices ? rawSnippet : redactPriceText(rawSnippet),
       });
       if (chats.length >= limit) break;
     }
@@ -566,16 +574,19 @@ export async function searchPastChats(
   if (!quoteRpc.error && Array.isArray(quoteRpc.data)) {
     for (const row of quoteRpc.data as Array<Record<string, unknown>>) {
       const meta = (row.meta ?? {}) as Record<string, unknown>;
+      const rawSnippet = String(row.snippet || "").trim();
       quotations.push({
         ref: String(meta.ref || "Draft"),
         revision: Number(meta.revision) || 1,
         status: String(meta.status || "draft"),
         title: String(row.title || "Quotation"),
         clientName: String(meta.clientName || row.subtitle || ""),
-        grandTotalUsd: Math.round(((Number(meta.grandTotalCents) || 0) / 100) * 100) / 100,
+        grandTotalUsd: gate.canReadPrices && meta.grandTotalCents != null
+          ? Math.round(((Number(meta.grandTotalCents) || 0) / 100) * 100) / 100
+          : null,
         issuedAt: String(row.updated_at || ""),
         chatId: typeof meta.chatId === "string" ? meta.chatId : null,
-        snippet: String(row.snippet || "").trim(),
+        snippet: gate.canReadPrices ? rawSnippet : redactPriceText(rawSnippet),
       });
     }
   }
@@ -701,26 +712,31 @@ export async function readPastChat(gate: StudioGate, chatId: string): Promise<Pa
   const costing = project ? readCosting(project.costing) : null;
 
   const quotesRes = project?.id
-    ? await gate.supabase
-        .from("studio_quotations")
-        .select("ref, revision, status, title, grand_total_cents")
-        .eq("project_id", project.id)
-        .order("revision", { ascending: false })
-        .limit(6)
+    ? await gate.supabase.rpc("studio_list_quotations", {
+        p_project_id: project.id,
+        p_client_name: null,
+        p_mask_prices: !gate.canReadPrices,
+      })
     : { data: [] };
 
   const messages = Array.isArray(chatRow.messages) ? (chatRow.messages as UIMessage[]) : [];
   let transcript = formatChatTranscript(messages, 9000);
+  if (!gate.canReadPrices) transcript = redactPriceText(transcript);
 
   // Append a compact summary of final cost extras if present
   if (costing && costing.extras.length > 0) {
     const costSummary = costing.extras
       .slice(0, 20)
-      .map((line) => `- ${line.description}: ${line.quantity} ${line.unit} × $${(line.unitCents / 100).toFixed(2)}`)
+      .map((line) =>
+        gate.canReadPrices
+          ? `- ${line.description}: ${line.quantity} ${line.unit} × $${(line.unitCents / 100).toFixed(2)}`
+          : `- ${line.description}: ${line.quantity} ${line.unit} (${PRICE_DASH})`,
+      )
       .join("\n");
     transcript = `${transcript}\n\nFINAL COST LINES (${costing.extras.length}):\n${costSummary}`.trim();
   }
 
+  const rawQuotes = Array.isArray(quotesRes.data) ? (quotesRes.data as Array<Record<string, unknown>>) : [];
   return {
     chatId: String(chatRow.id),
     title: String(chatRow.title || project?.title || "Untitled chat"),
@@ -730,12 +746,14 @@ export async function readPastChat(gate: StudioGate, chatId: string): Promise<Pa
     updatedAt: String(chatRow.updated_at || ""),
     partCount: doc?.parts.length ?? 0,
     assembled: Boolean(doc?.assembled),
-    quotations: (quotesRes.data ?? []).map((q) => ({
+    quotations: rawQuotes.slice(0, 6).map((q) => ({
       ref: String(q.ref || "Draft"),
       revision: Number(q.revision) || 1,
       status: String(q.status || "draft"),
       title: String(q.title || "Quotation"),
-      grandTotalUsd: Math.round(((Number(q.grand_total_cents) || 0) / 100) * 100) / 100,
+      grandTotalUsd: gate.canReadPrices && q.grand_total_cents != null
+        ? Math.round(((Number(q.grand_total_cents) || 0) / 100) * 100) / 100
+        : null,
     })),
     transcript,
   };

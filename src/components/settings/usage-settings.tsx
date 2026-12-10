@@ -91,7 +91,9 @@ export function UsageSettings({
         <header className="mb-6">
           <h2 className="text-2xl font-semibold tracking-tight">Usage</h2>
           <p className="mt-1.5 max-w-xl text-sm leading-6 text-muted">
-            Estimated Google Gemini spend tracked automatically on the server across every chat, simulation, 3D assembly, check, and background helper.
+            {summary?.personalOnly
+              ? "Your estimated Google Gemini spend tracked automatically on the server across your chats, simulations, 3D assembly, and tools."
+              : "Estimated Google Gemini spend tracked automatically on the server across every chat, simulation, 3D assembly, check, and background helper."}
           </p>
         </header>
       ) : null}

@@ -3,7 +3,9 @@
 import { RotateCcw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getPriceBook, getServerPriceBook, resetPriceBook, subscribePriceBook } from "@/lib/studio/price-book";
-import { systemPriceItems } from "@/lib/systems/materials";
+import { PRICE_DASH } from "@/lib/studio/permissions";
+import { useCanReadPrices } from "@/lib/studio/use-access";
+import { systemPriceItems, type PriceBook } from "@/lib/systems/materials";
 import { BoardsTab } from "./price-book/boards-tab";
 import type { Notify } from "./price-book/controls";
 import { DesignSummary } from "./price-book/design-summary";
@@ -30,6 +32,7 @@ function tabFromHash(): TabId {
 type Toast = { id: number; message: string; undo?: () => void };
 
 export function MaterialsSettings({ embedded = false }: { embedded?: boolean }) {
+  const canReadPrices = useCanReadPrices();
   const book = useSyncExternalStore(subscribePriceBook, getPriceBook, getServerPriceBook);
   const [tab, setTab] = useState<TabId>(() => (embedded ? "boards" : tabFromHash()));
   const [query, setQuery] = useState("");
@@ -86,8 +89,12 @@ export function MaterialsSettings({ embedded = false }: { embedded?: boolean }) 
           {!embedded ? (
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
               <div className="min-w-0 flex-1">
-                <h2 className="text-2xl font-semibold tracking-tight">Price book</h2>
-                <p className="mt-1 text-xs text-muted">What you pay for what you build with. Every cost and quotation in the studio uses these prices.</p>
+                <h2 className="text-2xl font-semibold tracking-tight">{canReadPrices ? "Price book" : "Materials & rules"}</h2>
+                <p className="mt-1 text-xs text-muted">
+                  {canReadPrices
+                    ? "What you pay for what you build with. Every cost and quotation in the studio uses these prices."
+                    : "Shop boards, items, stand system catalog, and workshop finishing rules. Prices are visible to admins and managers only."}
+                </p>
               </div>
               <DesignSummary />
             </div>
@@ -167,37 +174,45 @@ export function MaterialsSettings({ embedded = false }: { embedded?: boolean }) 
         ) : null}
 
         <div role="tabpanel" aria-label={TABS.find((item) => item.id === tab)?.label}>
-          {tab === "boards" ? <BoardsTab query={query} notify={notify} /> : null}
-          {tab === "items" ? <ItemsTab query={query} notify={notify} /> : null}
-          {tab === "system" ? <SystemTab query={query} notify={notify} /> : null}
-          {tab === "rules" ? <RulesTab query={query} notify={notify} /> : null}
+          {canReadPrices ? (
+            <>
+              {tab === "boards" ? <BoardsTab query={query} notify={notify} /> : null}
+              {tab === "items" ? <ItemsTab query={query} notify={notify} /> : null}
+              {tab === "system" ? <SystemTab query={query} notify={notify} /> : null}
+              {tab === "rules" ? <RulesTab query={query} notify={notify} /> : null}
+            </>
+          ) : (
+            <ReadOnlyCatalog tab={tab} book={book} query={query} />
+          )}
         </div>
 
-        <footer className="mt-14 flex items-center justify-between gap-4 border-t border-line pt-6">
-          <p className="max-w-sm text-xs leading-5 text-muted">Prices are used straight away in the studio, the quotation, and the manufacturing package.</p>
-          {confirmReset ? (
-            <div className="flex items-center gap-2">
-              <button type="button" className="btn btn-secondary px-3 py-2 text-xs" onClick={() => setConfirmReset(false)}>
-                Keep my prices
+        {canReadPrices ? (
+          <footer className="mt-14 flex items-center justify-between gap-4 border-t border-line pt-6">
+            <p className="max-w-sm text-xs leading-5 text-muted">Prices are used straight away in the studio, the quotation, and the manufacturing package.</p>
+            {confirmReset ? (
+              <div className="flex items-center gap-2">
+                <button type="button" className="btn btn-secondary px-3 py-2 text-xs" onClick={() => setConfirmReset(false)}>
+                  Keep my prices
+                </button>
+                <button
+                  type="button"
+                  className="btn border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger hover:bg-danger/10"
+                  onClick={() => {
+                    resetPriceBook();
+                    setConfirmReset(false);
+                  }}
+                >
+                  Reset everything
+                </button>
+              </div>
+            ) : (
+              <button type="button" className="btn btn-ghost px-3 py-2 text-xs" onClick={() => setConfirmReset(true)}>
+                <RotateCcw size={13} strokeWidth={2.25} aria-hidden="true" />
+                Reset to starting prices
               </button>
-              <button
-                type="button"
-                className="btn border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger hover:bg-danger/10"
-                onClick={() => {
-                  resetPriceBook();
-                  setConfirmReset(false);
-                }}
-              >
-                Reset everything
-              </button>
-            </div>
-          ) : (
-            <button type="button" className="btn btn-ghost px-3 py-2 text-xs" onClick={() => setConfirmReset(true)}>
-              <RotateCcw size={13} strokeWidth={2.25} aria-hidden="true" />
-              Reset to starting prices
-            </button>
-          )}
-        </footer>
+            )}
+          </footer>
+        ) : null}
       </div>
 
       {toast ? (
@@ -218,5 +233,150 @@ export function MaterialsSettings({ embedded = false }: { embedded?: boolean }) 
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Read-only catalog view for non-price roles: full specs & dimensions, all prices dashed (—). */
+function ReadOnlyCatalog({ tab, book, query }: { tab: TabId; book: PriceBook; query: string }) {
+  if (tab === "boards") {
+    const rows = book.materials.filter((material) => materialMatches(material, query));
+    return (
+      <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+        <table className="w-full text-left text-[13px]">
+          <thead className="eyebrow border-b border-line bg-raised/40 text-left">
+            <tr>
+              <th className="px-4 py-2.5 font-semibold">Board / sheet</th>
+              <th className="px-3 py-2.5 font-semibold">Used for</th>
+              <th className="px-3 py-2.5 font-semibold">Size</th>
+              <th className="px-3 py-2.5 font-semibold">Thickness</th>
+              <th className="px-3 py-2.5 text-right font-semibold">Waste</th>
+              <th className="px-4 py-2.5 text-right font-semibold">Price</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((m) => (
+              <tr key={m.id} className="hover:bg-raised/40">
+                <td className="px-4 py-2.5 font-medium text-ink">{m.name}</td>
+                <td className="px-3 py-2.5 capitalize text-muted">{m.piece ?? "—"}</td>
+                <td className="px-3 py-2.5 font-mono text-xs text-muted">
+                  {m.unit === "board" && m.boardWidthMm && m.boardHeightMm ? `${m.boardWidthMm} × ${m.boardHeightMm} mm` : m.unit}
+                </td>
+                <td className="px-3 py-2.5 font-mono text-xs text-muted">{m.thicknessMm ? `${m.thicknessMm} mm` : "—"}</td>
+                <td className="px-3 py-2.5 text-right font-mono text-xs text-muted">{m.wastePercent}%</td>
+                <td className="px-4 py-2.5 text-right font-mono text-xs text-muted">{PRICE_DASH}</td>
+              </tr>
+            ))}
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-10 text-center text-xs text-muted">No boards match this search.</td>
+              </tr>
+            ) : null}
+          </tbody>
+        </table>
+      </section>
+    );
+  }
+
+  if (tab === "items") {
+    const rows = book.items.filter((item) => itemMatches(item, query));
+    return (
+      <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+        <table className="w-full text-left text-[13px]">
+          <thead className="eyebrow border-b border-line bg-raised/40 text-left">
+            <tr>
+              <th className="px-4 py-2.5 font-semibold">Item</th>
+              <th className="px-3 py-2.5 font-semibold">Category</th>
+              <th className="px-3 py-2.5 font-semibold">Unit</th>
+              <th className="px-4 py-2.5 text-right font-semibold">Price</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((item) => (
+              <tr key={item.id} className="hover:bg-raised/40">
+                <td className="px-4 py-2.5 font-medium text-ink">{item.name}</td>
+                <td className="px-3 py-2.5 capitalize text-muted">{item.group}</td>
+                <td className="px-3 py-2.5 text-muted">{item.unit}</td>
+                <td className="px-4 py-2.5 text-right font-mono text-xs text-muted">{PRICE_DASH}</td>
+              </tr>
+            ))}
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="px-4 py-10 text-center text-xs text-muted">No items match this search.</td>
+              </tr>
+            ) : null}
+          </tbody>
+        </table>
+      </section>
+    );
+  }
+
+  if (tab === "system") {
+    const rows = SYSTEM_ITEMS.filter((item) => systemMatches(item, query));
+    return (
+      <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
+        <table className="w-full text-left text-[13px]">
+          <thead className="eyebrow border-b border-line bg-raised/40 text-left">
+            <tr>
+              <th className="px-4 py-2.5 font-semibold">Name</th>
+              <th className="px-3 py-2.5 font-semibold">Category</th>
+              <th className="px-3 py-2.5 font-semibold">Unit</th>
+              <th className="px-4 py-2.5 text-right font-semibold">Price</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((item) => (
+              <tr key={item.sku} className="hover:bg-raised/40">
+                <td className="px-4 py-2.5">
+                  <div className="font-medium text-ink">{item.name}</div>
+                  <div className="font-mono text-[11px] text-subtle">{item.sku}</div>
+                </td>
+                <td className="px-3 py-2.5 capitalize text-muted">{item.category}</td>
+                <td className="px-3 py-2.5 text-muted">{item.unit}</td>
+                <td className="px-4 py-2.5 text-right font-mono text-xs text-muted">{PRICE_DASH}</td>
+              </tr>
+            ))}
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="px-4 py-10 text-center text-xs text-muted">No stand items match this search.</td>
+              </tr>
+            ) : null}
+          </tbody>
+        </table>
+      </section>
+    );
+  }
+
+  const rules = book.rules;
+  return (
+    <section className="rounded-2xl border border-line bg-panel p-5 shadow-soft">
+      <h3 className="text-sm font-semibold text-ink">Workshop finishing rules</h3>
+      <p className="mt-1 text-xs text-muted">Read-only shop defaults used to calculate edge banding, primer, and paint quantities.</p>
+      <dl className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Painted MDF edges</dt>
+          <dd className="mt-0.5 text-sm font-semibold capitalize text-ink">{rules.paintedEdges}</dd>
+        </div>
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Raw / laminate edges</dt>
+          <dd className="mt-0.5 text-sm font-semibold capitalize text-ink">{rules.rawEdges}</dd>
+        </div>
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Edge allowance / waste</dt>
+          <dd className="mt-0.5 font-mono text-sm font-semibold text-ink">{rules.edgeAllowanceMm} mm · {rules.edgeWastePercent}%</dd>
+        </div>
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Primer / top coats</dt>
+          <dd className="mt-0.5 font-mono text-sm font-semibold text-ink">{rules.primerCoats} / {rules.topCoats}</dd>
+        </div>
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Paint coverage</dt>
+          <dd className="mt-0.5 font-mono text-sm font-semibold text-ink">{rules.coverageM2PerLiter} m² / L</dd>
+        </div>
+        <div className="rounded-xl border border-line bg-raised/35 px-3.5 py-2.5">
+          <dt className="text-[11px] text-muted">Spray waste</dt>
+          <dd className="mt-0.5 font-mono text-sm font-semibold text-ink">{rules.sprayWastePercent}%</dd>
+        </div>
+      </dl>
+    </section>
   );
 }

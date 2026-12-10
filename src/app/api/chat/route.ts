@@ -48,7 +48,17 @@ import {
   searchPastChats,
   STUDIO_MEMORY_TOOLS,
 } from "@/lib/studio/memory";
-import { chatRun, expandStoredFiles, loadProjectSimulation, loadShopPriceBook, loadStoredChatMessages, requireStudio, saveProjectWork } from "@/lib/studio/server-data";
+import {
+  chatRun,
+  expandStoredFiles,
+  loadProjectSimulation,
+  loadShopPriceBook,
+  loadStoredChatMessages,
+  redactMessagesForPriceHidden,
+  requireStudio,
+  saveProjectWork,
+} from "@/lib/studio/server-data";
+import { stripCostingPrices, stripDocumentPrices } from "@/lib/studio/permissions";
 import { rehydrateProviderMetadata } from "@/lib/studio/transcript";
 import { changeReport, describePart } from "@/lib/systems/modular/change-report";
 import { elementDraftSchema, placeElements, resolveItemId } from "@/lib/systems/modular/elements";
@@ -590,6 +600,7 @@ export async function POST(request: Request) {
     }
   }
 
+  const hidePrices = !gate.canReadPrices;
   const assembleMode = skill === "assemble";
   const assistantMode = skill === "assistant";
   const imageMode = skill === "simulation";
@@ -598,7 +609,7 @@ export async function POST(request: Request) {
   const buildMode = skill === "cut_list";
   // Simulation skill (or image edits) needs the Google image key.
   const imageReady = !("error" in resolveImageModel(imageModelId));
-  const pastQuotes = (buildMode || priceMode || assistantMode) && pastQuotesAvailable();
+  const pastQuotes = !hidePrices && (buildMode || priceMode || assistantMode) && pastQuotesAvailable();
   // Load active client context & learned lessons in parallel alongside stored file expansion (skipped in pure 3D assembly).
   const [activeClient, activeLessons] = assembleMode
     ? [null, []]
@@ -607,7 +618,8 @@ export async function POST(request: Request) {
         loadRelevantLessons(gate, { skill, clientId: savedWork.clientId, clientName: savedWork.clientName }),
       ]);
   // Restore server-held provider metadata (e.g. Gemini thoughtSignature) stripped from slim UI loads.
-  const incomingMessages = rehydrateProviderMetadata(storedChatMessages, body.messages ?? []);
+  const incomingRaw = rehydrateProviderMetadata(storedChatMessages, body.messages ?? []);
+  const incomingMessages = hidePrices ? redactMessagesForPriceHidden(incomingRaw) : incomingRaw;
   // Links are read back here. The chat row keeps the slim sb:// messages in originalMessages.
   const stored = await expandStoredFiles(incomingMessages, gate);
   if (stored.failed.length > 0) return storedFileError(stored.failed, stored.status ?? 400);
@@ -653,7 +665,8 @@ export async function POST(request: Request) {
   const workerBudgetReached = () => canContinue && Date.now() - startedAt >= WORKER_BUDGET_MS;
   const pictures = buildMode || priceMode || checkMode ? await attachedPictures(messages) : [];
   const zooms = new Map<string, string>();
-  const costing = readCosting(body.costing);
+  const costing = hidePrices ? stripCostingPrices(readCosting(body.costing)) : readCosting(body.costing);
+  if (hidePrices) current = stripDocumentPrices(current);
   /** The costs as this reply changes them. Stored with the drawing after every step. */
   let costingNow = costing;
   // Job materials can be added during this reply, so the book is read again at each use.
@@ -883,11 +896,11 @@ export async function POST(request: Request) {
             current = priced.document;
             costingNow = replaceCutExtras(costingNow, priced.extras);
             return {
-              suggestions: priced.extras,
+              suggestions: hidePrices ? priced.extras.map((line) => ({ ...line, unitCents: 0 })) : priced.extras,
               ...(priced.groupsChanged ? { document: priced.document } : {}),
-              boards: priced.boards,
-              other: priced.other,
-              totalCents: priced.totalCents,
+              boards: hidePrices ? priced.boards.map((board) => ({ ...board, totalCents: null })) : priced.boards,
+              other: hidePrices ? priced.other.map((row) => ({ ...row, totalCents: null })) : priced.other,
+              totalCents: hidePrices ? null : priced.totalCents,
               ...(priced.unpriced.length > 0 ? { unpriced: priced.unpriced } : {}),
               ...(priced.suggested?.length ? { suggested: priced.suggested } : {}),
               ...(priced.sparse?.length ? { sparse: priced.sparse } : {}),
@@ -945,15 +958,16 @@ export async function POST(request: Request) {
             const countedByStudio = repeats.filter((item) => engine.has(item.match!)).map((item) => item.description);
             const alreadyOnCost = repeats.filter((item) => !engine.has(item.match!)).map((item) => item.description);
             const added = [...equipment, ...fresh];
-            pending.push(...added);
-            costingNow = addExtras(costingNow, added);
+            const storedAdded = hidePrices ? added.map((line) => ({ ...line, unitCents: 0 })) : added;
+            pending.push(...storedAdded);
+            costingNow = addExtras(costingNow, storedAdded);
             return {
-              suggestions: added,
+              suggestions: storedAdded,
               skipped: items.length - fresh.length,
               ...(alreadyOnCost.length > 0 ? { alreadyOnCost, alreadyOnCostNote: "These match a shop price already on the cost, so they were not added. For extra work, send them again with match null, the work named, and that item's price as estimateUsd." } : {}),
               ...(countedByStudio.length > 0 ? { countedByStudio, countedByStudioNote: "The studio already counts these from the pieces. Do not add them again." } : {}),
-              estimated: added.filter((line) => line.source === "new").length,
-              totalCents: added.reduce((sum, line) => sum + Math.round(line.quantity * line.unitCents), 0),
+              estimated: storedAdded.filter((line) => line.source === "new").length,
+              totalCents: hidePrices ? null : storedAdded.reduce((sum, line) => sum + Math.round(line.quantity * line.unitCents), 0),
               ...(priceMode && current.groups !== groupsBefore ? { document: current } : {}),
               ...(sheets.length > 0
                 ? {
@@ -994,7 +1008,8 @@ export async function POST(request: Request) {
             const done: string[] = [];
             for (const change of lines) {
               const line = costed.lines.find((candidate) => candidate.key === change.key);
-              if (!line || (!change.remove && change.quantity === undefined && change.unitUsd === undefined)) {
+              const unitUsd = hidePrices ? undefined : change.unitUsd;
+              if (!line || (!change.remove && change.quantity === undefined && unitUsd === undefined)) {
                 missing.push(change.key);
                 continue;
               }
@@ -1002,11 +1017,11 @@ export async function POST(request: Request) {
                 key: line.key,
                 ...(change.remove ? { remove: true } : {}),
                 ...(change.quantity !== undefined ? { quantity: change.quantity } : {}),
-                ...(change.unitUsd !== undefined ? { unitCents: Math.round(change.unitUsd * 100) } : {}),
+                ...(unitUsd !== undefined ? { unitCents: Math.round(unitUsd * 100) } : {}),
                 baseQuantity: line.baseQuantity,
-                baseUnitCents: line.baseUnitCents,
+                baseUnitCents: hidePrices ? 0 : line.baseUnitCents,
               });
-              done.push(`${line.description}: ${change.remove ? "taken off" : [change.quantity !== undefined ? `quantity ${change.quantity}` : "", change.unitUsd !== undefined ? `$${change.unitUsd} each` : ""].filter(Boolean).join(", ")}`);
+              done.push(`${line.description}: ${change.remove ? "taken off" : [change.quantity !== undefined ? `quantity ${change.quantity}` : "", unitUsd !== undefined ? `$${unitUsd} each` : ""].filter(Boolean).join(", ")}`);
             }
             costingNow = applyCostEdits(costingNow, edits);
             const removed = new Set(edits.filter((edit) => edit.remove).map((edit) => edit.key));
@@ -1016,7 +1031,7 @@ export async function POST(request: Request) {
               edits,
               done,
               ...(missing.length > 0 ? { missing, missingNote: "No line on the cost has these keys, or nothing was asked to change. Use the keys from <already-on-cost> or extra:<id>." } : {}),
-              subtotalCents: after.subtotalCents,
+              subtotalCents: hidePrices ? null : after.subtotalCents,
             };
           }),
       }),
@@ -1024,6 +1039,7 @@ export async function POST(request: Request) {
         description: "Quote mode. Search the studio's past proformas for jobs like this one. Give a few words: client, kind of piece, main materials. Returns up to six past jobs with the PI number, date, client, job name, sizes, materials, and the price the client paid before VAT. Use them only to check your estimate. Read a job's note when it has one: a package price covers more than that job.",
         inputSchema: z.object({ query: z.string().min(2).max(200) }),
         execute: async ({ query }) => {
+          if (hidePrices) return { jobs: [], note: "Past quotation prices are available to admins and managers only." };
           const jobs = searchPastJobs(query);
           return jobs.length > 0 ? { jobs } : { jobs, note: "No similar past job." };
         },
@@ -1147,7 +1163,10 @@ export async function POST(request: Request) {
           });
           const grouped = buildSections(current, costed.lines, margin, costingNow.quote, previous);
           costingNow = { ...costingNow, sections: grouped };
-          return { sections: grouped, count: grouped.length, ...(items && items.length > 0 ? { document: current } : {}) };
+          const visibleSections = hidePrices
+            ? grouped.map((section) => ({ ...section, sellCents: 0, allocations: section.allocations.map((a) => ({ ...a, cents: 0 })) }))
+            : grouped;
+          return { sections: visibleSections, count: visibleSections.length, ...(items && items.length > 0 ? { document: current } : {}) };
         },
       }),
       nameItems: tool({
@@ -1165,7 +1184,10 @@ export async function POST(request: Request) {
           });
           const grouped = buildSections(current, costed.lines, margin, costingNow.quote, previous);
           costingNow = { ...costingNow, sections: grouped };
-          return { document: current, sections: grouped, count: grouped.length };
+          const visibleSections = hidePrices
+            ? grouped.map((section) => ({ ...section, sellCents: 0, allocations: section.allocations.map((a) => ({ ...a, cents: 0 })) }))
+            : grouped;
+          return { document: current, sections: visibleSections, count: visibleSections.length };
         },
         toModelOutput: ({ output }) => ({
           type: "text",
@@ -1821,8 +1843,8 @@ export async function POST(request: Request) {
         }),
         execute: async ({ name, piece, unit, priceUsd, boardWidthMm, boardHeightMm, thicknessMm }) =>
           attempt(() => {
-            const priceCents = Math.round(priceUsd * 100);
-            if (priceCents <= 0) return { error: "Give a price above zero." };
+            const priceCents = hidePrices ? 0 : Math.round(priceUsd * 100);
+            if (!hidePrices && priceCents <= 0) return { error: "Give a price above zero." };
             const added = addJobMaterial(current, {
               name,
               piece,
@@ -1833,7 +1855,14 @@ export async function POST(request: Request) {
               ...(typeof thicknessMm === "number" ? { thicknessMm } : {}),
             });
             current = added.document;
-            return result({ materialId: added.id, note: priceMode ? "Priced by estimate on this job only. Set materialId on the priceBoards pieces cut from it." : "Priced by estimate on this job only. Set materialId on the pieces cut from it." });
+            return result({
+              materialId: added.id,
+              note: hidePrices
+                ? "Added on this job (price pending admin/manager review). Set materialId on the pieces cut from it."
+                : priceMode
+                  ? "Priced by estimate on this job only. Set materialId on the priceBoards pieces cut from it."
+                  : "Priced by estimate on this job only. Set materialId on the pieces cut from it.",
+            });
           }),
       }),
   };
@@ -2013,19 +2042,23 @@ export async function POST(request: Request) {
     });
     return streamUsagePromise;
   }
+  const baseSystem = initialAssemble
+    ? initialAssemble.instructions
+    : assistantMode
+      ? assistantSystem()
+      : imageMode
+        ? imagePrompt(current, { client: activeClient, lessons: activeLessons })
+        : checkMode
+          ? checkSystem()
+          : priceMode
+            ? priceSystem()
+            : quoteSystem();
+  const priceRestrictionNote = hidePrices
+    ? "\n\n## Price Visibility Restriction\nThis team member does not have access to shop prices, unit costs, client margins, or quotation totals.\n- Never write, estimate, calculate, or disclose dollar amounts, unit prices, subtotals, VAT, grand totals, or margin percentages in your reply.\n- When summarizing boards, materials, hardware, labor, or quotation scope, list exact quantities, board counts, dimensions (mm), and descriptions — show \"—\" in place of any price.\n- If the user asks for prices, costs, margins, or quote totals, politely explain that prices are visible to admins and managers only."
+    : "";
   const stream = streamText({
     model: resolved.model,
-    system: initialAssemble
-      ? initialAssemble.instructions
-      : assistantMode
-        ? assistantSystem()
-        : imageMode
-          ? imagePrompt(current, { client: activeClient, lessons: activeLessons })
-          : checkMode
-            ? checkSystem()
-            : priceMode
-              ? priceSystem()
-              : quoteSystem(),
+    system: `${baseSystem}${priceRestrictionNote}`,
     ...(initialAssemble?.providerOptions ? { providerOptions: initialAssemble.providerOptions } : providerOptions()),
     messages: modelMessages,
     temperature: imageMode ? undefined : 0,

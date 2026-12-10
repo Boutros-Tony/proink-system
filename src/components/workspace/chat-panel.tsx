@@ -44,7 +44,8 @@ import { BrandMark } from "@/components/workspace/brand";
 import { ASK_USER_CHAT_NOTE, QuestionCard, openAskUserCallIds, type AskUserOutput } from "@/components/workspace/question-card";
 import { ReplyText } from "@/components/workspace/reply-content";
 import { describeAssets, getAssets } from "@/lib/studio/assets";
-import { formatCents } from "@/lib/format";
+import { formatPrice } from "@/lib/studio/permissions";
+import { isPriceHidden } from "@/lib/studio/access";
 import { getCosting, getServerCosting, setCosting, subscribeCosting } from "@/lib/studio/costing";
 import { sectionSchema } from "@/lib/systems/sections";
 import {
@@ -3353,9 +3354,10 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
   if (output.deferred) return null;
   const viewPrice = { label: "View price", onClick: () => openPanel("cost") };
 
+  const showPrices = !isPriceHidden();
   if (name === "generateStandImage") return { label: "Simulation ready", state: "done", action: { label: "View simulation", onClick: () => openPanel("simulation") } };
   if (name === "priceBoards") {
-    return { label: `Boards priced · ${formatCents(output.totalCents ?? 0)}`, state: "done", action: viewPrice };
+    return { label: `Boards priced · ${formatPrice(output.totalCents, showPrices)}`, state: "done", action: viewPrice };
   }
   if (name === "nameItems") {
     return { label: "Items renamed", state: "done", action: viewPrice };
@@ -3364,7 +3366,7 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
     const count = Array.isArray(output.suggestions) ? output.suggestions.length : 0;
     if (count === 0) return { label: "Nothing new to price", state: "done" };
     const estimated = output.estimated ? ` · ${output.estimated} estimated` : "";
-    return { label: `${plural(count, "cost line")} priced · ${formatCents(output.totalCents ?? 0)}${estimated}`, state: "done", action: viewPrice };
+    return { label: `${plural(count, "cost line")} priced · ${formatPrice(output.totalCents, showPrices)}${estimated}`, state: "done", action: viewPrice };
   }
   if (name === "editCosts") {
     const count = output.done?.length ?? 0;
@@ -3430,7 +3432,7 @@ function describeStep(part: MessagePart, live: boolean, openPanel: (panel: ChatP
   const errors = output.issues?.filter((issue) => issue.severity === "error").length ?? 0;
   const skipped = (output.locked?.length ?? 0) + (output.missing?.length ?? 0);
   const boards = output.boards?.length
-    ? output.boards.map((board) => `${board.unit === "board" ? plural(board.boards, "board") : `${board.boards} m²`} ${formatCents(board.totalCents)}`).join(", ")
+    ? output.boards.map((board) => `${board.unit === "board" ? plural(board.boards, "board") : `${board.boards} m²`} ${formatPrice(board.totalCents, showPrices)}`).join(", ")
     : "";
   const notes = [output.ids && labels.panel ? String(output.ids.length) : "", boards, errors ? plural(errors, "error") : "", skipped ? `${skipped} skipped` : ""].filter(Boolean);
   return {

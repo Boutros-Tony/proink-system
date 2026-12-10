@@ -60,6 +60,35 @@ function itemKeySlug(item: ManualItemConfig, index: number) {
   return slug ? `item-${slug}-${index + 1}` : `item-${index + 1}`;
 }
 
+/** Resolve effective 3D letters kind for the header (supports per-part branding & legacy configs). */
+export function effectiveHeaderLettersKind(item: ManualItemConfig): ManualItemConfig["lettersKind"] {
+  if (item.headerKind !== "none" && (item.headerBranding === "letters_3d" || item.headerBranding === "both")) {
+    return item.lettersKind === "none" ? "flat_cut" : item.lettersKind;
+  }
+  if (item.headerKind === "none" && item.lettersKind !== "none") {
+    return item.lettersKind;
+  }
+  return "none";
+}
+
+/** Resolve effective 3D letters kind for the side panels. */
+export function effectiveSideLettersKind(item: ManualItemConfig): ManualItemConfig["lettersKind"] {
+  if (item.sideCount <= 0) return "none";
+  if (item.sideBranding === "letters_3d" || item.sideBranding === "both") {
+    return item.sideLettersKind === "none" ? "flat_cut" : item.sideLettersKind;
+  }
+  return "none";
+}
+
+export function hasAnyPrintOnItem(item: ManualItemConfig): boolean {
+  const headerPrint = item.headerKind !== "none" && (item.headerBranding === "print" || item.headerBranding === "both");
+  const sidePrint = item.sideCount > 0 && (item.sideBranding === "print" || item.sideBranding === "both");
+  const backPrint = item.backKind !== "none" && (item.backBranding === "print" || item.backBranding === "both");
+  const frontPrint = item.frontBranding === "print" || item.frontBranding === "both";
+  const shelfPrint = item.shelfCount > 0 && item.printEnabled && item.printFaces.shelves;
+  return headerPrint || sidePrint || backPrint || frontPrint || shelfPrint || item.printExtraM2 > 0;
+}
+
 /** Flat board pieces generated for ONE unit of an item (shown in cm in the UI). */
 export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePreview[] {
   const pieces: GeneratedPiecePreview[] = [];
@@ -68,6 +97,11 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
   const innerW = Math.max(5, round2(item.widthCm - (item.sideCount >= 2 ? 2 * tCm : item.sideCount === 1 ? tCm : 0)));
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm;
   const bodyH = Math.max(10, round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)));
+  const sideD = item.sideDepthCm ?? item.depthCm;
+  const sideH = item.sideHeightCm ?? bodyH;
+  const headerW = item.headerWidthCm ?? item.widthCm;
+  const headerD = item.headerDepthCm;
+  const headerH = item.headerHeightCm;
 
   const bodyMat = item.bodyMaterial;
   const bodyMatId = item.bodyMaterialId || undefined;
@@ -77,8 +111,8 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     if (item.sideCount > 0) {
       pieces.push({
         name: item.sideCount === 2 ? "Left & right sides" : "Side panel",
-        widthCm: item.depthCm,
-        heightCm: bodyH,
+        widthCm: sideD,
+        heightCm: sideH,
         thicknessMm: t,
         material: bodyMat,
         materialId: bodyMatId,
@@ -222,17 +256,39 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
         quantity: item.drawerCount,
       });
     }
-  } else if (item.preset === "dressing" && item.sideCount > 0) {
-    // Stand dressing side cladding panels
-    pieces.push({
-      name: "Side cladding panels",
-      widthCm: item.depthCm,
-      heightCm: item.heightCm,
-      thicknessMm: t,
-      material: bodyMat,
-      materialId: bodyMatId,
-      quantity: item.sideCount,
-    });
+  } else {
+    // Cladding / standalone panels even when full carcass isn't built (e.g. stand dressing)
+    if (item.sideCount > 0) {
+      pieces.push({
+        name: "Side cladding panels",
+        widthCm: sideD,
+        heightCm: item.sideHeightCm ?? item.heightCm,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: item.sideCount,
+      });
+    }
+    if (item.backKind === "mdf_6") {
+      pieces.push({
+        name: "Back cladding panel (6 mm)",
+        widthCm: item.widthCm,
+        heightCm: item.heightCm,
+        thicknessMm: 6,
+        material: bodyMat === "paint" ? "paint" : "mdf",
+        quantity: 1,
+      });
+    } else if (item.backKind === "same_board") {
+      pieces.push({
+        name: "Back cladding panel",
+        widthCm: item.widthCm,
+        heightCm: item.heightCm,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+    }
   }
 
   // Shelves (built stands / counters / booths cut board shelves; dressing reuses existing gondola shelves unless body is on)
@@ -280,31 +336,70 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     });
   }
 
-  // Header panel / Lightbox face
+  // Header panel / Boxed header / Lightbox face
   if (item.headerKind === "flat_board") {
     pieces.push({
       name: "Header panel",
-      widthCm: item.widthCm,
-      heightCm: item.headerHeightCm,
+      widthCm: headerW,
+      heightCm: headerH,
       thicknessMm: t,
       material: bodyMat,
       materialId: bodyMatId,
       quantity: 1,
     });
+    if (headerD >= 5) {
+      pieces.push({
+        name: "Header top & bottom returns",
+        widthCm: headerW,
+        heightCm: headerD,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 2,
+      });
+      pieces.push({
+        name: "Header side returns",
+        widthCm: headerD,
+        heightCm: headerH,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 2,
+      });
+    }
   } else if (item.headerKind === "lightbox") {
+    const boxD = Math.max(8, headerD);
     pieces.push({
-      name: "Header lightbox box",
-      widthCm: item.widthCm,
-      heightCm: item.headerHeightCm,
+      name: "Header lightbox back",
+      widthCm: headerW,
+      heightCm: headerH,
       thicknessMm: t,
       material: bodyMat,
       materialId: bodyMatId,
       quantity: 1,
+    });
+    pieces.push({
+      name: "Lightbox top & bottom returns",
+      widthCm: headerW,
+      heightCm: boxD,
+      thicknessMm: t,
+      material: bodyMat,
+      materialId: bodyMatId,
+      quantity: 2,
+    });
+    pieces.push({
+      name: "Lightbox side returns",
+      widthCm: boxD,
+      heightCm: headerH,
+      thicknessMm: t,
+      material: bodyMat,
+      materialId: bodyMatId,
+      quantity: 2,
     });
     pieces.push({
       name: "Lightbox milky plexi face (4 mm)",
-      widthCm: item.widthCm,
-      heightCm: item.headerHeightCm,
+      widthCm: headerW,
+      heightCm: headerH,
       thicknessMm: 4,
       material: "glass",
       materialId: "acrylic-opal-4",
@@ -312,10 +407,11 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     });
   }
 
-  // 3D Letters / 2D Embossed sheets
-  if (item.lettersKind === "flat_cut") {
+  // 3D Letters / 2D Embossed sheets — Header
+  const headerLetters = effectiveHeaderLettersKind(item);
+  if (headerLetters === "flat_cut") {
     pieces.push({
-      name: "3D flat-cut letters sheet",
+      name: "Header 3D flat-cut letters sheet",
       widthCm: item.lettersWidthCm,
       heightCm: item.lettersHeightCm,
       thicknessMm: thicknessFromMaterialId(item.lettersMaterialId, 4),
@@ -323,9 +419,9 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
       materialId: item.lettersMaterialId || undefined,
       quantity: 1,
     });
-  } else if (item.lettersKind === "embossed_2d") {
+  } else if (headerLetters === "embossed_2d") {
     pieces.push({
-      name: "2D embossed backing (MDF 10 mm)",
+      name: "Header 2D embossed backing (MDF 10 mm)",
       widthCm: item.lettersWidthCm,
       heightCm: item.lettersHeightCm,
       thicknessMm: 10,
@@ -333,12 +429,70 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
       quantity: 1,
     });
     pieces.push({
-      name: "2D embossed face sheet",
+      name: "Header 2D embossed face sheet",
       widthCm: item.lettersWidthCm,
       heightCm: item.lettersHeightCm,
       thicknessMm: thicknessFromMaterialId(item.lettersMaterialId, 8),
       material: materialKindFromId(item.lettersMaterialId),
       materialId: item.lettersMaterialId || undefined,
+      quantity: 1,
+    });
+  }
+
+  // 3D Letters / 2D Embossed sheets — Sides
+  const sideLetters = effectiveSideLettersKind(item);
+  if (sideLetters === "flat_cut") {
+    pieces.push({
+      name: "Side 3D flat-cut letters sheet",
+      widthCm: item.sideLettersWidthCm,
+      heightCm: item.sideLettersHeightCm,
+      thicknessMm: thicknessFromMaterialId(item.sideLettersMaterialId, 4),
+      material: materialKindFromId(item.sideLettersMaterialId),
+      materialId: item.sideLettersMaterialId || undefined,
+      quantity: item.sideCount,
+    });
+  } else if (sideLetters === "embossed_2d") {
+    pieces.push({
+      name: "Side 2D embossed backing (MDF 10 mm)",
+      widthCm: item.sideLettersWidthCm,
+      heightCm: item.sideLettersHeightCm,
+      thicknessMm: 10,
+      material: "paint",
+      quantity: item.sideCount,
+    });
+    pieces.push({
+      name: "Side 2D embossed face sheet",
+      widthCm: item.sideLettersWidthCm,
+      heightCm: item.sideLettersHeightCm,
+      thicknessMm: thicknessFromMaterialId(item.sideLettersMaterialId, 8),
+      material: materialKindFromId(item.sideLettersMaterialId),
+      materialId: item.sideLettersMaterialId || undefined,
+      quantity: item.sideCount,
+    });
+  }
+
+  // 3D Letters / Logo sheet — Back panel
+  if (item.backKind !== "none" && (item.backBranding === "letters_3d" || item.backBranding === "both")) {
+    pieces.push({
+      name: "Back 3D logo / letters sheet",
+      widthCm: Math.max(30, Math.min(120, Math.round(item.widthCm * 0.6))),
+      heightCm: 25,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-opal-4",
+      quantity: 1,
+    });
+  }
+
+  // 3D Letters / Logo sheet — Front / Footer panel
+  if (item.frontBranding === "letters_3d" || item.frontBranding === "both") {
+    pieces.push({
+      name: "Front 3D logo / letters sheet",
+      widthCm: Math.max(30, Math.min(100, Math.round(item.widthCm * 0.6))),
+      heightCm: 20,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-opal-4",
       quantity: 1,
     });
   }
@@ -443,30 +597,33 @@ function materialKindFromId(id: string): PartMaterial {
   return "glass";
 }
 
-/** Auto-calculated printed area in m² for ONE unit of an item (from checked faces + custom extra m²). */
+/** Auto-calculated printed area in m² for ONE unit of an item (from per-part branding + custom extra m²). */
 export function printAreaM2ForItem(item: ManualItemConfig): number {
-  if (!item.printEnabled && item.headerKind !== "lightbox") return 0;
   let area = 0;
   const w = item.widthCm / 100;
-  const d = item.depthCm / 100;
   const h = item.heightCm / 100;
+  const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
   const headerH = item.headerHeightCm / 100;
+  const sideD = (item.sideDepthCm ?? item.depthCm) / 100;
+  const sideH = (item.sideHeightCm ?? item.heightCm) / 100;
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm / 100;
 
-  if (item.printEnabled) {
-    if (item.printFaces.header) area += w * (item.headerKind !== "none" ? headerH : 0.3);
-    if (item.printFaces.sides) area += 2 * d * h;
-    if (item.printFaces.back) area += w * h;
-    if (item.printFaces.front) {
-      area += item.preset === "counter" ? w * Math.max(0.3, h - plinthH) : w * Math.max(0.25, plinthH + 0.3);
-    }
-    if (item.printFaces.shelves && item.shelfCount > 0) {
-      area += item.shelfCount * w * 0.06;
-    }
-    area += item.printExtraM2;
-  } else if (item.headerKind === "lightbox") {
-    area += w * headerH;
+  if (item.headerKind !== "none" && (item.headerBranding === "print" || item.headerBranding === "both")) {
+    area += headerW * headerH;
   }
+  if (item.sideCount > 0 && (item.sideBranding === "print" || item.sideBranding === "both")) {
+    area += item.sideCount * sideD * sideH;
+  }
+  if (item.backKind !== "none" && (item.backBranding === "print" || item.backBranding === "both")) {
+    area += w * h;
+  }
+  if (item.frontBranding === "print" || item.frontBranding === "both") {
+    area += item.preset === "counter" ? w * Math.max(0.3, h - plinthH) : w * Math.max(0.25, plinthH + 0.3);
+  }
+  if (item.printEnabled && item.printFaces.shelves && item.shelfCount > 0) {
+    area += item.shelfCount * w * 0.06;
+  }
+  area += item.printExtraM2;
 
   return round2(Math.max(0, area));
 }
@@ -476,9 +633,14 @@ export function ledMetersForItem(item: ManualItemConfig): number {
   let meters = 0;
   const w = item.widthCm / 100;
   const d = item.depthCm / 100;
+  const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
+  const headerLetters = effectiveHeaderLettersKind(item);
+  const sideLetters = effectiveSideLettersKind(item);
+
   if (item.ledUnderShelves && item.shelfCount > 0) meters += item.shelfCount * w;
-  if (item.ledHeader || item.headerKind === "lightbox") meters += w * 2;
-  if (item.lettersKind !== "none" && item.lettersLit) meters += (item.lettersWidthCm / 100) * 1.5;
+  if (item.ledHeader || item.headerKind === "lightbox") meters += headerW * 2;
+  if (headerLetters !== "none" && item.lettersLit) meters += (item.lettersWidthCm / 100) * 1.5;
+  if (sideLetters !== "none" && item.sideLettersLit) meters += item.sideCount * (item.sideLettersWidthCm / 100) * 1.5;
   if (item.ledFloorIndirect && item.floorEnabled) meters += 2 * (w + d);
   meters += item.ledExtraMeters;
   return round2(Math.max(0, meters));
@@ -494,22 +656,35 @@ export function suggestLaborHours(
   const totalUnits = config.items.reduce((sum, item) => sum + item.quantity, 0);
   const hasBuiltBody = config.items.some((item) => item.includeBody || item.customPieces.length > 0 || item.floorEnabled);
   const hasShaped = config.items.some((item) => item.shapedSides);
-  const hasMdfLetters = config.items.some(
-    (item) => (item.lettersKind === "flat_cut" || item.lettersKind === "embossed_2d") && (item.lettersKind === "embossed_2d" || item.lettersMaterialId.startsWith("mdf-")),
-  );
-  const hasAcrylicOrPvcLaser = config.items.some(
-    (item) =>
+  const hasMdfLetters = config.items.some((item) => {
+    const hKind = effectiveHeaderLettersKind(item);
+    const sKind = effectiveSideLettersKind(item);
+    const hMdf = (hKind === "flat_cut" || hKind === "embossed_2d") && (hKind === "embossed_2d" || item.lettersMaterialId.startsWith("mdf-"));
+    const sMdf = (sKind === "flat_cut" || sKind === "embossed_2d") && (sKind === "embossed_2d" || item.sideLettersMaterialId.startsWith("mdf-"));
+    return hMdf || sMdf;
+  });
+  const hasAcrylicOrPvcLaser = config.items.some((item) => {
+    const hKind = effectiveHeaderLettersKind(item);
+    const sKind = effectiveSideLettersKind(item);
+    const hasBackOrFront3D =
+      (item.backKind !== "none" && (item.backBranding === "letters_3d" || item.backBranding === "both")) ||
+      item.frontBranding === "letters_3d" ||
+      item.frontBranding === "both";
+    return (
       item.shelfEdge === "plexi_polycarbonate" ||
       item.shelfEdge === "printed_plexi_strip" ||
       item.plexiTopBox ||
       item.headerKind === "lightbox" ||
-      (item.lettersKind !== "none" && !item.lettersMaterialId.startsWith("mdf-")),
-  );
+      (hKind !== "none" && !item.lettersMaterialId.startsWith("mdf-")) ||
+      (sKind !== "none" && !item.sideLettersMaterialId.startsWith("mdf-")) ||
+      hasBackOrFront3D
+    );
+  });
 
   // Carpentry / fabrication scales with boards + unit assembly
   const workshopHours = hasBuiltBody
     ? Math.max(2, roundHalf(totalBoardCount * 1.25 + totalUnits * 1.5))
-    : totalUnits > 0 && config.items.some((item) => item.preset === "dressing" || item.preset === "signage")
+    : totalUnits > 0 && (totalBoardCount > 0 || config.items.some((item) => item.preset === "dressing" || item.preset === "signage"))
       ? Math.max(1, roundHalf(totalUnits * 1))
       : 0;
 
@@ -526,7 +701,14 @@ export function suggestLaborHours(
   const laserHours = hasAcrylicOrPvcLaser ? Math.max(0.5, roundHalf(totalUnits * 0.5)) : 0;
 
   // Artwork preparation when printing or 3D signage is enabled
-  const hasLetters = config.items.some((item) => item.lettersKind !== "none");
+  const hasLetters = config.items.some(
+    (item) =>
+      effectiveHeaderLettersKind(item) !== "none" ||
+      effectiveSideLettersKind(item) !== "none" ||
+      (item.backKind !== "none" && (item.backBranding === "letters_3d" || item.backBranding === "both")) ||
+      item.frontBranding === "letters_3d" ||
+      item.frontBranding === "both",
+  );
   const artworkHours = totalPrintM2 > 0 || hasLetters ? Math.max(0.5, roundHalf(0.5 + totalPrintM2 * 0.1)) : 0;
 
   return { workshopHours, paintHours, cncHours, laserHours, artworkHours };
@@ -745,7 +927,7 @@ export function compileManualQuote(
     }
 
     // Perforated metal back (powder-coated)
-    if (item.includeBody && item.backKind === "metal_perforated") {
+    if (item.backKind === "metal_perforated") {
       const backM2 = round2(wM * hM * qty);
       pushEstimate(
         "metal-back",
@@ -817,28 +999,51 @@ export function compileManualQuote(
 
     // Header lightbox frame & LEDs
     if (item.headerKind === "lightbox") {
-      const boxM2 = Math.max(0.25, round2(wM * (item.headerHeightCm / 100) * qty));
+      const headerWcm = item.headerWidthCm ?? item.widthCm;
+      const boxM2 = Math.max(0.25, round2((headerWcm / 100) * (item.headerHeightCm / 100) * qty));
       pushFromBook("lightbox", "ltg-lightbox", boxM2, {
         item: targetItem,
-        description: `Header lightbox frame & LEDs (${item.widthCm} × ${item.headerHeightCm} cm)`,
+        description: `Header lightbox frame & LEDs (${headerWcm} × ${item.headerDepthCm} × ${item.headerHeightCm} cm)`,
       });
     }
 
-    // 3D letters: built-up fabrication & standoffs
-    if (item.lettersKind === "built_up") {
+    // 3D letters on header: built-up fabrication & standoffs
+    const headerLettersKind = effectiveHeaderLettersKind(item);
+    if (headerLettersKind === "built_up") {
       const perLetterCents = item.lettersLit ? 4000 : 2500;
       pushEstimate(
         "built-up-letters",
-        item.lettersLit ? "Built-up 3D lit letters (acrylic/metal returns)" : "Built-up 3D hollow letters",
+        item.lettersLit ? "Header built-up 3D lit letters (acrylic/metal returns)" : "Header built-up 3D hollow letters",
         "graphics",
         item.lettersCount * qty,
         "each",
         perLetterCents,
-        { item: targetItem, reason: "Fabricated hollow 3D letters" },
+        { item: targetItem, reason: "Fabricated hollow 3D letters on header" },
       );
     }
-    if (item.lettersKind !== "none" && item.lettersStandoffs) {
+    if (headerLettersKind !== "none" && item.lettersStandoffs) {
       pushFromBook("standoffs", "hw-standoffs", item.lettersCount * 2 * qty, { item: targetItem });
+    }
+
+    // 3D letters on sides: built-up fabrication & standoffs
+    const sideLettersKind = effectiveSideLettersKind(item);
+    if (sideLettersKind === "built_up") {
+      const perLetterCents = item.sideLettersLit ? 4000 : 2500;
+      pushEstimate(
+        "side-built-up-letters",
+        item.sideLettersLit ? "Side built-up 3D lit letters (acrylic/metal returns)" : "Side built-up 3D hollow letters",
+        "graphics",
+        item.sideLettersCount * item.sideCount * qty,
+        "each",
+        perLetterCents,
+        { item: targetItem, reason: `Fabricated hollow 3D letters on ${item.sideCount} side(s)` },
+      );
+    }
+    if (sideLettersKind !== "none" && item.sideLettersStandoffs) {
+      pushFromBook("side-standoffs", "hw-standoffs", item.sideLettersCount * 2 * item.sideCount * qty, {
+        item: targetItem,
+        description: "Chrome standoffs for side 3D letters",
+      });
     }
 
     // Acrylic glue when plexi top box is enabled
@@ -850,7 +1055,9 @@ export function compileManualQuote(
     const itemPrintM2 = round2(printAreaM2ForItem(item) * qty);
     totalPrintM2 = round2(totalPrintM2 + itemPrintM2);
     if (itemPrintM2 > 0) {
-      const media = item.printEnabled ? item.printType : "backlit";
+      const media = item.headerKind === "lightbox" && item.printType === "vinyl_laminated" && item.sideBranding !== "print" && item.sideBranding !== "both"
+        ? "backlit"
+        : item.printType;
       pushFromBook("print", "gfx-print", itemPrintM2, {
         item: targetItem,
         description: printLabel(media),
