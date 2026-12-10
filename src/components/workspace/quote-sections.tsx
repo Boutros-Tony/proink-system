@@ -52,10 +52,19 @@ function PriceInput({ label, cents, onCommit }: { label: string; cents: number; 
   );
 }
 
+function splitSpecLine(spec: string): { label: string | null; value: string } {
+  const idx = spec.indexOf(":");
+  if (idx > 0 && idx < 28) {
+    return { label: spec.slice(0, idx).trim(), value: spec.slice(idx + 1).trim() };
+  }
+  return { label: null, value: spec };
+}
+
 function Row({ rows, index, canReadPrices }: { rows: QuoteSection[]; index: number; canReadPrices: boolean }) {
   const row = rows[index];
   const mark = sectionMark(rows, index);
   const name = mark ? `Item ${mark}` : row.title;
+  const showSpecs = row.specs.length > 0;
 
   function save(change: Parameters<typeof editSection>[2]) {
     const current = getCosting();
@@ -63,54 +72,76 @@ function Row({ rows, index, canReadPrices }: { rows: QuoteSection[]; index: numb
   }
 
   return (
-    <li className="flex items-center gap-2.5 py-2">
-      {mark ? (
-        <span
-          title={`Item ${mark}`}
-          className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-[11px] font-semibold text-accent"
-        >
-          {mark}
-        </span>
-      ) : (
-        <span
-          title={row.title}
-          aria-hidden="true"
-          className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-accent"
-        >
-          <Truck size={13} strokeWidth={2.1} />
-        </span>
-      )}
-      <input
-        key={row.title}
-        aria-label={`${name} name`}
-        defaultValue={row.title}
-        maxLength={120}
-        onBlur={(event) => {
-          const title = event.currentTarget.value.trim();
-          if (title && title !== row.title) save({ title, titleEdited: true });
-          else event.currentTarget.value = row.title;
-        }}
-        onKeyDown={blurOnEnter}
-        className="-ml-1 min-w-0 flex-1 truncate rounded-lg border border-transparent bg-transparent px-2 py-1 text-[13.5px] font-medium text-ink transition-colors outline-none hover:border-line hover:bg-raised/40 focus:border-accent-line focus:bg-panel"
-      />
-      {canReadPrices && row.sellEdited ? (
-        <button
-          type="button"
-          onClick={() => save({ sellEdited: false })}
-          aria-label={`Reset ${name} price`}
-          title="Reset to calculated price"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-accent transition-colors hover:bg-accent-soft"
-        >
-          <Undo2 size={13} strokeWidth={2.25} aria-hidden="true" />
-        </button>
+    <li className="py-2">
+      <div className="flex items-center gap-2.5">
+        {mark ? (
+          <span
+            title={`Item ${mark}`}
+            className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-[11px] font-semibold text-accent"
+          >
+            {mark}
+          </span>
+        ) : (
+          <span
+            title={row.title}
+            aria-hidden="true"
+            className="inline-flex h-6 w-7 shrink-0 items-center justify-center rounded-md border border-accent-line/60 bg-accent-soft/80 text-accent"
+          >
+            <Truck size={13} strokeWidth={2.1} />
+          </span>
+        )}
+        <input
+          key={row.title}
+          aria-label={`${name} name`}
+          defaultValue={row.title}
+          maxLength={120}
+          onBlur={(event) => {
+            const title = event.currentTarget.value.trim();
+            if (title && title !== row.title) save({ title, titleEdited: true });
+            else event.currentTarget.value = row.title;
+          }}
+          onKeyDown={blurOnEnter}
+          className="-ml-1 min-w-0 flex-1 truncate rounded-lg border border-transparent bg-transparent px-2 py-1 text-[13.5px] font-medium text-ink transition-colors outline-none hover:border-line hover:bg-raised/40 focus:border-accent-line focus:bg-panel"
+        />
+        {canReadPrices && row.sellEdited ? (
+          <button
+            type="button"
+            onClick={() => save({ sellEdited: false })}
+            aria-label={`Reset ${name} price`}
+            title="Reset to calculated price"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-accent transition-colors hover:bg-accent-soft"
+          >
+            <Undo2 size={13} strokeWidth={2.25} aria-hidden="true" />
+          </button>
+        ) : null}
+        {canReadPrices ? (
+          <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
+        ) : (
+          <span className="w-28 shrink-0 py-1.5 pr-2.5 text-right font-mono text-[13.5px] font-semibold text-muted tabular-nums">
+            {PRICE_DASH}
+          </span>
+        )}
+      </div>
+
+      {showSpecs ? (
+        <dl className="mt-1.5 ml-9.5 space-y-1 border-l-2 border-line/80 pl-2.5 text-[11.5px] leading-4">
+          {row.specs.map((spec, specIndex) => {
+            const { label, value } = splitSpecLine(spec);
+            return (
+              <div key={`${row.id}-spec-${specIndex}`} className="grid grid-cols-[6.5rem_1fr] gap-2">
+                {label ? (
+                  <>
+                    <dt className="font-medium text-subtle">{label}</dt>
+                    <dd className="text-muted">{value}</dd>
+                  </>
+                ) : (
+                  <dd className="col-span-2 text-muted">{value}</dd>
+                )}
+              </div>
+            );
+          })}
+        </dl>
       ) : null}
-      {canReadPrices ? (
-        <PriceInput label={`${name} price`} cents={row.sellCents} onCommit={(sellCents) => save({ sellCents, sellEdited: true })} />
-      ) : (
-        <span className="w-28 shrink-0 py-1.5 pr-2.5 text-right font-mono text-[13.5px] font-semibold text-muted tabular-nums">
-          {PRICE_DASH}
-        </span>
-      )}
     </li>
   );
 }

@@ -43,6 +43,7 @@ import {
   type DeliveryZone,
   type DieCutKind,
   type DoorLatchKind,
+  type FootrailMountKind,
   type HardwarePack,
   type HeaderStyle,
   type HookStyleKind,
@@ -234,6 +235,15 @@ function PillGroup<T extends string>({
   );
 }
 
+function FieldTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
+  return (
+    <div className="mb-2 flex items-center justify-between gap-2">
+      <span className="text-[13px] font-semibold tracking-tight text-ink">{children}</span>
+      {right ? <span className="shrink-0 text-[11px] text-muted">{right}</span> : null}
+    </div>
+  );
+}
+
 function YesNoChoice({
   label,
   value,
@@ -249,7 +259,7 @@ function YesNoChoice({
 }) {
   return (
     <div>
-      {label ? <span className="mb-1.5 block text-[11px] font-medium text-muted">{label}</span> : null}
+      {label ? <span className="mb-2 block text-[13px] font-semibold tracking-tight text-ink">{label}</span> : null}
       <div className="grid grid-cols-2 gap-1.5">
         <button
           type="button"
@@ -321,9 +331,10 @@ function NumberInput({
   value,
   unit,
   min = 0,
-  max = 5000,
-  step = 1,
+  max = 10000,
   placeholder,
+  minMessage,
+  maxMessage,
   onChange,
 }: {
   label: string;
@@ -333,32 +344,86 @@ function NumberInput({
   max?: number;
   step?: number;
   placeholder?: string;
+  minMessage?: string;
+  maxMessage?: string;
   onChange: (next: number) => void;
 }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = draft ?? (Number.isFinite(value) ? String(value) : "");
+
+  const errorMessage = useMemo(() => {
+    if (draft === null) return null;
+    const trimmed = draft.trim().replace(",", ".");
+    if (trimmed === "") return "Enter a value";
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return "Numbers only";
+    if (parsed < min) return minMessage ?? `Min ${min}${unit ? ` ${unit}` : ""}`;
+    if (parsed > max) return maxMessage ?? `Max ${max}${unit ? ` ${unit}` : ""}`;
+    return null;
+  }, [draft, min, max, unit, minMessage, maxMessage]);
+
+  function handleBlur() {
+    if (draft === null) return;
+    const trimmed = draft.trim().replace(",", ".");
+    if (trimmed === "") {
+      // Keep draft open with small message if left empty, or let user see why it wasn't applied
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+      if (parsed !== value) onChange(parsed);
+      setDraft(null);
+    }
+    // If invalid/out-of-range, keep user's typed text & show the small message explaining why!
+  }
+
   return (
-    <label className="block text-[11px] font-medium text-muted">
+    <label className="block text-xs font-medium text-muted">
       <span>{label}</span>
       <div className="relative mt-1 flex items-center">
         <input
-          type="number"
-          min={min}
-          max={max}
-          step={step}
-          value={Number.isFinite(value) ? value : 0}
+          type="text"
+          inputMode="decimal"
+          value={shown}
           placeholder={placeholder}
-          onChange={(event) => {
-            const parsed = Number(event.target.value);
-            if (!Number.isFinite(parsed)) return;
-            onChange(Math.max(min, Math.min(max, parsed)));
+          onFocus={(event) => {
+            if (draft === null) {
+              setDraft(Number.isFinite(value) ? String(value) : "");
+            }
+            event.currentTarget.select();
           }}
-          className="field py-1.5 pr-9 font-mono text-xs tabular-nums"
+          onChange={(event) => {
+            const raw = event.target.value;
+            setDraft(raw);
+            const normalized = raw.trim().replace(",", ".");
+            if (normalized === "" || normalized.endsWith(".")) return;
+            const parsed = Number(normalized);
+            if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+              onChange(parsed);
+            }
+          }}
+          onBlur={handleBlur}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              setDraft(null);
+              event.currentTarget.blur();
+            }
+          }}
+          className={`field py-2 pr-10 font-mono text-[13px] tabular-nums ${
+            errorMessage ? "border-danger text-danger focus:border-danger" : ""
+          }`}
         />
         {unit ? (
-          <span className="pointer-events-none absolute right-2.5 font-mono text-[10.5px] text-subtle">
+          <span className="pointer-events-none absolute right-2.5 font-mono text-[11px] text-subtle">
             {unit}
           </span>
         ) : null}
       </div>
+      {errorMessage ? (
+        <span className="mt-1 block text-[11px] font-medium text-danger">{errorMessage}</span>
+      ) : null}
     </label>
   );
 }
@@ -508,8 +573,7 @@ export function ItemSections({
   onConfigChange: (patch: Partial<ManualQuoteConfig>) => void;
 }) {
   const canReadPrices = useCanReadPrices();
-  const [sideCustomMatOpen, setSideCustomMatOpen] = useState(false);
-  const [headerCustomMatOpen, setHeaderCustomMatOpen] = useState(false);
+  const [baseMatOpen, setBaseMatOpen] = useState(false);
   const answered = useMemo(() => new Set(item.answeredSteps), [item.answeredSteps]);
 
   const hookOptions = useMemo<SelectOption[]>(() => {
@@ -577,17 +641,22 @@ export function ItemSections({
     ? formatMaterialLabel(item.bodyMaterial, item.bodyThicknessMm, item.bodyMaterialId, priceBook)
     : "No main body";
 
-  const hasCustomSideMat = item.sideMaterial !== undefined || item.sideThicknessMm !== undefined || item.sideMaterialId !== undefined;
   const effectiveSideMat = item.sideMaterial ?? item.bodyMaterial;
   const effectiveSideT = item.sideThicknessMm ?? item.bodyThicknessMm;
   const effectiveSideMatId = item.sideMaterial !== undefined ? item.sideMaterialId : item.sideMaterialId ?? item.bodyMaterialId;
   const sideMatSummary = formatMaterialLabel(effectiveSideMat, effectiveSideT, effectiveSideMatId, priceBook);
 
-  const hasCustomHeaderMat = item.headerMaterial !== undefined || item.headerThicknessMm !== undefined || item.headerMaterialId !== undefined;
+  const effectiveBackMat = item.backMaterial ?? item.bodyMaterial;
+  const effectiveBackT = item.backThicknessMm ?? item.bodyThicknessMm;
+  const effectiveBackMatId = item.backMaterial !== undefined ? item.backMaterialId : item.backMaterialId ?? item.bodyMaterialId;
+  const backMatSummary = formatMaterialLabel(effectiveBackMat, effectiveBackT, effectiveBackMatId, priceBook);
+
   const effectiveHeaderMat = item.headerMaterial ?? item.bodyMaterial;
   const effectiveHeaderT = item.headerThicknessMm ?? item.bodyThicknessMm;
   const effectiveHeaderMatId = item.headerMaterial !== undefined ? item.headerMaterialId : item.headerMaterialId ?? item.bodyMaterialId;
   const headerMatSummary = formatMaterialLabel(effectiveHeaderMat, effectiveHeaderT, effectiveHeaderMatId, priceBook);
+
+  const shelfMatSummary = formatMaterialLabel(item.shelfMaterial, item.shelfThicknessMm, item.shelfMaterialId, priceBook);
 
   const hooksAllowed = item.backKind === "metal_perforated";
 
@@ -596,11 +665,11 @@ export function ItemSections({
   const anyPrint = hasAnyPrintOnItem(item);
 
   const defaultBodyH = Math.max(
-    10,
+    1,
     Math.round((item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)) * 10) / 10,
   );
-  const effectiveSideD = item.sideDepthCm ?? item.depthCm;
-  const effectiveSideH = item.sideHeightCm ?? defaultBodyH;
+  const effectiveSideD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm);
+  const effectiveSideH = Math.min(item.heightCm, item.sideHeightCm ?? defaultBodyH);
   const effectiveHeaderW = item.headerWidthCm ?? item.widthCm;
 
   const sidePrintM2 = Math.round(item.sideCount * (effectiveSideD / 100) * (effectiveSideH / 100) * 100) / 100;
@@ -660,9 +729,9 @@ export function ItemSections({
   };
   const effectiveDieCut: DieCutKind = item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none";
 
-  const basicsSummary = `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm · ${bodyMatSummary}`;
+  const basicsSummary = `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm (W × D × H)`;
   const sideExtrasSummary = [
-    hasCustomSideMat ? sideMatSummary : null,
+    sideMatSummary,
     brandingLabel(item.sideBranding),
     effectiveDieCut !== "none" ? `${effectiveDieCut.toUpperCase()} die-cut` : null,
     item.sidePlexi ? "Plexi" : null,
@@ -677,15 +746,15 @@ export function ItemSections({
   const backSummary =
     item.backKind === "none"
       ? "Open / no back"
-      : `${item.backKind === "mdf_6" ? "Wood / MDF 6 mm" : item.backKind === "same_board" ? `Wood / Same board (${item.bodyThicknessMm} mm)` : "Perforated metal"} · ${brandingLabel(item.backBranding)}`;
+      : `${item.backKind === "mdf_6" ? "MDF 6 mm" : item.backKind === "same_board" ? backMatSummary : "Perforated metal"} · ${brandingLabel(item.backBranding)}`;
   const headerSummary =
     headerStyle === "none"
       ? "No header"
-      : `${headerStyleSummary[headerStyle]} · ${effectiveHeaderW}×${item.headerDepthCm}×${item.headerHeightCm} cm`;
+      : `${headerStyleSummary[headerStyle]} · ${headerMatSummary} · ${effectiveHeaderW}×${item.headerDepthCm}×${item.headerHeightCm} cm`;
   const shelvesSummary =
     item.shelfCount === 0
       ? "No shelves"
-      : `${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${item.shelfDepthCm} cm deep)${item.ledUnderShelves ? " · LED" : ""}${item.shelfEdge !== "none" ? " · price strip" : ""}`;
+      : `${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} · ${shelfMatSummary} (${item.shelfDepthCm} cm deep)${item.ledUnderShelves ? " · LED" : ""}`;
   const hooksSummary = !hooksAllowed
     ? item.backKind === "none"
       ? "Not available (no back panel)"
@@ -721,12 +790,12 @@ export function ItemSections({
 
   return (
     <div className="space-y-2.5">
-      {/* 1. SIZE & MATERIAL (No MDF toggle — direct material selection) */}
+      {/* 1. STAND SIZE (Pure overall dimensions — each section picks its own material) */}
       <StepCard
         stepNumber={1}
         stepId="basics"
         icon={Ruler}
-        title="Size & Material"
+        title="Stand Size"
         summary={basicsSummary}
         done={answered.has("basics")}
         open={openStep === "basics"}
@@ -734,66 +803,54 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("basics")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Overall stand dimensions (cm)</span>
-          <div className="grid grid-cols-3 gap-2">
-            <NumberInput label="Width (W)" value={item.widthCm} unit="cm" min={10} max={2000} onChange={(v) => onItemChange({ widthCm: v })} />
+          <FieldTitle right="Centimeters (cm)">Overall stand dimensions</FieldTitle>
+          <div className="grid grid-cols-3 gap-2.5">
+            <NumberInput
+              label="Width (W)"
+              value={item.widthCm}
+              unit="cm"
+              min={0.1}
+              max={10000}
+              minMessage="Must be greater than 0 cm"
+              onChange={(v) => onItemChange({ widthCm: v })}
+            />
             <NumberInput
               label="Depth (D)"
               value={item.depthCm}
               unit="cm"
-              min={5}
-              max={2000}
+              min={0.1}
+              max={10000}
+              minMessage="Must be greater than 0 cm"
               onChange={(v) =>
                 onItemChange({
                   depthCm: v,
-                  shelfDepthCm: Math.min(item.shelfDepthCm, Math.max(10, v - 3)),
+                  ...(item.sideDepthCm !== undefined && item.sideDepthCm > v ? { sideDepthCm: v } : {}),
+                  ...(item.shelfDepthCm > v ? { shelfDepthCm: v } : {}),
                 })
               }
             />
-            <NumberInput label="Height (H)" value={item.heightCm} unit="cm" min={10} max={1000} onChange={(v) => onItemChange({ heightCm: v })} />
+            <NumberInput
+              label="Height (H)"
+              value={item.heightCm}
+              unit="cm"
+              min={0.1}
+              max={10000}
+              minMessage="Must be greater than 0 cm"
+              onChange={(v) =>
+                onItemChange({
+                  heightCm: v,
+                  ...(item.sideHeightCm !== undefined && item.sideHeightCm > v ? { sideHeightCm: v } : {}),
+                })
+              }
+            />
           </div>
-        </div>
-
-        <div>
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-ink">Choose material &amp; thickness</span>
-            <span className="text-[10.5px] text-muted">From Price Book</span>
-          </div>
-          <MaterialThicknessPicker
-            priceBook={priceBook}
-            material={item.bodyMaterial}
-            materialId={item.bodyMaterialId}
-            thicknessMm={item.bodyThicknessMm}
-            active={item.includeBody}
-            onSelect={(next) =>
-              onItemChange({
-                includeBody: true,
-                bodyMaterial: next.material,
-                bodyMaterialId: next.materialId,
-                bodyThicknessMm: next.thicknessMm,
-                shelfMaterial: next.material,
-                shelfMaterialId: next.materialId,
-                shelfThicknessMm: next.thicknessMm,
-              })
-            }
-            extraActions={
-              <button
-                type="button"
-                onClick={() => onItemChange({ includeBody: !item.includeBody })}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  !item.includeBody
-                    ? "border-accent bg-accent-soft text-accent shadow-soft"
-                    : "border-line bg-bg text-subtle hover:border-line-strong hover:text-ink"
-                }`}
-              >
-                <span>No main body (dressing / sign)</span>
-              </button>
-            }
-          />
+          <p className="mt-2 text-[11.5px] text-muted">
+            You&apos;ll choose the exact material &amp; thickness for each part (sides, back, header, shelves) in the next steps.
+          </p>
         </div>
       </StepCard>
 
-      {/* 2. SIDES (Count, W/D/H in cm, Print or 3D Letters on Sides) */}
+      {/* 2. SIDES (Count, Material & Thickness, D/H capped by stand size, Branding, Plexi, Lighting) */}
       <StepCard
         stepNumber={2}
         stepId="sides"
@@ -806,7 +863,7 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("sides")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Does this stand have side panels?</span>
+          <FieldTitle>Does this stand have side panels?</FieldTitle>
           <PillGroup<string>
             columns={3}
             value={String(item.sideCount)}
@@ -827,100 +884,74 @@ export function ItemSections({
 
         {item.sideCount > 0 ? (
           <>
-            {/* Side material & thickness */}
-            <div className="space-y-2">
-              <span className="block text-[11px] font-semibold text-ink">Sides material &amp; thickness</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSideCustomMatOpen(false);
-                    onItemChange({
-                      sideMaterial: undefined,
-                      sideMaterialId: undefined,
-                      sideThicknessMm: undefined,
-                    });
-                  }}
-                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
-                    !hasCustomSideMat && !sideCustomMatOpen
-                      ? "border-accent bg-accent-soft text-accent shadow-soft"
-                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
-                  }`}
-                >
-                  <span className="block text-xs font-semibold leading-4">Same as body</span>
-                  <span className="mt-0.5 block truncate text-[10px] text-muted">{bodyMatSummary}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSideCustomMatOpen((open) => !open)}
-                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
-                    hasCustomSideMat || sideCustomMatOpen
-                      ? "border-accent bg-accent-soft text-accent shadow-soft"
-                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
-                  }`}
-                >
-                  <span className="block text-xs font-semibold leading-4">Different material</span>
-                  <span className="mt-0.5 block truncate text-[10px] text-muted">
-                    {hasCustomSideMat ? sideMatSummary : "Pick material & mm"}
-                  </span>
-                </button>
-              </div>
-
-              {hasCustomSideMat || sideCustomMatOpen ? (
-                <MaterialThicknessPicker
-                  priceBook={priceBook}
-                  material={effectiveSideMat}
-                  materialId={effectiveSideMatId}
-                  thicknessMm={effectiveSideT}
-                  onSelect={(next) => {
-                    onItemChange({
-                      sideMaterial: next.material,
-                      sideMaterialId: next.materialId,
-                      sideThicknessMm: next.thicknessMm,
-                    });
-                  }}
-                />
-              ) : null}
+            {/* Side material & thickness (directly selectable per section) */}
+            <div>
+              <FieldTitle right="From Price Book">Sides material &amp; thickness</FieldTitle>
+              <MaterialThicknessPicker
+                priceBook={priceBook}
+                material={effectiveSideMat}
+                materialId={effectiveSideMatId}
+                thicknessMm={effectiveSideT}
+                onSelect={(next) => {
+                  onItemChange({
+                    sideMaterial: next.material,
+                    sideMaterialId: next.materialId,
+                    sideThicknessMm: next.thicknessMm,
+                    // Keep stand carcass material aligned when no separate body override was picked
+                    ...(item.includeBody && !baseMatOpen
+                      ? {
+                          bodyMaterial: next.material,
+                          bodyMaterialId: next.materialId,
+                          bodyThicknessMm: next.thicknessMm,
+                        }
+                      : {}),
+                  });
+                }}
+              />
             </div>
 
             <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-ink">Side panel dimensions (cm)</span>
+                <span className="text-[13px] font-semibold tracking-tight text-ink">Side panel dimensions (cm)</span>
                 {item.sideDepthCm !== undefined || item.sideHeightCm !== undefined ? (
                   <button
                     type="button"
                     onClick={() => onItemChange({ sideDepthCm: undefined, sideHeightCm: undefined })}
-                    className="text-[10.5px] font-medium text-accent hover:underline"
+                    className="text-xs font-medium text-accent hover:underline"
                   >
                     Match stand size
                   </button>
                 ) : (
-                  <span className="font-mono text-[10.5px] text-muted">{sideMatSummary}</span>
+                  <span className="font-mono text-[11px] text-muted">Max D: {item.depthCm} cm</span>
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 <NumberInput
-                  label="Depth (D)"
+                  label={`Depth (D) — max ${item.depthCm} cm`}
                   value={effectiveSideD}
                   unit="cm"
-                  min={5}
-                  max={2000}
-                  onChange={(v) => onItemChange({ sideDepthCm: v })}
+                  min={0.1}
+                  max={item.depthCm}
+                  minMessage="Must be greater than 0 cm"
+                  maxMessage={`Cannot exceed stand depth (${item.depthCm} cm)`}
+                  onChange={(v) => onItemChange({ sideDepthCm: Math.min(item.depthCm, v) })}
                 />
                 <NumberInput
-                  label="Height (H)"
+                  label={`Height (H) — max ${item.heightCm} cm`}
                   value={effectiveSideH}
                   unit="cm"
-                  min={10}
-                  max={1000}
-                  onChange={(v) => onItemChange({ sideHeightCm: v })}
+                  min={0.1}
+                  max={item.heightCm}
+                  minMessage="Must be greater than 0 cm"
+                  maxMessage={`Cannot exceed stand height (${item.heightCm} cm)`}
+                  onChange={(v) => onItemChange({ sideHeightCm: Math.min(item.heightCm, v) })}
                 />
               </div>
             </div>
 
             {/* Die-cut CNC / Laser */}
             <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Die-cut (CNC / Laser)</span>
+              <FieldTitle>Die-cut (CNC / Laser)</FieldTitle>
               <PillGroup<DieCutKind>
                 columns={3}
                 value={effectiveDieCut}
@@ -940,7 +971,7 @@ export function ItemSections({
 
             {/* Vinyl / 3D branding on sides */}
             <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Vinyl / 3D branding on sides</span>
+              <FieldTitle>Vinyl / 3D branding on sides</FieldTitle>
               <PillGroup<SurfaceBrandingKind>
                 columns={4}
                 value={item.sideBranding}
@@ -1028,7 +1059,7 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("back")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Choose back panel type</span>
+          <FieldTitle>Choose back panel type</FieldTitle>
           <PillGroup<BackKind>
             columns={2}
             value={item.backKind}
@@ -1042,22 +1073,41 @@ export function ItemSections({
             }
             options={[
               { value: "mdf_6", label: "MDF 6 mm", hint: "Standard closed back (no hooks)" },
-              { value: "same_board", label: `Same board (${item.bodyThicknessMm} mm)`, hint: "Heavy-duty (no hooks)" },
+              { value: "same_board", label: "Board / Custom material", hint: "Choose exact material & mm below" },
               { value: "metal_perforated", label: "Perforated metal", hint: "Powder-coated — supports hooks" },
               { value: "none", label: "Open / No back", hint: "See-through or existing wall" },
             ]}
           />
           {item.backKind === "metal_perforated" ? (
-            <p className="mt-2 rounded-lg border border-success/30 bg-success-soft/60 px-2.5 py-1.5 text-[11px] font-medium text-success">
+            <p className="mt-2 rounded-lg border border-success/30 bg-success-soft/60 px-2.5 py-1.5 text-xs font-medium text-success">
               Perforated metal selected — display hooks are unlocked in Step 6.
             </p>
           ) : null}
         </div>
 
+        {item.backKind === "same_board" ? (
+          <div>
+            <FieldTitle right="From Price Book">Back panel material &amp; thickness</FieldTitle>
+            <MaterialThicknessPicker
+              priceBook={priceBook}
+              material={effectiveBackMat}
+              materialId={effectiveBackMatId}
+              thicknessMm={effectiveBackT}
+              onSelect={(next) =>
+                onItemChange({
+                  backMaterial: next.material,
+                  backMaterialId: next.materialId,
+                  backThicknessMm: next.thicknessMm,
+                })
+              }
+            />
+          </div>
+        ) : null}
+
         {item.backKind !== "none" ? (
           <>
             <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Branding on back panel</span>
+              <FieldTitle>Branding on back panel</FieldTitle>
               <PillGroup<SurfaceBrandingKind>
                 columns={4}
                 value={item.backBranding}
@@ -1088,7 +1138,7 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("header")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Header style</span>
+          <FieldTitle>Header style</FieldTitle>
           <PillGroup<HeaderStyle>
             columns={2}
             value={headerStyle}
@@ -1159,75 +1209,37 @@ export function ItemSections({
 
         {item.headerKind !== "none" ? (
           <>
-            {/* Header material & thickness */}
-            <div className="space-y-2">
-              <span className="block text-[11px] font-semibold text-ink">Header material &amp; thickness</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHeaderCustomMatOpen(false);
-                    onItemChange({
-                      headerMaterial: undefined,
-                      headerMaterialId: undefined,
-                      headerThicknessMm: undefined,
-                    });
-                  }}
-                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
-                    !hasCustomHeaderMat && !headerCustomMatOpen
-                      ? "border-accent bg-accent-soft text-accent shadow-soft"
-                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
-                  }`}
-                >
-                  <span className="block text-xs font-semibold leading-4">Same as body</span>
-                  <span className="mt-0.5 block truncate text-[10px] text-muted">{bodyMatSummary}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHeaderCustomMatOpen((open) => !open)}
-                  className={`rounded-xl border px-2.5 py-2 text-left transition-all ${
-                    hasCustomHeaderMat || headerCustomMatOpen
-                      ? "border-accent bg-accent-soft text-accent shadow-soft"
-                      : "border-line bg-bg text-ink hover:border-line-strong hover:bg-raised/60"
-                  }`}
-                >
-                  <span className="block text-xs font-semibold leading-4">Different material</span>
-                  <span className="mt-0.5 block truncate text-[10px] text-muted">
-                    {hasCustomHeaderMat ? headerMatSummary : "Pick material & mm"}
-                  </span>
-                </button>
-              </div>
-
-              {hasCustomHeaderMat || headerCustomMatOpen ? (
-                <MaterialThicknessPicker
-                  priceBook={priceBook}
-                  material={effectiveHeaderMat}
-                  materialId={effectiveHeaderMatId}
-                  thicknessMm={effectiveHeaderT}
-                  onSelect={(next) => {
-                    onItemChange({
-                      headerMaterial: next.material,
-                      headerMaterialId: next.materialId,
-                      headerThicknessMm: next.thicknessMm,
-                    });
-                  }}
-                />
-              ) : null}
+            {/* Header material & thickness (directly selectable per section) */}
+            <div>
+              <FieldTitle right="From Price Book">Header material &amp; thickness</FieldTitle>
+              <MaterialThicknessPicker
+                priceBook={priceBook}
+                material={effectiveHeaderMat}
+                materialId={effectiveHeaderMatId}
+                thicknessMm={effectiveHeaderT}
+                onSelect={(next) => {
+                  onItemChange({
+                    headerMaterial: next.material,
+                    headerMaterialId: next.materialId,
+                    headerThicknessMm: next.thicknessMm,
+                  });
+                }}
+              />
             </div>
 
             <div className="rounded-xl border border-line bg-raised/30 p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-ink">Header dimensions (W × D × H cm)</span>
+                <span className="text-[13px] font-semibold tracking-tight text-ink">Header dimensions (W × D × H cm)</span>
                 {item.headerWidthCm !== undefined ? (
                   <button
                     type="button"
                     onClick={() => onItemChange({ headerWidthCm: undefined })}
-                    className="text-[10.5px] font-medium text-accent hover:underline"
+                    className="text-xs font-medium text-accent hover:underline"
                   >
                     Match stand width
                   </button>
                 ) : (
-                  <span className="text-[10px] text-muted">D ≥ 5 cm adds box returns</span>
+                  <span className="text-[11px] text-muted">D ≥ 5 cm adds box returns</span>
                 )}
               </div>
               <div className="grid grid-cols-3 gap-2">
@@ -1235,24 +1247,27 @@ export function ItemSections({
                   label="Width (W)"
                   value={effectiveHeaderW}
                   unit="cm"
-                  min={10}
-                  max={2000}
+                  min={0.1}
+                  max={10000}
+                  minMessage="Must be greater than 0 cm"
                   onChange={(v) => onItemChange({ headerWidthCm: v })}
                 />
                 <NumberInput
                   label="Depth (D)"
                   value={item.headerDepthCm}
                   unit="cm"
-                  min={1}
-                  max={200}
+                  min={0.1}
+                  max={1000}
+                  minMessage="Must be greater than 0 cm"
                   onChange={(v) => onItemChange({ headerDepthCm: v })}
                 />
                 <NumberInput
                   label="Height (H)"
                   value={item.headerHeightCm}
                   unit="cm"
-                  min={10}
-                  max={200}
+                  min={0.1}
+                  max={1000}
+                  minMessage="Must be greater than 0 cm"
                   onChange={(v) => onItemChange({ headerHeightCm: v })}
                 />
               </div>
@@ -1337,20 +1352,39 @@ export function ItemSections({
 
         {item.shelfCount > 0 ? (
           <>
+            <div>
+              <FieldTitle right="From Price Book">Shelves material &amp; thickness</FieldTitle>
+              <MaterialThicknessPicker
+                priceBook={priceBook}
+                material={item.shelfMaterial}
+                materialId={item.shelfMaterialId}
+                thicknessMm={item.shelfThicknessMm}
+                onSelect={(next) =>
+                  onItemChange({
+                    shelfMaterial: next.material,
+                    shelfMaterialId: next.materialId,
+                    shelfThicknessMm: next.thicknessMm,
+                  })
+                }
+              />
+            </div>
+
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <Stepper label="Number of shelves" value={item.shelfCount} min={1} max={30} onChange={(v) => onItemChange({ shelfCount: v })} />
               <NumberInput
-                label="Shelf depth"
-                value={item.shelfDepthCm}
+                label={`Shelf depth — max ${item.depthCm} cm`}
+                value={Math.min(item.depthCm, item.shelfDepthCm)}
                 unit="cm"
-                min={5}
-                max={200}
-                onChange={(v) => onItemChange({ shelfDepthCm: v })}
+                min={0.1}
+                max={item.depthCm}
+                minMessage="Must be greater than 0 cm"
+                maxMessage={`Cannot exceed stand depth (${item.depthCm} cm)`}
+                onChange={(v) => onItemChange({ shelfDepthCm: Math.min(item.depthCm, v) })}
               />
             </div>
 
             <div>
-              <span className="mb-1.5 block text-[11px] font-semibold text-ink">Shelf front / price edge</span>
+              <FieldTitle>Shelf front / price edge</FieldTitle>
               <PillGroup<ShelfEdgeKind>
                 columns={2}
                 value={item.shelfEdge}
@@ -1449,7 +1483,7 @@ export function ItemSections({
                 {/* Guided Hook Spec: Single/Double, Polycarbonate, Size, Qty */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hook type</span>
+                    <FieldTitle>Hook type</FieldTitle>
                     <PillGroup<HookStyleKind>
                       columns={2}
                       value={item.hookStyle}
@@ -1480,7 +1514,7 @@ export function ItemSections({
                 </div>
 
                 <div>
-                  <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hook size (length)</span>
+                  <FieldTitle>Hook size (length)</FieldTitle>
                   <div className="flex flex-wrap gap-1.5">
                     {HOOK_SIZES_CM.map((sizeCm) => (
                       <button
@@ -1555,7 +1589,7 @@ export function ItemSections({
       >
         {/* Base / Plinth */}
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Base / Plinth</span>
+          <FieldTitle>Base / Plinth</FieldTitle>
           <PillGroup<PlinthKind>
             value={item.plinthKind}
             onChange={(v) =>
@@ -1574,13 +1608,61 @@ export function ItemSections({
           />
           {item.plinthKind !== "none" && item.plinthKind !== "wheels" ? (
             <div className="mt-2 max-w-[160px]">
-              <NumberInput label="Plinth height" value={item.plinthHeightCm} unit="cm" min={4} max={60} onChange={(v) => onItemChange({ plinthHeightCm: v })} />
+              <NumberInput label="Plinth height" value={item.plinthHeightCm} unit="cm" min={1} max={60} onChange={(v) => onItemChange({ plinthHeightCm: v })} />
             </div>
           ) : null}
+
+          <div className="mt-2.5">
+            <button
+              type="button"
+              onClick={() => setBaseMatOpen((open) => !open)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs font-medium text-muted transition-colors hover:border-accent-line hover:text-ink"
+            >
+              <span>Base &amp; cabinet material: <strong className="text-ink">{bodyMatSummary}</strong></span>
+              <ChevronDown
+                size={12.5}
+                strokeWidth={2.2}
+                aria-hidden="true"
+                className={`transition-transform duration-150 ${baseMatOpen ? "rotate-180 text-accent" : ""}`}
+              />
+            </button>
+            {baseMatOpen ? (
+              <div className="mt-2 animate-pop">
+                <MaterialThicknessPicker
+                  priceBook={priceBook}
+                  material={item.bodyMaterial}
+                  materialId={item.bodyMaterialId}
+                  thicknessMm={item.bodyThicknessMm}
+                  active={item.includeBody}
+                  onSelect={(next) =>
+                    onItemChange({
+                      includeBody: true,
+                      bodyMaterial: next.material,
+                      bodyMaterialId: next.materialId,
+                      bodyThicknessMm: next.thicknessMm,
+                    })
+                  }
+                  extraActions={
+                    <button
+                      type="button"
+                      onClick={() => onItemChange({ includeBody: !item.includeBody })}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        !item.includeBody
+                          ? "border-accent bg-accent-soft text-accent shadow-soft"
+                          : "border-line bg-bg text-subtle hover:border-line-strong hover:text-ink"
+                      }`}
+                    >
+                      <span>No main carcass (dressing / sign)</span>
+                    </button>
+                  }
+                />
+              </div>
+            ) : null}
+          </div>
         </div>
 
-        {/* Footrail (Explicit Yes / No + Length) */}
-        <div className="border-t border-line/70 pt-3 space-y-2">
+        {/* Footrail (Explicit Yes / No + Mounting Type + Length) */}
+        <div className="border-t border-line/70 pt-3 space-y-2.5">
           <YesNoChoice
             label="Is there a stainless / metal footrail?"
             value={item.footrailMeters > 0}
@@ -1593,7 +1675,21 @@ export function ItemSections({
             }
           />
           {item.footrailMeters > 0 ? (
-            <div className="space-y-2 rounded-xl border border-line bg-raised/30 p-3">
+            <div className="space-y-3 rounded-xl border border-line bg-raised/30 p-3">
+              <div>
+                <FieldTitle>How is the footrail mounted?</FieldTitle>
+                <PillGroup<FootrailMountKind>
+                  columns={3}
+                  value={item.footrailMount}
+                  onChange={(mount) => onItemChange({ footrailMount: mount })}
+                  options={[
+                    { value: "attached", label: "Attached to stand", hint: "Brackets fixed on plinth" },
+                    { value: "detached", label: "Not attached", hint: "Floor-mounted posts" },
+                    { value: "both", label: "Stand + Floor", hint: "Heavy-duty (both)" },
+                  ]}
+                />
+              </div>
+
               <div className="flex items-end gap-2">
                 <div className="flex-1">
                   <NumberInput
@@ -1624,7 +1720,11 @@ export function ItemSections({
                 </div>
               </div>
               <p className="text-[11px] text-muted">
-                Auto-includes stainless tube, mounting brackets ({Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1)} pcs) &amp; end fittings.
+                {item.footrailMount === "detached"
+                  ? `Auto-includes stainless tube, floor stanchion posts (${Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1)} pcs) & floor flanges.`
+                  : item.footrailMount === "both"
+                    ? `Auto-includes stainless tube, combination stand + floor brackets (${Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1)} pcs) & anchor fittings.`
+                    : `Auto-includes stainless tube, stand-mounted brackets (${Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1)} pcs) & end caps.`}
               </p>
             </div>
           ) : null}
@@ -1632,7 +1732,7 @@ export function ItemSections({
 
         {/* Front / Footer Branding */}
         <div className="border-t border-line/70 pt-3">
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Front / Footer branding</span>
+          <FieldTitle>Front / Footer branding</FieldTitle>
           <PillGroup<SurfaceBrandingKind>
             columns={4}
             value={item.frontBranding}
@@ -1728,7 +1828,7 @@ export function ItemSections({
         {/* LED Lighting */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-ink">Lighting &amp; Electrical</span>
+            <span className="text-[13px] font-semibold tracking-tight text-ink">Lighting &amp; Electrical</span>
             {ledM > 0 ? (
               <span className="rounded-full bg-accent-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-accent">
                 {ledM} m LED · Driver auto-sized
@@ -1801,7 +1901,7 @@ export function ItemSections({
 
         {/* Flooring */}
         <div className="border-t border-line/70 pt-3 space-y-2">
-          <span className="block text-[11px] font-semibold text-ink">Flooring / Platform</span>
+          <FieldTitle>Flooring / Platform</FieldTitle>
           <PillGroup<string>
             columns={3}
             value={!item.floorEnabled ? "none" : item.floorKind}
@@ -1849,7 +1949,7 @@ export function ItemSections({
         onConfirm={() => onConfirmStep("delivery_labor")}
       >
         <div>
-          <span className="mb-1.5 block text-[11px] font-semibold text-ink">Hardware &amp; consumables pack</span>
+          <FieldTitle>Hardware &amp; consumables pack</FieldTitle>
           <PillGroup<HardwarePack>
             columns={4}
             value={config.hardwarePack}
@@ -1908,7 +2008,7 @@ export function ItemSections({
         {/* Delivery location (Beirut vs Out of Beirut -> City) + Editable delivery rate + Lead time */}
         <div className="space-y-2.5 rounded-xl border border-line bg-raised/30 p-3">
           <div>
-            <span className="mb-1.5 block text-[11px] font-semibold text-ink">Delivery location</span>
+            <FieldTitle>Delivery location</FieldTitle>
             <PillGroup<DeliveryZone>
               columns={2}
               value={config.deliveryZone}

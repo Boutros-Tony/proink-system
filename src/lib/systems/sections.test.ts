@@ -5,7 +5,7 @@ import type { DesignDocument } from "./modular/schema";
 import type { CostLine } from "./costing";
 import { buildQuotationPdf } from "../production/pdf";
 import { placeElements } from "./modular/elements";
-import { buildSections, clientSections, editSection, emptyQuoteMeta, quoteTotals, sectionMark, sellCents, standSizeText } from "./sections";
+import { buildSections, clientSections, deriveQuoteTitle, editSection, emptyQuoteMeta, quoteTotals, sectionMark, sellCents, standSizeText } from "./sections";
 
 function line(key: string, group: CostLine["group"], description: string, totalCents: number): CostLine {
   return {
@@ -207,5 +207,84 @@ describe("quotation sections", () => {
     expect(rows[0].costCents).toBe(5000);
     const untitled = buildSections(createEmptyDesign(), [line("extra:labor", "labor", "Workshop labor", 5000)], 0, emptyQuoteMeta());
     expect(untitled.map((row) => row.title)).toEqual(["Stand"]);
+  });
+
+  it("generates clean structured specs for chat-priced items and filters internal consumables", () => {
+    const document = createEmptyDesign();
+    document.groups = { "item-stand": "Pharmacy Stand" };
+    const lines = [
+      { ...line("cut-1", "materials", "MDF 17 mm, 3660 × 1830", 8000), item: "item-stand" },
+      { ...line("gfx-1", "graphics", "Branding vinyl high-resolution", 4500), unit: "m2", quantity: 3, item: "item-stand" },
+      { ...line("ltg-1", "lighting", "LED strip 8 mm, 5 m", 2000), item: "item-stand" },
+      { ...line("hw-1", "hardware", "Double hook 20 cm", 1400), quantity: 20, item: "item-stand" },
+      { ...line("hw-screw", "hardware", "Black screws 30 mm", 400), item: "item-stand" },
+      { ...line("fin-1", "finishing", "Paint or lacquer", 1800), item: "item-stand" },
+      { ...line("log-1", "logistics", "Truck transport", 25000) },
+      { ...line("log-2", "logistics", "Stretch film for packing", 540) },
+      { ...line("lab-inst", "labor", "On-site installation crew", 11000) },
+    ];
+    const rows = buildSections(document, lines, 20, emptyQuoteMeta());
+    const item = rows.find((r) => !r.jobWide)!;
+    const delivery = rows.find((r) => r.jobWide)!;
+
+    expect(item.specs.some((s) => s === "Material: MDF 17 mm")).toBe(true);
+    expect(item.specs.some((s) => s.includes("Printing & Branding:") && s.includes("3 m²"))).toBe(true);
+    expect(item.specs.some((s) => s.includes("Lighting & Electrical:") && s.includes("LED strip"))).toBe(true);
+    expect(item.specs.some((s) => s.includes("Fixtures & Extras:") && s.includes("20 × Double hook 20 cm"))).toBe(true);
+    expect(item.specs.some((s) => s.includes("Finishing:") && s.includes("polyurethane"))).toBe(true);
+    // Internal screws must NOT leak onto client quotation specs
+    expect(item.specs.some((s) => s.toLowerCase().includes("screw"))).toBe(false);
+
+    expect(delivery.specs.some((s) => s.startsWith("Delivery:"))).toBe(true);
+    expect(delivery.specs.some((s) => s.startsWith("Packing:"))).toBe(true);
+    expect(delivery.specs.some((s) => s.startsWith("Services:") && s.includes("On-site installation"))).toBe(true);
+  });
+
+  it("derives a meaningful quote title from chat title or manual items instead of client name", () => {
+    const empty = createEmptyDesign();
+    // Uses AI-generated chat title for chat quotes
+    expect(
+      deriveQuoteTitle({
+        chatTitle: "Painted MDF Pharmacy Display Stand",
+        clientName: "Meptico",
+        document: empty,
+      }),
+    ).toBe("Painted MDF Pharmacy Display Stand");
+
+    // Never duplicates client name when chat title is missing or generic
+    expect(
+      deriveQuoteTitle({
+        chatTitle: "New job",
+        clientName: "Meptico",
+        document: empty,
+      }),
+    ).toBe("Exhibition Stand Quotation");
+
+    expect(
+      deriveQuoteTitle({
+        chatTitle: "Meptico",
+        clientName: "Meptico",
+        document: empty,
+      }),
+    ).toBe("Exhibition Stand Quotation");
+
+    // Builds descriptive title for manual quotes
+    expect(
+      deriveQuoteTitle({
+        clientName: "Meptico",
+        manualItems: [{ name: "MDF Display Stand", widthCm: 100, depthCm: 50, heightCm: 200, quantity: 2 }],
+        document: empty,
+      }),
+    ).toBe("MDF Display Stand ×2 (100 × 50 × 200 cm)");
+
+    // Explicit user-typed title always wins
+    expect(
+      deriveQuoteTitle({
+        explicitTitle: "Q4 Retail Rollout",
+        chatTitle: "Painted MDF Pharmacy Display Stand",
+        clientName: "Meptico",
+        document: empty,
+      }),
+    ).toBe("Q4 Retail Rollout");
   });
 });

@@ -97,26 +97,52 @@ export async function buildQuotationPdf(input: {
     }
     const mark = sectionMark(input.sections, index);
     if (mark) doc.fillColor(red).font("Helvetica-Bold").fontSize(10).text(`ITEM ${mark}`, left + 8, y, { width: 70, lineBreak: false });
-    doc.fillColor(ink).font("Helvetica").fontSize(10).text(section.title, left + 90, y, { width: 280 });
+    doc.fillColor(ink).font("Helvetica-Bold").fontSize(10).text(section.title, left + 90, y, { width: 290 });
     doc.font("Helvetica-Bold").text(formatCents(section.sellCents), left + 390, y, { width: 130, align: "right" });
     const size = section.jobWide ? "" : sectionSizeText(input.document, section.partIds);
     y = Math.max(doc.y, y + 14);
-    if (size) {
-      doc.font("Helvetica").fontSize(9).fillColor(ink).text(size, left + 90, y, { width: 300 });
-      y = doc.y + 10;
-    } else if (section.specs.length > 0) {
-      doc.font("Helvetica").fontSize(8.5).fillColor("#4a4640");
+    if (section.specs.length > 0) {
+      y += 2;
+      const specLeft = left + 98;
+      const labelW = 78;
+      const valueLeft = specLeft + labelW + 4;
+      const valueW = 212;
+      let blockStart = y;
+
+      const drawRule = (fromY: number, toY: number) => {
+        if (toY > fromY) {
+          doc.moveTo(left + 92, fromY).lineTo(left + 92, toY).strokeColor("#d8d3ca").lineWidth(1.2).stroke();
+        }
+      };
+
       for (const spec of section.specs) {
         if (y > 700) {
+          drawRule(blockStart, y - 2);
           footer();
           doc.addPage();
           y = 48;
-          doc.font("Helvetica").fontSize(8.5).fillColor("#4a4640");
+          blockStart = y;
         }
-        doc.text(`• ${spec}`, left + 90, y, { width: 300 });
-        y = doc.y + 2;
+        const colon = spec.indexOf(":");
+        const hasLabel = colon > 0 && colon < 28;
+        if (hasLabel) {
+          const label = spec.slice(0, colon).trim();
+          const value = spec.slice(colon + 1).trim();
+          const rowY = y;
+          doc.font("Helvetica-Bold").fontSize(8.2).fillColor("#3f3b36").text(label, specLeft, rowY, { width: labelW });
+          const labelEnd = doc.y;
+          doc.font("Helvetica").fontSize(8.2).fillColor("#55504a").text(value, valueLeft, rowY, { width: valueW });
+          y = Math.max(labelEnd, doc.y) + 2.5;
+        } else {
+          doc.font("Helvetica").fontSize(8.2).fillColor("#55504a").text(spec, specLeft, y, { width: labelW + valueW + 4 });
+          y = doc.y + 2.5;
+        }
       }
-      y += 8;
+      drawRule(blockStart, y - 2);
+      y += 9;
+    } else if (size) {
+      doc.font("Helvetica").fontSize(9).fillColor(ink).text(size, left + 90, y, { width: 300 });
+      y = doc.y + 10;
     } else {
       y += 8;
     }

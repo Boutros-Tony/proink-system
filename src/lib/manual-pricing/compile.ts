@@ -98,11 +98,12 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
   const pieces: GeneratedPiecePreview[] = [];
   const t = item.bodyThicknessMm;
   const tCm = t / 10;
-  const innerW = Math.max(5, round2(item.widthCm - (item.sideCount >= 2 ? 2 * tCm : item.sideCount === 1 ? tCm : 0)));
+  const innerW = Math.max(1, round2(item.widthCm - (item.sideCount >= 2 ? 2 * tCm : item.sideCount === 1 ? tCm : 0)));
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm;
-  const bodyH = Math.max(10, round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)));
-  const sideD = item.sideDepthCm ?? item.depthCm;
-  const sideH = item.sideHeightCm ?? bodyH;
+  const bodyH = Math.max(1, round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)));
+  // Side depth & height can never exceed the overall stand depth / height
+  const sideD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm);
+  const sideH = Math.min(item.heightCm, item.sideHeightCm ?? bodyH);
   const headerW = item.headerWidthCm ?? item.widthCm;
   const headerD = item.headerDepthCm;
   const headerH = item.headerHeightCm;
@@ -112,6 +113,9 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
   const sideMat = item.sideMaterial ?? bodyMat;
   const sideMatId = item.sideMaterial ? item.sideMaterialId || undefined : item.sideMaterialId || bodyMatId;
   const sideT = item.sideThicknessMm ?? t;
+  const backMat = item.backMaterial ?? bodyMat;
+  const backMatId = item.backMaterial ? item.backMaterialId || undefined : item.backMaterialId || bodyMatId;
+  const backT = item.backThicknessMm ?? t;
   const headerMat = item.headerMaterial ?? bodyMat;
   const headerMatId = item.headerMaterial ? item.headerMaterialId || undefined : item.headerMaterialId || bodyMatId;
   const headerT = item.headerThicknessMm ?? t;
@@ -169,9 +173,9 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
         name: "Back panel",
         widthCm: innerW,
         heightCm: bodyH,
-        thicknessMm: t,
-        material: bodyMat,
-        materialId: bodyMatId,
+        thicknessMm: backT,
+        material: backMat,
+        materialId: backMatId,
         quantity: 1,
       });
     }
@@ -627,8 +631,8 @@ export function printAreaM2ForItem(item: ManualItemConfig): number {
   const h = item.heightCm / 100;
   const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
   const headerH = item.headerHeightCm / 100;
-  const sideD = (item.sideDepthCm ?? item.depthCm) / 100;
-  const sideH = (item.sideHeightCm ?? item.heightCm) / 100;
+  const sideD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm) / 100;
+  const sideH = Math.min(item.heightCm, item.sideHeightCm ?? item.heightCm) / 100;
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm / 100;
 
   if (item.headerKind !== "none" && (item.headerBranding === "print" || item.headerBranding === "both")) {
@@ -804,22 +808,26 @@ function materialDisplayName(material: PartMaterial, materialId: string | undefi
   }
 }
 
-/** Build detailed client-facing quotation specification lines for one manual item. */
+/** Build detailed client-facing quotation specification lines ("Label: Value") for one manual item. */
 export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): string[] {
   const specs: string[] = [];
-  const push = (text: string) => {
-    const clean = text.trim().slice(0, 198);
-    if (clean && specs.length < 12) specs.push(clean);
+  const push = (label: string, value: string) => {
+    const clean = value.trim();
+    if (!clean || specs.length >= 12) return;
+    specs.push(`${label}: ${clean}`.slice(0, 198));
   };
 
-  // 1. Overall size & main body material
-  const qtyText = item.quantity > 1 ? ` · Qty: ${item.quantity} units` : "";
+  // 1. Dimensions & Quantity
+  const qtyText = item.quantity > 1 ? ` · Qty ${item.quantity} units` : "";
+  push("Dimensions", `${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm (W × D × H)${qtyText}`);
+
+  // 2. Main Material / Structure
   const bodyDesc = item.includeBody
     ? `${materialDisplayName(item.bodyMaterial, item.bodyMaterialId, book)} (${item.bodyThicknessMm} mm)`
-    : "Cladding / signage only";
-  push(`Size: ${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm${qtyText} — ${bodyDesc}`);
+    : "Cladding / signage only (no main carcass)";
+  push("Material", bodyDesc);
 
-  // 2. Header
+  // 3. Header
   const headerStyle = deriveHeaderStyle(item);
   if (headerStyle !== "none") {
     const hW = item.headerWidthCm ?? item.widthCm;
@@ -833,56 +841,66 @@ export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): s
           : headerStyle === "shape_2d"
             ? "2D/3D cut shape"
             : "Vinyl branded header";
-    const extras: string[] = [];
-    if (item.headerBranding === "both") extras.push("vinyl + 3D letters");
-    if (item.lettersStandoffs && effectiveHeaderLettersKind(item) !== "none") extras.push("chrome standoffs");
-    push(`Header: ${hW} × ${item.headerDepthCm} × ${item.headerHeightCm} cm — ${styleLabel} (${hMat}${extras.length ? `, ${extras.join(", ")}` : ""})`);
+    const hParts = [`${hW} × ${item.headerDepthCm} × ${item.headerHeightCm} cm`, styleLabel, hMat];
+    const hLetters = effectiveHeaderLettersKind(item);
+    if (hLetters !== "none") {
+      const lKind = hLetters === "built_up" ? "built-up 3D" : hLetters === "embossed_2d" ? "2D embossed" : "flat-cut 3D";
+      hParts.push(`${item.lettersCount} ${lKind} letters (${item.lettersWidthCm} × ${item.lettersHeightCm} cm)`);
+      if (item.lettersStandoffs) hParts.push("chrome standoffs");
+    }
+    if (item.headerBranding === "both") hParts.push("vinyl + 3D letters");
+    push("Header", hParts.join(" · "));
   }
 
-  // 3. Sides
+  // 4. Sides
   if (item.sideCount > 0) {
     const sT = item.sideThicknessMm ?? item.bodyThicknessMm;
     const sMat = `${materialDisplayName(item.sideMaterial ?? item.bodyMaterial, item.sideMaterialId, book)} ${sT} mm`;
-    const sD = item.sideDepthCm ?? item.depthCm;
+    const sD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm);
     const defaultBodyH = Math.max(
-      10,
+      1,
       round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)),
     );
-    const sH = item.sideHeightCm ?? defaultBodyH;
-    const details: string[] = [sMat];
+    const sH = Math.min(item.heightCm, item.sideHeightCm ?? defaultBodyH);
+    const details: string[] = [`${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${sD} × ${sH} cm)`, sMat];
     const dieCut = item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none";
     if (dieCut === "cnc") details.push("CNC die-cut");
     if (dieCut === "laser") details.push("Laser die-cut");
     if (item.sideBranding === "print") details.push("vinyl print");
     if (item.sideBranding === "letters_3d") details.push("3D letters");
     if (item.sideBranding === "both") details.push("vinyl print + 3D letters");
-    if (item.sidePlexi) details.push("plexi panel");
+    if (item.sidePlexi) {
+      const plexiName = book.materials.find((m) => m.id === item.sidePlexiMaterialId)?.name;
+      details.push(plexiName ? `plexi panel (${plexiName})` : "plexi panel");
+    }
     if (item.sideLighting) details.push("LED lighting");
-    push(`Sides: ${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${sD} × ${sH} cm) — ${details.join(", ")}`);
+    push("Sides", details.join(" · "));
   }
 
-  // 4. Back panel
+  // 5. Back panel
   if (item.backKind !== "none") {
+    const bMat = materialDisplayName(item.backMaterial ?? item.bodyMaterial, item.backMaterialId, book);
+    const bT = item.backThicknessMm ?? item.bodyThicknessMm;
     const backLabel =
       item.backKind === "metal_perforated"
         ? "Perforated metal (powder-coated)"
         : item.backKind === "same_board"
-          ? `Wood / ${materialDisplayName(item.bodyMaterial, item.bodyMaterialId, book)} (${item.bodyThicknessMm} mm)`
-          : "Wood / MDF 6 mm";
+          ? `${bMat} (${bT} mm)`
+          : "MDF 6 mm";
     const backBrand =
       item.backBranding === "both"
-        ? " + vinyl print & 3D logo"
+        ? " · vinyl print + 3D logo"
         : item.backBranding === "print"
-          ? " + vinyl print"
+          ? " · vinyl print"
           : item.backBranding === "letters_3d"
-            ? " + 3D logo"
+            ? " · 3D logo"
             : "";
-    push(`Back: ${backLabel}${backBrand}`);
+    push("Back Panel", `${backLabel}${backBrand}`);
   }
 
-  // 5. Shelves
+  // 6. Shelves
   if (item.shelfCount > 0) {
-    const shelfDetails: string[] = [`${item.shelfDepthCm} cm deep`];
+    const shelfDetails: string[] = [`${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${item.shelfDepthCm} cm deep)`];
     if (item.shelfEdge === "plexi_polycarbonate") shelfDetails.push("plexi + polycarbonate price strip");
     else if (item.shelfEdge === "data_strip") shelfDetails.push("plastic price data strip");
     else if (item.shelfEdge === "printed_plexi_strip") shelfDetails.push("printed plexi front strip");
@@ -890,17 +908,17 @@ export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): s
     if (item.ledUnderShelves) shelfDetails.push("under-shelf LED lighting");
     if (item.shelfTalkerCount > 0) shelfDetails.push(`${item.shelfTalkerCount} shelf talkers`);
     if (item.wobblerCount > 0) shelfDetails.push(`${item.wobblerCount} wobblers`);
-    push(`Shelves: ${item.shelfCount} ${item.shelfCount === 1 ? "shelf" : "shelves"} (${shelfDetails.join(", ")})`);
+    push("Shelves", shelfDetails.join(" · "));
   }
 
-  // 6. Hooks (only valid when back panel is perforated metal)
+  // 7. Hooks (only valid when back panel is perforated metal)
   if (item.hookCount > 0 && item.backKind === "metal_perforated") {
     const hookType = item.hookStyle === "double" ? "double" : "single";
     const polyLabel = item.hookPolycarbonate ? "with polycarbonate price tag" : "without polycarbonate";
-    push(`Hooks: ${item.hookCount} × ${hookType} metal hooks, ${item.hookSizeCm} cm (${polyLabel})`);
+    push("Hooks", `${item.hookCount} × ${hookType} metal hooks, ${item.hookSizeCm} cm (${polyLabel})`);
   }
 
-  // 7. Base, footrail & storage
+  // 8. Base, footrail & storage
   const baseBits: string[] = [];
   if (item.plinthKind !== "none") {
     const plinthLabel =
@@ -913,7 +931,15 @@ export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): s
             : "Lockable caster wheels";
     baseBits.push(plinthLabel);
   }
-  if (item.footrailMeters > 0) baseBits.push(`Stainless footrail (${item.footrailMeters} m)`);
+  if (item.footrailMeters > 0) {
+    const mountLabel =
+      item.footrailMount === "detached"
+        ? "floor-mounted / detached from stand"
+        : item.footrailMount === "both"
+          ? "stand + floor mounted"
+          : "attached to stand";
+    baseBits.push(`Stainless footrail (${item.footrailMeters} m, ${mountLabel})`);
+  }
   if (item.doorCount > 0) {
     const latch = item.doorLatch === "lock" ? "key lock" : item.doorLatch === "push_italian" ? "Italian push latch" : "push latch";
     baseBits.push(`${item.doorCount} ${item.doorCount === 1 ? "door" : "doors"} (${latch})`);
@@ -922,28 +948,48 @@ export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): s
   if (item.frontBranding !== "none") {
     baseBits.push(`Front ${item.frontBranding === "both" ? "print + 3D logo" : item.frontBranding === "letters_3d" ? "3D logo" : "vinyl print"}`);
   }
-  if (baseBits.length > 0) push(`Base & Storage: ${baseBits.join(" · ")}`);
+  if (baseBits.length > 0) push("Base & Storage", baseBits.join(" · "));
 
-  // 8. Print media summary (if print is active)
+  // 9. Print media summary (if print is active)
   const printM2 = printAreaM2ForItem(item);
   if (printM2 > 0) {
-    push(`Printing: ${printLabel(item.printType)} (${printM2} m² / unit)`);
+    push("Printing", `${printLabel(item.printType)} (${printM2} m² / unit)`);
   }
 
-  // 9. Lighting, TV, Flooring & Special Fabrication
-  const extraBits: string[] = [];
+  // 10. Lighting & Electrical
+  const lightBits: string[] = [];
   const ledM = ledMetersForItem(item);
-  if (ledM > 0) extraBits.push(`${ledM} m LED lighting + power supply`);
-  if (item.neonMeters > 0) extraBits.push(`${item.neonMeters} m neon flex`);
-  if (item.spotlightCount > 0) extraBits.push(`${item.spotlightCount} spotlights`);
-  if (item.t5TubeCount > 0) extraBits.push(`${item.t5TubeCount} T5 tubes`);
+  if (ledM > 0) {
+    const prof =
+      item.ledProfileKind === "recessed"
+        ? ", recessed alu profile"
+        : item.ledProfileKind === "surface"
+          ? ", surface alu profile"
+          : item.ledProfileKind === "alu_12x7"
+            ? ", 12×7 mm profile"
+            : "";
+    lightBits.push(`${ledM} m LED strip${prof} + power supply`);
+  }
+  if (item.includeDimmer && (ledM > 0 || item.neonMeters > 0)) lightBits.push("12V dimmer");
+  if (item.neonMeters > 0) lightBits.push(`${item.neonMeters} m neon flex`);
+  if (item.spotlightCount > 0) lightBits.push(`${item.spotlightCount} spotlights`);
+  if (item.t5TubeCount > 0) lightBits.push(`${item.t5TubeCount} T5 tubes`);
+  if (item.powerStripCount > 0) lightBits.push(`${item.powerStripCount} power strips`);
+  if (item.includeBreaker) lightBits.push("electrical breaker");
+  if (lightBits.length > 0) push("Lighting", lightBits.join(" · "));
+
+  // 11. TV, Flooring, Special Fabrication & Custom pieces
+  const extraBits: string[] = [];
   if (item.tvCount > 0) extraBits.push(`${item.tvCount} TV screen(s) with mount & player`);
   if (item.floorEnabled) {
     extraBits.push(item.floorKind === "carpet" ? "Carpet flooring" : `Raised MDF platform (${item.floorElevationCm} cm high)`);
   }
   if (item.plexiTopBox) extraBits.push("Clear plexi 4 mm top cover box");
   if (item.steelFrameKg > 0) extraBits.push(`Steel support frame (${item.steelFrameKg} kg)`);
-  if (extraBits.length > 0) push(`Lighting & Extras: ${extraBits.join(" · ")}`);
+  if (item.customPieces.length > 0) {
+    extraBits.push(item.customPieces.map((p) => `${p.name} (${p.widthCm}×${p.heightCm} cm)`).join(", "));
+  }
+  if (extraBits.length > 0) push("Extras", extraBits.join(" · "));
 
   return specs;
 }
@@ -956,15 +1002,20 @@ export function buildDeliverySpecs(config: ManualQuoteConfig): string[] {
       config.deliveryZone === "out_of_beirut"
         ? `Out of Beirut${config.deliveryCity.trim() ? ` — ${config.deliveryCity.trim()}` : ""}`
         : "Beirut";
-    specs.push(`Delivery location: ${location}${config.transportTrips > 1 ? ` (${config.transportTrips} trips)` : ""}`);
+    specs.push(`Delivery: ${location}${config.transportTrips > 1 ? ` (${config.transportTrips} trips)` : ""}`);
   }
+  const packing: string[] = [];
+  if (config.wrappingRolls > 0) packing.push("stretch film");
+  if (config.bubbleWrapRolls > 0) packing.push("bubble wrap");
+  if (config.packagingSets > 0) packing.push("protective packaging");
+  if (packing.length > 0) specs.push(`Packing: ${packing.join(" + ")}`);
+
   const services: string[] = [];
-  if (config.wrappingRolls > 0 || config.bubbleWrapRolls > 0 || config.packagingSets > 0) services.push("Protective wrapping & packing");
   if (config.siteVisitCount > 0) services.push("Site visit & measurements");
-  if (config.installHours > 0) services.push("On-site installation");
-  if (config.dismantleHours > 0) services.push("Dismantling");
-  if (config.electricianHours > 0) services.push("Electrical connection");
-  if (services.length > 0) specs.push(`Includes: ${services.join(", ")}`);
+  if (config.installHours > 0) services.push(`On-site installation (${config.installHours} h)`);
+  if (config.dismantleHours > 0) services.push(`Dismantling (${config.dismantleHours} h)`);
+  if (config.electricianHours > 0) services.push(`Electrician (${config.electricianHours} h)`);
+  if (services.length > 0) specs.push(`Services: ${services.join(" · ")}`);
   return specs;
 }
 
@@ -1369,13 +1420,34 @@ export function compileManualQuote(
       pushFromCatalog("carpet", "FLR-CARPET", floorM2, { item: targetItem });
     }
 
-    // Counter footrail (tube + brackets + end fittings)
+    // Counter footrail (tube + brackets + end/floor fittings depending on attached vs floor-mounted)
     if (item.footrailMeters > 0) {
       const railM = round2(item.footrailMeters * qty);
       const bracketsPerUnit = Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1);
-      pushFromBook("footrail-tube", "hw-foot-rail-tube", railM, { item: targetItem });
-      pushFromBook("footrail-brackets", "hw-foot-rail-bracket", bracketsPerUnit * qty, { item: targetItem });
-      pushFromBook("footrail-fittings", "hw-foot-rail-fitting", 2 * qty, { item: targetItem });
+      const mountLabel =
+        item.footrailMount === "detached"
+          ? "floor-mounted (detached)"
+          : item.footrailMount === "both"
+            ? "stand + floor mounted"
+            : "attached to stand";
+      const fittingsPerUnit = item.footrailMount === "attached" ? 2 : bracketsPerUnit + 2;
+      pushFromBook("footrail-tube", "hw-foot-rail-tube", railM, {
+        item: targetItem,
+        description: `Foot rail tube 50 mm — ${mountLabel}`,
+      });
+      pushFromBook("footrail-brackets", "hw-foot-rail-bracket", bracketsPerUnit * qty, {
+        item: targetItem,
+        description:
+          item.footrailMount === "detached"
+            ? "Foot rail floor stanchion posts / brackets"
+            : item.footrailMount === "both"
+              ? "Foot rail combination stand + floor brackets"
+              : "Foot rail stand-mounted brackets",
+      });
+      pushFromBook("footrail-fittings", "hw-foot-rail-fitting", fittingsPerUnit * qty, {
+        item: targetItem,
+        description: item.footrailMount === "attached" ? "Foot rail end caps / elbows" : "Foot rail end caps & floor flanges",
+      });
     }
 
     // Sheet metal body / panels (when Metal is chosen without a dedicated metal sheet in Price Book)
@@ -1486,10 +1558,10 @@ export function compileManualQuote(
 
   const sectionsWithSpecs = rebuiltSections.map((section) => {
     if (section.jobWide) {
-      return { ...section, specs: deliverySpecs };
+      return { ...section, specs: deliverySpecs, specsPinned: true };
     }
     const matched = (section.itemId ? specsByItemId.get(section.itemId) : undefined) ?? singleItemSpecs;
-    return matched ? { ...section, specs: matched } : section;
+    return matched ? { ...section, specs: matched, specsPinned: true } : section;
   });
 
   nextCosting = {

@@ -116,15 +116,30 @@ export function QuotePaper({
                   </span>
                 )}
                 <div>
-                  <p className="font-medium">{section.title}</p>
-                  {size ? (
+                  <p className="font-semibold text-[#1a1814]">{section.title}</p>
+                  {section.specs.length > 0 ? (
+                    <dl className="mt-1.5 space-y-1 border-l-2 border-[#e5e2dc] pl-2.5 text-[11.5px] leading-4">
+                      {section.specs.map((line, specIndex) => {
+                        const colon = line.indexOf(":");
+                        const hasLabel = colon > 0 && colon < 28;
+                        const label = hasLabel ? line.slice(0, colon).trim() : null;
+                        const value = hasLabel ? line.slice(colon + 1).trim() : line;
+                        return (
+                          <div key={`${section.id}-spec-${specIndex}`} className="grid grid-cols-[6.75rem_1fr] gap-2">
+                            {label ? (
+                              <>
+                                <dt className="font-semibold text-[#3f3b36]">{label}</dt>
+                                <dd className="text-[#5a554e]">{value}</dd>
+                              </>
+                            ) : (
+                              <dd className="col-span-2 text-[#5a554e]">{value}</dd>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </dl>
+                  ) : size ? (
                     <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p>
-                  ) : section.specs.length > 0 ? (
-                    <ul className="mt-1 space-y-0.5 text-xs leading-4 text-[#55504a]">
-                      {section.specs.map((line, specIndex) => (
-                        <li key={`${section.id}-spec-${specIndex}`}>• {line}</li>
-                      ))}
-                    </ul>
                   ) : null}
                 </div>
                 <p className="font-semibold">{formatPrice(section.sellCents, canReadPrices)}</p>

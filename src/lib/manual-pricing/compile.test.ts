@@ -281,7 +281,7 @@ describe("manual stand pricer compiler", () => {
     const itemSpecs = buildManualItemSpecs(config.items[0], book);
     expect(itemSpecs.some((s) => s.includes("Hooks: 24 × double metal hooks, 15 cm (with polycarbonate price tag)"))).toBe(true);
     expect(itemSpecs.some((s) => s.includes("plexi panel") && s.includes("LED lighting"))).toBe(true);
-    expect(itemSpecs.some((s) => s.includes("Stainless footrail (1.5 m)"))).toBe(true);
+    expect(itemSpecs.some((s) => s.includes("Stainless footrail (1.5 m, attached to stand)"))).toBe(true);
 
     const deliverySpecs = buildDeliverySpecs(config);
     expect(deliverySpecs.some((s) => s.includes("Out of Beirut") && s.includes("Keserwan"))).toBe(true);
@@ -355,5 +355,36 @@ describe("manual stand pricer compiler", () => {
     expect(result.costing.extras.some((l) => l.ref?.startsWith("item:hook-"))).toBe(false);
     expect(buildManualItemSpecs(config.items[0], book).some((s) => s.startsWith("Hooks:"))).toBe(false);
     expect(readManualConfig(result.costing.manual)).not.toBeNull();
+  });
+
+  it("caps side depth at overall stand depth, allows small sizes under 10 cm, and compiles footrail mounting & back material", () => {
+    const config = createManualQuote("counter");
+    config.items[0] = {
+      ...config.items[0],
+      widthCm: 8,
+      depthCm: 5,
+      heightCm: 9,
+      sideDepthCm: 6, // larger than stand depth 5 -> must be capped to 5
+      backKind: "same_board",
+      backMaterial: "wood",
+      backThicknessMm: 9,
+      footrailMeters: 2,
+      footrailMount: "detached",
+    };
+
+    expect(readManualConfig(config)).not.toBeNull();
+    const pieces = generatedPiecesForItem(config.items[0]);
+    const sides = pieces.find((p) => p.name === "Left & right sides");
+    expect(sides?.widthCm).toBe(5);
+    const back = pieces.find((p) => p.name === "Back panel");
+    expect(back?.material).toBe("wood");
+    expect(back?.thicknessMm).toBe(9);
+
+    const result = compileManualQuote(config, book, createEmptyDesign(), emptyCosting());
+    const specs = buildManualItemSpecs(config.items[0], book);
+    expect(specs.some((s) => s.includes("floor-mounted / detached from stand"))).toBe(true);
+    expect(specs.some((s) => s.includes("Plywood (9 mm)"))).toBe(true);
+    // Detached footrail includes floor stanchion posts & extra floor flanges
+    expect(result.costing.extras.some((l) => l.description.includes("floor stanchion"))).toBe(true);
   });
 });

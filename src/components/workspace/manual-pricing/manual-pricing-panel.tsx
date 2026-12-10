@@ -21,7 +21,7 @@ import {
   TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CustomPiecesEditor } from "@/components/workspace/manual-pricing/custom-pieces-editor";
 import { ItemSections } from "@/components/workspace/manual-pricing/item-sections";
 import {
@@ -60,7 +60,7 @@ const PRESET_ICON: Record<StandPresetId, LucideIcon> = {
 };
 
 const SHORT_STEP_LABEL: Record<ChecklistStepId, string> = {
-  basics: "Material",
+  basics: "Size",
   sides: "Sides",
   back: "Back",
   header: "Header",
@@ -107,6 +107,16 @@ export function ManualPricingPanel({
     if (!config) return null;
     return compileManualQuote(config, priceBook, document, costing);
   }, [config, priceBook, document, costing]);
+
+  // Backfill detailed quotation specs for older manual quotes opened without specs
+  useEffect(() => {
+    if (!preview) return;
+    const hasSpecsNow = costing.sections.some((section) => section.specs.length > 0);
+    const previewHasSpecs = preview.costing.sections.some((section) => section.specs.length > 0);
+    if (!hasSpecsNow && previewHasSpecs) {
+      onCommit(preview.document, preview.costing);
+    }
+  }, [costing.sections, onCommit, preview]);
 
   const generatedPieces = useMemo(
     () => (activeItem ? generatedPiecesForItem(activeItem) : []),

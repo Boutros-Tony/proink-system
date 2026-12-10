@@ -80,6 +80,7 @@ import { StudioModal, type StudioModalId, type StudioUserAccount } from "@/compo
 import { TemplatesPanel } from "@/components/workspace/templates-panel";
 import { jobBrief } from "@/lib/ai/job-brief";
 import { providerById } from "@/lib/ai/models";
+import { readManualConfig } from "@/lib/manual-pricing/schema";
 import { addModelFile } from "@/lib/files/add-model";
 import type { OpenedProject } from "@/lib/files/project-file";
 import { initStudioAccess } from "@/lib/studio/access";
@@ -130,7 +131,7 @@ import { applyDesignPatch, createEmptyDesign, setBayKind } from "@/lib/systems/m
 import { produceDesign, type ProductionResult } from "@/lib/systems/modular/produce";
 import { EDGES, type Bay, type DesignDocument, type EdgeId } from "@/lib/systems/modular/schema";
 import { hasBlockingIssues } from "@/lib/systems/modular/validate";
-import { clientSections, quoteTotals } from "@/lib/systems/sections";
+import { clientSections, deriveQuoteTitle, quoteTotals } from "@/lib/systems/sections";
 import type { Template, TemplateResult } from "@/lib/systems/templates";
 
 function WorkspaceLoading({ label }: { label: string }) {
@@ -401,7 +402,22 @@ function Workspace({
   const margin = job.margin;
   const setClient = (next: ChatClient) => setJob({ client: next, margin: clientMarginFor(next) });
   const setMargin = (next: number) => setJob({ margin: next });
-  const jobTitle = client.name || "Exhibition booth";
+  const activeThreadTitle = useMemo(
+    () => chat.threads.find((thread) => thread.id === chat.activeId)?.title ?? "",
+    [chat.threads, chat.activeId],
+  );
+  const manualConfig = useMemo(() => readManualConfig(costing.manual), [costing.manual]);
+  const jobTitle = useMemo(
+    () =>
+      deriveQuoteTitle({
+        explicitTitle: costing.quote.title,
+        chatTitle: activeThreadTitle,
+        clientName: client.name,
+        manualItems: manualConfig?.items,
+        document,
+      }),
+    [costing.quote.title, activeThreadTitle, client.name, manualConfig, document],
+  );
   const [fileError, setFileError] = useState<string | null>(null);
   const [filePending, setFilePending] = useState<"quote" | "pdf" | "dxf" | null>(null);
   const [sheet, setSheet] = useState<DrawingSheet>("technical");

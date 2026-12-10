@@ -86,6 +86,8 @@ export const sectionSchema = z.object({
   lineKeys: z.array(z.string()).max(200),
   /** When true, the user typed this name, so it wins over the item's name. */
   titleEdited: z.boolean().optional(),
+  /** When true, specs came from the structured manual builder and should be preserved on rebuild. */
+  specsPinned: z.boolean().optional(),
   /** The unit this row prices. Empty on the job-wide installation row. */
   itemId: z.string().min(1).max(80).optional(),
   /** Installation, transport, and dismantling for the whole job. One row, with no letter. */
@@ -200,12 +202,161 @@ export function kindForPart(part: ScenePart): SectionKind {
   return "other";
 }
 
-function partSpec(part: ScenePart) {
-  const width = Math.round(part.width) / 1000;
-  const height = Math.round(part.height) / 1000;
-  const depth = Math.round(part.shape === "cylinder" ? part.width : part.depth) / 1000;
-  const size = part.shape === "cylinder" ? `Ø ${width} m × ${height} m` : `${width} m × ${height} m × ${depth} m`;
-  return `${part.name}, ${size}${part.material ? `, ${part.material}` : ""}`;
+const INTERNAL_CONSUMABLE_RE =
+  /\b(screws?|nails?|brads?|brackets?|glue|silicone|adhesive|sandpaper|sanding|masking|putty|filler|thinner|masks?|gloves?|rags?|respirator|cable ties?|bell wire|double-sided tape|butterfly fasteners?|cam locks?|dowels?)\b/i;
+
+function cleanBoardDescription(desc: string): string {
+  // Strip sheet dimensions like ", 3660 × 1830" or ", 2440 × 1220" for crisp client-facing material labels
+  return desc
+    .replace(/,\s*\d{3,4}\s*[×x]\s*\d{3,4}(?:\s*mm)?/gi, "")
+    .replace(/\s*\(Indonesian\)/gi, "")
+    .replace(/\s*,\s*(large|small)\b/gi, "")
+    .trim();
+}
+
+function summarizeParts(parts: ScenePart[]): string {
+  const counts = new Map<string, number>();
+  for (const part of parts) {
+    const clean = part.name.replace(/\s+#?\d+$/, "").trim();
+    if (!clean) continue;
+    counts.set(clean, (counts.get(clean) ?? 0) + 1);
+  }
+  const items = [...counts.entries()]
+    .slice(0, 6)
+    .map(([name, qty]) => (qty > 1 ? `${qty} × ${name}` : name));
+  return items.join(" · ");
+}
+
+function uniqueClean(values: string[], limit = 4): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const value = raw.trim();
+    const key = value.toLowerCase();
+    if (!value || seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function buildAutoItemSpecs(document: DesignDocument, bucket: ItemBucket, linesByKey: Map<string, CostLine>): string[] {
+  const specs: string[] = [];
+  const push = (label: string, value: string) => {
+    const clean = value.trim();
+    if (!clean || specs.length >= 10) return;
+    specs.push(`${label}: ${clean}`.slice(0, 198));
+  };
+
+  // 1. Dimensions from 3D pieces (if present)
+  if (bucket.parts.length > 0) {
+    const size = sectionSizeText(
+      document,
+      bucket.parts.map((part) => part.id),
+    );
+    if (size) push("Dimensions", size);
+  }
+
+  const allocated = bucket.allocations
+    .map((entry) => linesByKey.get(entry.key))
+    .filter((entry): entry is CostLine => Boolean(entry && !entry.excluded));
+
+  // 2. Materials & Structure
+  const materialLabels: string[] = [];
+  let hasPaintFinish = false;
+  let hasEdgeBanding = false;
+  for (const entry of allocated) {
+    const lower = entry.description.toLowerCase();
+    if (entry.group === "finishing") {
+      if (/paint|primer|lacquer/.test(lower)) hasPaintFinish = true;
+      if (/edge band/.test(lower)) hasEdgeBanding = true;
+      continue;
+    }
+    if (entry.group === "materials" || entry.group === "structure" || entry.group === "panels") {
+      materialLabels.push(cleanBoardDescription(entry.description));
+    }
+  }
+  if (bucket.parts.some((p) => p.material === "paint")) hasPaintFinish = true;
+  const uniqueMaterials = uniqueClean(materialLabels, 4);
+  if (uniqueMaterials.length > 0) {
+    push("Material", uniqueMaterials.join(" · "));
+  }
+
+  // 3. Components from 3D design parts
+  if (bucket.parts.length > 0) {
+    const comp = summarizeParts(bucket.parts);
+    if (comp) push("Components", comp);
+  }
+
+  // 4. Printing & Graphics (vinyl, lamination, 3D letters, shelf talkers)
+  const graphics = allocated
+    .filter((entry) => entry.group === "graphics")
+    .map((entry) => {
+      if (entry.unit === "m2" && entry.quantity > 0) {
+        return `${entry.description} (${Math.round(entry.quantity * 100) / 100} m²)`;
+      }
+      if (entry.unit === "each" && entry.quantity > 1) {
+        return `${entry.quantity} × ${entry.description}`;
+      }
+      return entry.description;
+    });
+  const uniqueGraphics = uniqueClean(graphics, 4);
+  if (uniqueGraphics.length > 0) push("Printing & Branding", uniqueGraphics.join(" · "));
+
+  // 5. Lighting & Electrical
+  const lighting = allocated
+    .filter((entry) => entry.group === "lighting" || entry.group === "electrical")
+    .filter((entry) => !INTERNAL_CONSUMABLE_RE.test(entry.description))
+    .map((entry) => (entry.unit === "each" && entry.quantity > 1 ? `${entry.quantity} × ${entry.description}` : entry.description));
+  const uniqueLighting = uniqueClean(lighting, 4);
+  if (uniqueLighting.length > 0) push("Lighting & Electrical", uniqueLighting.join(" · "));
+
+  // 6. Client-visible Hardware & Equipment (hooks, footrails, price strips, locks, TVs, furniture)
+  const fixtures = allocated
+    .filter((entry) => entry.group === "hardware" || entry.group === "equipment" || entry.group === "flooring")
+    .filter((entry) => !INTERNAL_CONSUMABLE_RE.test(entry.description))
+    .map((entry) => {
+      if ((entry.unit === "each" || entry.unit === "meter" || entry.unit === "m2") && entry.quantity > 1) {
+        const u = entry.unit === "each" ? "× " : `${entry.quantity} ${entry.unit === "meter" ? "m" : "m²"} `;
+        return entry.unit === "each" ? `${entry.quantity} ${u}${entry.description}` : `${entry.description} (${u.trim()})`;
+      }
+      return entry.description;
+    });
+  const uniqueFixtures = uniqueClean(fixtures, 5);
+  if (uniqueFixtures.length > 0) push("Fixtures & Extras", uniqueFixtures.join(" · "));
+
+  // 7. Finishing summary (Paint / Edge banding)
+  const finishingBits: string[] = [];
+  if (hasPaintFinish) finishingBits.push("Primer & polyurethane spray paint");
+  if (hasEdgeBanding) finishingBits.push("Edge banding");
+  if (finishingBits.length > 0) push("Finishing", finishingBits.join(" · "));
+
+  return specs;
+}
+
+function buildAutoDeliverySpecs(jobLines: CostLine[]): string[] {
+  const specs: string[] = [];
+  const transport = jobLines
+    .filter((entry) => /transport|truck|delivery|shipping/i.test(entry.description))
+    .map((entry) => (entry.quantity > 1 ? `${entry.description} (${entry.quantity} trips)` : entry.description));
+  const uniqueTransport = uniqueClean(transport, 2);
+  if (uniqueTransport.length > 0) specs.push(`Delivery: ${uniqueTransport.join(" · ")}`);
+
+  const packing: string[] = [];
+  if (jobLines.some((entry) => /stretch|film/i.test(entry.description))) packing.push("stretch film");
+  if (jobLines.some((entry) => /bubble/i.test(entry.description))) packing.push("bubble wrap");
+  if (jobLines.some((entry) => /packag/i.test(entry.description))) packing.push("protective packaging");
+  if (packing.length > 0) specs.push(`Packing: ${packing.join(" + ")}`);
+
+  const services: string[] = [];
+  if (jobLines.some((entry) => /site visit/i.test(entry.description))) services.push("Site visit");
+  if (jobLines.some((entry) => /install/i.test(entry.description))) services.push("On-site installation");
+  if (jobLines.some((entry) => /dismant/i.test(entry.description))) services.push("Dismantling");
+  if (jobLines.some((entry) => /electrician/i.test(entry.description))) services.push("Electrician");
+  if (services.length > 0) specs.push(`Services: ${services.join(" · ")}`);
+
+  return specs;
 }
 
 function codeFor(index: number) {
@@ -333,17 +484,21 @@ export function buildSections(document: DesignDocument, lines: CostLine[], margi
   }
   for (const line of shared) spread(line, weightNow());
 
+  const linesByKey = new Map(billable.map((line) => [line.key, line]));
+
   const rows: QuoteSection[] = buckets.map((bucket) => {
     const prior = previous.find((section) => section.itemId === bucket.id);
     const cost = bucket.allocations.reduce((sum, row) => sum + row.cents, 0);
+    const keepPinned = prior?.specsPinned === true && prior.specs.length > 0;
     return {
       id: `sec-${bucket.id}`,
       kind: "other",
       title: prior?.titleEdited ? prior.title : bucket.title,
       ...(prior?.titleEdited ? { titleEdited: true } : {}),
+      ...(keepPinned ? { specsPinned: true } : {}),
       measureQty: 1,
       measureUnit: "each",
-      specs: bucket.parts.length > 0 ? bucket.parts.slice(0, 8).map(partSpec) : (prior?.specs ?? []),
+      specs: keepPinned ? prior.specs : buildAutoItemSpecs(document, bucket, linesByKey),
       includes: bucket.parts.slice(0, 8).map((part) => part.name),
       excludes: [],
       partIds: bucket.parts.map((part) => part.id),
@@ -364,14 +519,16 @@ export function buildSections(document: DesignDocument, lines: CostLine[], margi
     const title = dismantle && !install ? "Dismantling" : install ? "Installation and transport" : "Transport";
     const prior = previous.find((section) => section.jobWide);
     const cost = jobLines.reduce((sum, line) => sum + line.totalCents, 0);
+    const keepPinned = prior?.specsPinned === true && prior.specs.length > 0;
     rows.push({
       id: "sec-job",
       kind: dismantle && !install ? "dismantling" : "installation_transport",
       title: prior?.titleEdited ? prior.title : title,
       ...(prior?.titleEdited ? { titleEdited: true } : {}),
+      ...(keepPinned ? { specsPinned: true } : {}),
       measureQty: 1,
       measureUnit: "each",
-      specs: prior?.specs ?? [],
+      specs: keepPinned ? prior.specs : buildAutoDeliverySpecs(jobLines),
       includes: [],
       excludes: [],
       partIds: [],
@@ -434,4 +591,73 @@ export function quoteTotals(sections: QuoteSection[], vatPercent: number) {
 
 export function sectionCode(index: number) {
   return codeFor(index);
+}
+
+const GENERIC_CHAT_TITLES = new Set([
+  "new job",
+  "new chat",
+  "untitled",
+  "untitled job",
+  "new quotation",
+  "stand",
+  "exhibition stand",
+  "exhibition booth",
+]);
+
+/**
+ * Derive a clean client-facing quotation title from the active chat title, manual stand builder items,
+ * or 3D design groups — never falling back to duplicating the client's name.
+ */
+export function deriveQuoteTitle(input: {
+  explicitTitle?: string;
+  chatTitle?: string;
+  clientName?: string;
+  manualItems?: { name: string; widthCm: number; depthCm: number; heightCm: number; quantity: number }[];
+  document: DesignDocument;
+}): string {
+  const explicit = input.explicitTitle?.trim();
+  if (explicit) return explicit;
+
+  const clientLower = input.clientName?.trim().toLowerCase() ?? "";
+  const rawChat = input.chatTitle?.trim() ?? "";
+  const validChat =
+    rawChat &&
+    !GENERIC_CHAT_TITLES.has(rawChat.toLowerCase()) &&
+    (!clientLower || rawChat.toLowerCase() !== clientLower)
+      ? rawChat
+      : "";
+
+  const manual = input.manualItems ?? [];
+  if (manual.length === 1) {
+    const item = manual[0];
+    const qty = item.quantity > 1 ? ` ×${item.quantity}` : "";
+    return `${item.name}${qty} (${item.widthCm} × ${item.depthCm} × ${item.heightCm} cm)`;
+  }
+  if (manual.length === 2) {
+    return `${manual[0].name} & ${manual[1].name}`;
+  }
+  if (manual.length > 2) {
+    return `${manual[0].name} + ${manual.length - 1} more items`;
+  }
+
+  if (validChat) return validChat;
+
+  const groupNames = Object.values(input.document.groups ?? {})
+    .map((name) => name.trim())
+    .filter((name) => name && name.toLowerCase() !== clientLower);
+  if (groupNames.length === 1) {
+    const size = standSizeText(input.document);
+    return size ? `${groupNames[0]} (${size})` : groupNames[0];
+  }
+  if (groupNames.length === 2) {
+    return `${groupNames[0]} & ${groupNames[1]}`;
+  }
+  if (groupNames.length > 2) {
+    return `${groupNames[0]} + ${groupNames.length - 1} more items`;
+  }
+
+  const size = standSizeText(input.document);
+  if (size) return `Exhibition Stand (${size})`;
+
+  return "Exhibition Stand Quotation";
 }

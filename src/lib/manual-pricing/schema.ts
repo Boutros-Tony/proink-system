@@ -53,6 +53,9 @@ export const HOOK_SIZES_CM = [10, 15, 20, 25, 30] as const;
 export const DELIVERY_ZONES = ["beirut", "out_of_beirut"] as const;
 export type DeliveryZone = (typeof DELIVERY_ZONES)[number];
 
+export const FOOTRAIL_MOUNT_KINDS = ["attached", "detached", "both"] as const;
+export type FootrailMountKind = (typeof FOOTRAIL_MOUNT_KINDS)[number];
+
 export const LEBANON_CITIES = [
   "Metn (Antelias / Dbayeh / Jal El Dib)",
   "Baabda / Hazmieh / Hadath",
@@ -114,7 +117,7 @@ export type ChecklistStepId = ItemChecklistStepId | "delivery_labor";
 export const ALL_CHECKLIST_STEPS: ChecklistStepId[] = [...ITEM_CHECKLIST_STEPS, "delivery_labor"];
 
 export const CHECKLIST_STEP_LABEL: Record<ChecklistStepId, string> = {
-  basics: "Size & Material",
+  basics: "Stand Size",
   sides: "Sides",
   back: "Back Panel",
   header: "Header",
@@ -152,12 +155,12 @@ export const manualItemConfigSchema = z.object({
   preset: z.enum(STAND_PRESET_IDS),
   quantity: z.number().int().min(1).max(500).default(1),
 
-  // Overall dimensions in cm
-  widthCm: z.number().min(10).max(2000).default(100),
-  depthCm: z.number().min(5).max(2000).default(50),
-  heightCm: z.number().min(10).max(1000).default(200),
+  // Overall dimensions in cm (generous bounds so users can enter any size freely)
+  widthCm: z.number().min(0.1).max(10000).default(100),
+  depthCm: z.number().min(0.1).max(10000).default(50),
+  heightCm: z.number().min(0.1).max(10000).default(200),
 
-  // Body & board structure (material chosen directly — no confusing MDF toggle)
+  // Body & board structure (material chosen per section)
   includeBody: z.boolean().default(true),
   bodyMaterial: partMaterialSchema.default("paint"),
   bodyMaterialId: z.string().max(80).optional(),
@@ -167,9 +170,9 @@ export const manualItemConfigSchema = z.object({
   sideMaterial: partMaterialSchema.optional(),
   sideMaterialId: z.string().max(80).optional(),
   sideThicknessMm: z.number().min(0.5).max(100).optional(),
-  /** Optional custom dimensions for side panels (cm). Defaults to stand depth × body height. */
-  sideDepthCm: z.number().min(5).max(2000).optional(),
-  sideHeightCm: z.number().min(10).max(1000).optional(),
+  /** Optional custom dimensions for side panels (cm). Cannot exceed overall stand depth/height. */
+  sideDepthCm: z.number().min(0.1).max(10000).optional(),
+  sideHeightCm: z.number().min(0.1).max(10000).optional(),
   sideDieCut: z.enum(DIE_CUT_KINDS).default("none"),
   sidePlexi: z.boolean().default(false),
   sidePlexiMaterialId: z.string().max(80).default("acrylic-clear-2"),
@@ -186,6 +189,9 @@ export const manualItemConfigSchema = z.object({
   includeTop: z.boolean().default(true),
   includeBase: z.boolean().default(true),
   backKind: z.enum(BACK_KINDS).default("mdf_6"),
+  backMaterial: partMaterialSchema.optional(),
+  backMaterialId: z.string().max(80).optional(),
+  backThicknessMm: z.number().min(0.5).max(100).optional(),
   backBranding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
   shapedSides: z.boolean().default(false),
 
@@ -196,7 +202,7 @@ export const manualItemConfigSchema = z.object({
 
   // Shelves, hooks & storage
   shelfCount: z.number().int().min(0).max(30).default(4),
-  shelfDepthCm: z.number().min(5).max(200).default(45),
+  shelfDepthCm: z.number().min(0.1).max(10000).default(45),
   shelfMaterial: partMaterialSchema.default("paint"),
   shelfMaterialId: z.string().max(80).optional(),
   shelfThicknessMm: z.number().min(0.5).max(100).default(17),
@@ -222,9 +228,9 @@ export const manualItemConfigSchema = z.object({
   headerMaterial: partMaterialSchema.optional(),
   headerMaterialId: z.string().max(80).optional(),
   headerThicknessMm: z.number().min(0.5).max(100).optional(),
-  headerWidthCm: z.number().min(10).max(2000).optional(),
-  headerDepthCm: z.number().min(1).max(200).default(15),
-  headerHeightCm: z.number().min(10).max(200).default(30),
+  headerWidthCm: z.number().min(0.1).max(10000).optional(),
+  headerDepthCm: z.number().min(0.1).max(1000).default(15),
+  headerHeightCm: z.number().min(0.1).max(1000).default(30),
   headerBranding: z.enum(SURFACE_BRANDING_KINDS).default("print"),
 
   lettersKind: z.enum(LETTERS_KINDS).default("none"),
@@ -260,6 +266,7 @@ export const manualItemConfigSchema = z.object({
   floorKind: z.enum(FLOOR_KINDS).default("raised_platform"),
   floorElevationCm: z.number().min(2).max(50).default(10),
   footrailMeters: z.number().min(0).max(50).default(0),
+  footrailMount: z.enum(FOOTRAIL_MOUNT_KINDS).default("attached"),
   steelFrameKg: z.number().min(0).max(5000).default(0),
   plexiTopBox: z.boolean().default(false),
 
