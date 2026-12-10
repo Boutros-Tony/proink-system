@@ -75,6 +75,7 @@ import { NumberField, SelectField } from "@/components/workspace/fields";
 import { DrawingsPreview, QuotePreview, SimulationPreview, type DrawingSheet } from "@/components/workspace/preview";
 import { ProjectFiles } from "@/components/workspace/project-files";
 import { SearchDialog } from "@/components/workspace/search-dialog";
+import { SendQuoteDialog } from "@/components/workspace/send-quote-dialog";
 import { StudioModal, type StudioModalId, type StudioUserAccount } from "@/components/workspace/studio-modal";
 import { TemplatesPanel } from "@/components/workspace/templates-panel";
 import { jobBrief } from "@/lib/ai/job-brief";
@@ -379,6 +380,7 @@ function Workspace({
   const [filesOpen, setFilesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<StudioModalId | null>(null);
+  const [sendQuoteModal, setSendQuoteModal] = useState<{ open: boolean; quotationId: string | null }>({ open: false, quotationId: null });
   const [landingTab, setLandingTab] = useState<WorkspaceTab | null>(null);
 
   const [drawerTool, setDrawerTool] = useState<DrawerTool>("edit");
@@ -1205,6 +1207,11 @@ function Workspace({
                           jobTitle={jobTitle}
                           onPreview={openQuote}
                           onDownload={() => void download("quote")}
+                          onSend={
+                            canReadPrices
+                              ? (quotationId) => setSendQuoteModal({ open: true, quotationId: quotationId ?? null })
+                              : undefined
+                          }
                           downloading={filePending === "quote"}
                         />
                       </div>
@@ -1227,6 +1234,11 @@ function Workspace({
                         blocked={blocked}
                         blockedHint={blockedHint}
                         onDownload={() => void download("quote")}
+                        onSend={
+                          canReadPrices
+                            ? () => setSendQuoteModal({ open: true, quotationId: null })
+                            : undefined
+                        }
                         onOpenPrice={() => selectTab("price")}
                         onOpenChecks={() => selectTab("checks")}
                       />
@@ -1753,6 +1765,29 @@ function Workspace({
             }
           }}
           onClose={() => setActiveModal(null)}
+        />
+      ) : null}
+      {canReadPrices ? (
+        <SendQuoteDialog
+          open={sendQuoteModal.open}
+          onClose={() => setSendQuoteModal({ open: false, quotationId: null })}
+          initialQuotationId={sendQuoteModal.quotationId}
+          jobTitle={jobTitle}
+          client={client}
+          onChangeClient={setClient}
+          document={document}
+          costing={costing}
+          lines={costed.lines}
+          marginPercent={margin}
+          sourceKind={job.sourceKind}
+          senderDisplayName={account?.displayName || userName || ""}
+          senderEmail={account?.email || ""}
+          blocked={blocked}
+          blockedHint={blockedHint}
+          ensureJob={async (initial) => {
+            await chat.ensureJob(initial);
+            return getActiveProjectId();
+          }}
         />
       ) : null}
       </div>

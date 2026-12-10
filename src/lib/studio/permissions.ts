@@ -47,6 +47,10 @@ export function canReadPrices(role: string | null | undefined): boolean {
   return normalized === "admin" || normalized === "manager";
 }
 
+export function canSendQuotes(role: string | null | undefined): boolean {
+  return canReadPrices(role);
+}
+
 export function canWriteStudio(role: string | null | undefined): boolean {
   const normalized = normalizeStudioRole(role);
   return normalized === "admin" || normalized === "manager" || normalized === "team";

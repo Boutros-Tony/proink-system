@@ -1,6 +1,6 @@
 "use client";
 
-import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Ruler, Sparkles, Truck } from "lucide-react";
+import { X, Check, Download, FileText, Image as ImageIcon, ImagePlus, Ruler, Send, Sparkles, Truck } from "lucide-react";
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ImageRegion } from "@/lib/ai/image-edit";
 import { BrandMark } from "@/components/workspace/brand";
@@ -98,7 +98,7 @@ export function QuotePaper({
             const mark = sectionMark(priced, index);
             const size = section.jobWide ? "" : sectionSizeText(document, section.partIds);
             return (
-              <div key={section.id} className="grid grid-cols-[2.25rem_1fr_auto] items-center gap-3 text-sm">
+              <div key={section.id} className="grid grid-cols-[2.25rem_1fr_auto] items-start gap-3 text-sm">
                 {mark ? (
                   <span
                     title={`Item ${mark}`}
@@ -116,8 +116,16 @@ export function QuotePaper({
                   </span>
                 )}
                 <div>
-                  <p>{section.title}</p>
-                  {size ? <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p> : null}
+                  <p className="font-medium">{section.title}</p>
+                  {size ? (
+                    <p className="mt-0.5 text-xs text-[#6b6560]">{size}</p>
+                  ) : section.specs.length > 0 ? (
+                    <ul className="mt-1 space-y-0.5 text-xs leading-4 text-[#55504a]">
+                      {section.specs.map((line, specIndex) => (
+                        <li key={`${section.id}-spec-${specIndex}`}>• {line}</li>
+                      ))}
+                    </ul>
+                  ) : null}
                 </div>
                 <p className="font-semibold">{formatPrice(section.sellCents, canReadPrices)}</p>
               </div>
@@ -165,6 +173,7 @@ export function QuotePreview({
   blocked = false,
   blockedHint,
   onDownload,
+  onSend,
   onOpenPrice,
   onOpenChecks,
   onClose,
@@ -180,6 +189,7 @@ export function QuotePreview({
   blocked?: boolean;
   blockedHint?: string;
   onDownload: () => void;
+  onSend?: () => void;
   onOpenPrice?: () => void;
   onOpenChecks?: () => void;
   onClose?: () => void;
@@ -196,16 +206,30 @@ export function QuotePreview({
           </button>
         ) : null}
         {canReadPrices ? (
-          <button
-            type="button"
-            disabled={pending || blocked || priced.length === 0}
-            title={blocked ? blockedHint : undefined}
-            onClick={onDownload}
-            className="btn btn-primary px-3.5 py-2 text-xs"
-          >
-            {pending ? <BrandMark size={15} spinning onAccent /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
-            {pending ? "Preparing PDF…" : "Download PDF"}
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={pending || blocked || priced.length === 0}
+              title={blocked ? blockedHint : undefined}
+              onClick={onDownload}
+              className="btn btn-secondary px-3 py-2 text-xs"
+            >
+              {pending ? <BrandMark size={15} spinning /> : <Download size={14} strokeWidth={2.25} aria-hidden="true" />}
+              {pending ? "Preparing PDF…" : "Download PDF"}
+            </button>
+            {onSend ? (
+              <button
+                type="button"
+                disabled={pending || blocked || priced.length === 0}
+                title={blocked ? blockedHint : "Email this quotation PDF to a client contact"}
+                onClick={onSend}
+                className="btn btn-primary px-3.5 py-2 text-xs"
+              >
+                <Send size={13.5} strokeWidth={2.15} aria-hidden="true" />
+                Send quote
+              </button>
+            ) : null}
+          </>
         ) : (
           <span className="rounded-lg border border-line bg-raised px-2.5 py-1.5 text-[11.5px] font-medium text-muted">
             Prices hidden (Admin / Manager only)

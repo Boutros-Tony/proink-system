@@ -22,6 +22,7 @@ import {
   Paintbrush,
   Plus,
   Search,
+  Send,
   Trash2,
   Truck,
   Undo2,
@@ -513,6 +514,7 @@ export function CostPanel({
   jobTitle,
   onPreview,
   onDownload,
+  onSend,
   downloading,
 }: {
   document: DesignDocument;
@@ -524,6 +526,7 @@ export function CostPanel({
   jobTitle: string;
   onPreview: () => void;
   onDownload: () => void;
+  onSend?: (quotationId?: string) => void;
   downloading: boolean;
 }) {
   const canReadPrices = useCanReadPrices();
@@ -708,10 +711,18 @@ export function CostPanel({
                 Preview
               </button>
               {canReadPrices ? (
-                <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-primary h-8.5 px-3.5 text-xs">
-                  {downloading ? <BrandMark size={14} spinning onAccent /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
-                  {downloading ? "Preparing…" : "PDF"}
-                </button>
+                <>
+                  <button type="button" onClick={onDownload} disabled={!ready || downloading} className="btn btn-secondary h-8.5 px-3 text-xs">
+                    {downloading ? <BrandMark size={14} spinning /> : <Download size={13.5} strokeWidth={2.1} aria-hidden="true" />}
+                    {downloading ? "Preparing…" : "PDF"}
+                  </button>
+                  {onSend ? (
+                    <button type="button" onClick={() => onSend()} disabled={!ready || downloading} className="btn btn-primary h-8.5 px-3.5 text-xs">
+                      <Send size={13} strokeWidth={2.1} aria-hidden="true" />
+                      Send
+                    </button>
+                  ) : null}
+                </>
               ) : null}
             </div>
           </div>
@@ -751,7 +762,7 @@ export function CostPanel({
         </header>
 
         {/* 2. Quotation items (price only) */}
-        <QuoteSections rows={rows} quote={costing.quote} jobTitle={jobTitle} />
+        <QuoteSections rows={rows} quote={costing.quote} jobTitle={jobTitle} onSendQuote={onSend} />
 
         {/* 3. Workshop costs (collapsible category boxes) */}
         <section aria-labelledby="costs-title" className="px-6 py-4">

@@ -7,6 +7,7 @@ import {
   canManageTeam,
   canPreviewAsTeam,
   canReadPrices,
+  canSendQuotes,
   canWriteStudio,
   formatPrice,
   normalizeStudioRole,
@@ -35,6 +36,12 @@ describe("studio role permissions", () => {
     expect(canReadPrices("estimator")).toBe(true);
     expect(canReadPrices("team")).toBe(false);
     expect(canReadPrices("viewer")).toBe(false);
+
+    expect(canSendQuotes("admin")).toBe(true);
+    expect(canSendQuotes("manager")).toBe(true);
+    expect(canSendQuotes("estimator")).toBe(true);
+    expect(canSendQuotes("team")).toBe(false);
+    expect(canSendQuotes("viewer")).toBe(false);
 
     expect(canWriteStudio("admin")).toBe(true);
     expect(canWriteStudio("manager")).toBe(true);

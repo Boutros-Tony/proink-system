@@ -1,6 +1,6 @@
 "use client";
 
-import { SlidersHorizontal, Truck, Undo2 } from "lucide-react";
+import { Mail, SlidersHorizontal, Truck, Undo2 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { formatPrice, PRICE_DASH } from "@/lib/studio/permissions";
 import { useCanReadPrices } from "@/lib/studio/use-access";
@@ -125,10 +125,12 @@ export function QuoteSections({
   rows,
   quote,
   jobTitle,
+  onSendQuote,
 }: {
   rows: QuoteSection[];
   quote: QuoteMeta;
   jobTitle: string;
+  onSendQuote?: (quotationId: string) => void;
 }) {
   const canReadPrices = useCanReadPrices();
   const [issued, setIssued] = useState<IssuedQuote[]>([]);
@@ -238,18 +240,32 @@ export function QuoteSections({
                 </span>
                 <span className="font-mono text-muted tabular-nums">{formatPrice(item.grand_total_cents, canReadPrices)}</span>
                 {canReadPrices ? (
-                  <select
-                    aria-label={`Status of ${item.ref}`}
-                    value={item.status}
-                    onChange={(event) => void changeStatus(item.id, event.target.value)}
-                    className="ml-auto rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-ink capitalize outline-none focus:border-accent-line"
-                  >
-                    {QUOTE_STATUSES.map((status) => (
-                      <option key={status} value={status}>
-                        {status}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="ml-auto flex items-center gap-1.5">
+                    {onSendQuote && item.pdf_path ? (
+                      <button
+                        type="button"
+                        onClick={() => onSendQuote(item.id)}
+                        aria-label={`Email ${item.ref}`}
+                        title={`Email ${item.ref} PDF to client`}
+                        className="inline-flex h-6.5 items-center gap-1 rounded-lg border border-line bg-panel px-2 text-[11px] font-medium text-muted transition-colors hover:border-accent-line hover:bg-accent-soft hover:text-accent"
+                      >
+                        <Mail size={11.5} aria-hidden="true" />
+                        Send
+                      </button>
+                    ) : null}
+                    <select
+                      aria-label={`Status of ${item.ref}`}
+                      value={item.status}
+                      onChange={(event) => void changeStatus(item.id, event.target.value)}
+                      className="rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-ink capitalize outline-none focus:border-accent-line"
+                    >
+                      {QUOTE_STATUSES.map((status) => (
+                        <option key={status} value={status}>
+                          {status}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 ) : (
                   <span className="ml-auto rounded-lg border border-line bg-raised px-2 py-0.5 text-[11px] font-medium text-muted capitalize">
                     {item.status}
