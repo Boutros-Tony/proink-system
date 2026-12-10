@@ -83,6 +83,8 @@ export const costingSchema = z.object({
   quote: quoteMetaSchema.default(() => emptyQuoteMeta()),
   /** Suggested lines the user removed, by name, so a later check does not add them back. */
   skipped: z.array(z.string().max(160)).max(200).default(() => []),
+  /** Optional clickable manual-pricing configuration, read on demand by the manual pricer. */
+  manual: z.unknown().optional(),
 });
 export type Costing = z.infer<typeof costingSchema>;
 
@@ -139,6 +141,20 @@ export function isCutExtraKey(key: string) {
 export function replaceCutExtras(costing: Costing, incoming: ExtraLine[]): Costing {
   const kept = costing.extras.filter((line) => !isCutExtraId(line.id));
   const next = incoming.filter((line) => isCutExtraId(line.id));
+  return { ...costing, extras: [...kept, ...next].slice(0, 200) };
+}
+
+/** Non-board lines written by the clickable Manual Pricer. Replaced cleanly on each recalculation. */
+export const MANUAL_PREFIX = "mp-";
+
+export function isManualExtraId(id: string) {
+  return id.startsWith(MANUAL_PREFIX);
+}
+
+/** Replace only the manual-builder lines while keeping custom lines and board lines untouched. */
+export function replaceManualExtras(costing: Costing, incoming: ExtraLine[]): Costing {
+  const kept = costing.extras.filter((line) => !isManualExtraId(line.id));
+  const next = incoming.filter((line) => isManualExtraId(line.id));
   return { ...costing, extras: [...kept, ...next].slice(0, 200) };
 }
 

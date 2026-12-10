@@ -1,0 +1,210 @@
+import { z } from "zod";
+import { partMaterialSchema } from "@/lib/systems/modular/schema";
+
+/**
+ * Structured state for the clickable Manual Stand Pricer.
+ * All user-facing dimensions are stored in centimeters (cm) and converted to millimeters (mm)
+ * when compiled into board pieces and BOM lines.
+ */
+
+export const STAND_PRESET_IDS = [
+  "display_stand",
+  "hook_stand",
+  "dressing",
+  "counter",
+  "signage",
+  "booth",
+  "custom",
+] as const;
+export type StandPresetId = (typeof STAND_PRESET_IDS)[number];
+
+export const BACK_KINDS = ["none", "mdf_6", "same_board", "metal_perforated"] as const;
+export type BackKind = (typeof BACK_KINDS)[number];
+
+export const PLINTH_KINDS = ["none", "flush", "setback", "feet", "wheels"] as const;
+export type PlinthKind = (typeof PLINTH_KINDS)[number];
+
+export const SHELF_EDGE_KINDS = [
+  "none",
+  "plexi_polycarbonate",
+  "data_strip",
+  "printed_plexi_strip",
+  "alu_price_rail",
+] as const;
+export type ShelfEdgeKind = (typeof SHELF_EDGE_KINDS)[number];
+
+export const DOOR_LATCH_KINDS = ["push_chinese", "push_italian", "lock"] as const;
+export type DoorLatchKind = (typeof DOOR_LATCH_KINDS)[number];
+
+export const HEADER_KINDS = ["none", "flat_board", "lightbox"] as const;
+export type HeaderKind = (typeof HEADER_KINDS)[number];
+
+export const LETTERS_KINDS = ["none", "flat_cut", "embossed_2d", "built_up"] as const;
+export type LettersKind = (typeof LETTERS_KINDS)[number];
+
+export const PRINT_TYPES = [
+  "vinyl_laminated",
+  "vinyl_only",
+  "direct_plexi",
+  "direct_pvc",
+  "backlit",
+] as const;
+export type PrintType = (typeof PRINT_TYPES)[number];
+
+export const LED_PROFILE_KINDS = ["none", "surface", "recessed", "alu_12x7"] as const;
+export type LedProfileKind = (typeof LED_PROFILE_KINDS)[number];
+
+export const FLOOR_KINDS = ["carpet", "raised_platform"] as const;
+export type FloorKind = (typeof FLOOR_KINDS)[number];
+
+export const HARDWARE_PACKS = ["none", "light", "standard", "heavy"] as const;
+export type HardwarePack = (typeof HARDWARE_PACKS)[number];
+
+export const manualCustomPieceSchema = z.object({
+  id: z.string().min(1).max(60),
+  name: z.string().min(1).max(120),
+  widthCm: z.number().min(1).max(2000),
+  heightCm: z.number().min(1).max(2000),
+  thicknessMm: z.number().min(0.5).max(300),
+  material: partMaterialSchema,
+  materialId: z.string().max(80).optional(),
+  quantity: z.number().int().min(1).max(1000).default(1),
+});
+export type ManualCustomPiece = z.infer<typeof manualCustomPieceSchema>;
+
+export const printFacesSchema = z.object({
+  header: z.boolean().default(false),
+  sides: z.boolean().default(false),
+  back: z.boolean().default(false),
+  front: z.boolean().default(false),
+  shelves: z.boolean().default(false),
+});
+export type PrintFaces = z.infer<typeof printFacesSchema>;
+
+export const manualItemConfigSchema = z.object({
+  id: z.string().min(1).max(60),
+  name: z.string().min(1).max(80),
+  preset: z.enum(STAND_PRESET_IDS),
+  quantity: z.number().int().min(1).max(500).default(1),
+
+  // Overall dimensions in cm
+  widthCm: z.number().min(10).max(2000).default(100),
+  depthCm: z.number().min(5).max(2000).default(50),
+  heightCm: z.number().min(10).max(1000).default(200),
+
+  // Body & board structure
+  includeBody: z.boolean().default(true),
+  bodyMaterial: partMaterialSchema.default("paint"),
+  bodyMaterialId: z.string().max(80).optional(),
+  bodyThicknessMm: z.number().min(1).max(100).default(17),
+  sideCount: z.number().int().min(0).max(4).default(2),
+  includeTop: z.boolean().default(true),
+  includeBase: z.boolean().default(true),
+  backKind: z.enum(BACK_KINDS).default("mdf_6"),
+  shapedSides: z.boolean().default(false),
+
+  // Plinth / base
+  plinthKind: z.enum(PLINTH_KINDS).default("flush"),
+  plinthHeightCm: z.number().min(0).max(60).default(10),
+
+  // Shelves, hooks & storage
+  shelfCount: z.number().int().min(0).max(30).default(4),
+  shelfDepthCm: z.number().min(5).max(200).default(45),
+  shelfMaterial: partMaterialSchema.default("paint"),
+  shelfMaterialId: z.string().max(80).optional(),
+  shelfThicknessMm: z.number().min(2).max(60).default(17),
+  shelfEdge: z.enum(SHELF_EDGE_KINDS).default("none"),
+
+  hookCount: z.number().int().min(0).max(500).default(0),
+  hookItemId: z.string().max(80).default("hook-single-20-perforated"),
+
+  doorCount: z.number().int().min(0).max(20).default(0),
+  doorLatch: z.enum(DOOR_LATCH_KINDS).default("push_chinese"),
+  drawerCount: z.number().int().min(0).max(20).default(0),
+  drawerSlideItemId: z.string().max(80).default("slide-400"),
+  drawerLocks: z.boolean().default(false),
+
+  shelfTalkerCount: z.number().int().min(0).max(200).default(0),
+  wobblerCount: z.number().int().min(0).max(200).default(0),
+
+  // Header & 3D letters
+  headerKind: z.enum(HEADER_KINDS).default("flat_board"),
+  headerHeightCm: z.number().min(10).max(200).default(30),
+
+  lettersKind: z.enum(LETTERS_KINDS).default("none"),
+  lettersMaterialId: z.string().max(80).default("acrylic-opal-4"),
+  lettersWidthCm: z.number().min(5).max(1000).default(60),
+  lettersHeightCm: z.number().min(5).max(300).default(20),
+  lettersCount: z.number().int().min(1).max(100).default(8),
+  lettersLit: z.boolean().default(false),
+  lettersStandoffs: z.boolean().default(false),
+
+  // Printing & branding
+  printEnabled: z.boolean().default(true),
+  printType: z.enum(PRINT_TYPES).default("vinyl_laminated"),
+  printFaces: printFacesSchema.default({ header: true, sides: true, back: false, front: false, shelves: false }),
+  printExtraM2: z.number().min(0).max(500).default(0),
+
+  // Lighting & electrical
+  ledUnderShelves: z.boolean().default(false),
+  ledHeader: z.boolean().default(false),
+  ledFloorIndirect: z.boolean().default(false),
+  ledExtraMeters: z.number().min(0).max(500).default(0),
+  ledProfileKind: z.enum(LED_PROFILE_KINDS).default("surface"),
+  neonMeters: z.number().min(0).max(200).default(0),
+  spotlightCount: z.number().int().min(0).max(100).default(0),
+  t5TubeCount: z.number().int().min(0).max(100).default(0),
+  includeDimmer: z.boolean().default(false),
+  powerStripCount: z.number().int().min(0).max(20).default(0),
+  includeBreaker: z.boolean().default(false),
+
+  // Screens, floor, counter & metal extras
+  tvCount: z.number().int().min(0).max(20).default(0),
+  floorEnabled: z.boolean().default(false),
+  floorKind: z.enum(FLOOR_KINDS).default("raised_platform"),
+  floorElevationCm: z.number().min(2).max(50).default(10),
+  footrailMeters: z.number().min(0).max(50).default(0),
+  steelFrameKg: z.number().min(0).max(5000).default(0),
+  plexiTopBox: z.boolean().default(false),
+
+  // Extra custom board cut pieces (cm)
+  customPieces: z.array(manualCustomPieceSchema).max(60).default([]),
+});
+export type ManualItemConfig = z.infer<typeof manualItemConfigSchema>;
+
+export const manualQuoteConfigSchema = z.object({
+  version: z.literal(1),
+  items: z.array(manualItemConfigSchema).min(1).max(20),
+
+  // Job-wide hardware & consumables
+  hardwarePack: z.enum(HARDWARE_PACKS).default("standard"),
+
+  // Workshop labor (hours)
+  laborAuto: z.boolean().default(true),
+  workshopHours: z.number().min(0).max(2000).default(0),
+  paintHours: z.number().min(0).max(2000).default(0),
+  cncHours: z.number().min(0).max(500).default(0),
+  laserHours: z.number().min(0).max(500).default(0),
+  artworkHours: z.number().min(0).max(500).default(0),
+
+  // Job-wide wrapping, delivery & installation
+  wrappingRolls: z.number().int().min(0).max(100).default(1),
+  bubbleWrapRolls: z.number().int().min(0).max(100).default(0),
+  packagingSets: z.number().int().min(0).max(100).default(0),
+  siteVisitCount: z.number().int().min(0).max(50).default(0),
+  transportTrips: z.number().int().min(0).max(50).default(1),
+  installHours: z.number().min(0).max(500).default(0),
+  dismantleHours: z.number().min(0).max(500).default(0),
+  electricianHours: z.number().min(0).max(500).default(0),
+});
+export type ManualQuoteConfig = z.infer<typeof manualQuoteConfigSchema>;
+
+export function readManualConfig(input: unknown): ManualQuoteConfig | null {
+  if (!input || typeof input !== "object") return null;
+  const parsed = manualQuoteConfigSchema.safeParse(input);
+  return parsed.success ? parsed.data : null;
+}
+
+export function newManualId(prefix: string) {
+  return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+}

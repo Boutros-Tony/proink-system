@@ -1,0 +1,1030 @@
+import { priceBoardPieces, type BoardPieceInput, type PricedBoard } from "@/lib/ai/price-boards";
+import { seedCatalog } from "@/lib/systems/catalog";
+import {
+  replaceCutExtras,
+  replaceManualExtras,
+  type Costing,
+  type ExtraLine,
+} from "@/lib/systems/costing";
+import { applyPriceBook, type PriceBook } from "@/lib/systems/materials";
+import { resolveItemId } from "@/lib/systems/modular/elements";
+import type { DesignDocument, PartMaterial } from "@/lib/systems/modular/schema";
+import type { QuoteGroup } from "@/lib/systems/types";
+import type { ManualItemConfig, ManualQuoteConfig } from "./schema";
+
+export type GeneratedPiecePreview = {
+  name: string;
+  widthCm: number;
+  heightCm: number;
+  thicknessMm: number;
+  material: PartMaterial;
+  materialId?: string;
+  quantity: number;
+  custom?: boolean;
+};
+
+export type SuggestedLabor = {
+  workshopHours: number;
+  paintHours: number;
+  cncHours: number;
+  laserHours: number;
+  artworkHours: number;
+};
+
+export type ManualCompileResult = {
+  document: DesignDocument;
+  costing: Costing;
+  boards: PricedBoard[];
+  sparse: { board: string; usedPercent: number; pieces: string[] }[];
+  unpriced: { name: string; reason: string }[];
+  warnings: string[];
+  suggestedLabor: SuggestedLabor;
+  totalPrintM2: number;
+  totalLedMeters: number;
+  totalBoardCount: number;
+};
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
+const roundHalf = (value: number) => Math.round(value * 2) / 2;
+
+function cmToMm(cm: number) {
+  return Math.max(10, Math.round(cm * 10));
+}
+
+function itemKeySlug(item: ManualItemConfig, index: number) {
+  const slug = item.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 32);
+  return slug ? `item-${slug}-${index + 1}` : `item-${index + 1}`;
+}
+
+/** Flat board pieces generated for ONE unit of an item (shown in cm in the UI). */
+export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePreview[] {
+  const pieces: GeneratedPiecePreview[] = [];
+  const t = item.bodyThicknessMm;
+  const tCm = t / 10;
+  const innerW = Math.max(5, round2(item.widthCm - (item.sideCount >= 2 ? 2 * tCm : item.sideCount === 1 ? tCm : 0)));
+  const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm;
+  const bodyH = Math.max(10, round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)));
+
+  const bodyMat = item.bodyMaterial;
+  const bodyMatId = item.bodyMaterialId || undefined;
+
+  if (item.includeBody) {
+    // Sides
+    if (item.sideCount > 0) {
+      pieces.push({
+        name: item.sideCount === 2 ? "Left & right sides" : "Side panel",
+        widthCm: item.depthCm,
+        heightCm: bodyH,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: item.sideCount,
+      });
+    }
+
+    // Top & Base
+    if (item.includeTop) {
+      pieces.push({
+        name: "Top panel",
+        widthCm: item.preset === "counter" ? item.widthCm : innerW,
+        heightCm: item.depthCm,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+    }
+    if (item.includeBase) {
+      pieces.push({
+        name: "Base panel",
+        widthCm: innerW,
+        heightCm: item.depthCm,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+    }
+
+    // Back panel
+    if (item.backKind === "mdf_6") {
+      pieces.push({
+        name: "Back panel (6 mm)",
+        widthCm: innerW,
+        heightCm: bodyH,
+        thicknessMm: 6,
+        material: bodyMat === "paint" ? "paint" : "mdf",
+        quantity: 1,
+      });
+    } else if (item.backKind === "same_board") {
+      pieces.push({
+        name: "Back panel",
+        widthCm: innerW,
+        heightCm: bodyH,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+    }
+
+    // Counter front panel
+    if (item.preset === "counter") {
+      pieces.push({
+        name: "Counter front panel",
+        widthCm: innerW,
+        heightCm: Math.max(10, round2(bodyH - plinthH - tCm)),
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+    }
+
+    // Plinth
+    if (plinthH > 0 && item.plinthKind !== "wheels") {
+      pieces.push({
+        name: "Plinth front",
+        widthCm: innerW,
+        heightCm: plinthH,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: 1,
+      });
+      if (item.plinthKind === "setback" || item.preset === "counter") {
+        pieces.push({
+          name: "Plinth sides & back",
+          widthCm: Math.max(10, round2(item.depthCm - 6)),
+          heightCm: plinthH,
+          thicknessMm: t,
+          material: "mdf",
+          quantity: 2,
+        });
+      }
+    }
+
+    // Doors
+    if (item.doorCount > 0) {
+      const doorW = Math.max(15, round2(innerW / item.doorCount));
+      const doorH = item.preset === "counter" ? Math.max(20, round2(bodyH - plinthH - 4)) : Math.min(80, Math.max(30, round2(bodyH * 0.4)));
+      pieces.push({
+        name: item.doorCount === 1 ? "Hinged door" : "Hinged doors",
+        widthCm: doorW,
+        heightCm: doorH,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: item.doorCount,
+      });
+    }
+
+    // Drawers (front + sides + back + bottom)
+    if (item.drawerCount > 0) {
+      const drawerW = Math.max(20, round2(innerW - 4));
+      const drawerD = Math.min(55, Math.max(25, round2(item.depthCm - 6)));
+      const drawerH = 16;
+      pieces.push({
+        name: "Drawer fronts",
+        widthCm: drawerW,
+        heightCm: drawerH + 2,
+        thicknessMm: t,
+        material: bodyMat,
+        materialId: bodyMatId,
+        quantity: item.drawerCount,
+      });
+      pieces.push({
+        name: "Drawer box sides",
+        widthCm: drawerD,
+        heightCm: drawerH,
+        thicknessMm: 12,
+        material: "mdf",
+        quantity: item.drawerCount * 2,
+      });
+      pieces.push({
+        name: "Drawer backs",
+        widthCm: drawerW,
+        heightCm: drawerH,
+        thicknessMm: 12,
+        material: "mdf",
+        quantity: item.drawerCount,
+      });
+      pieces.push({
+        name: "Drawer bottoms",
+        widthCm: drawerW,
+        heightCm: drawerD,
+        thicknessMm: 6,
+        material: "mdf",
+        quantity: item.drawerCount,
+      });
+    }
+  } else if (item.preset === "dressing" && item.sideCount > 0) {
+    // Stand dressing side cladding panels
+    pieces.push({
+      name: "Side cladding panels",
+      widthCm: item.depthCm,
+      heightCm: item.heightCm,
+      thicknessMm: t,
+      material: bodyMat,
+      materialId: bodyMatId,
+      quantity: item.sideCount,
+    });
+  }
+
+  // Shelves (built stands / counters / booths cut board shelves; dressing reuses existing gondola shelves unless body is on)
+  if (item.shelfCount > 0 && (item.includeBody || item.preset === "booth")) {
+    pieces.push({
+      name: "Shelves",
+      widthCm: innerW,
+      heightCm: item.shelfDepthCm,
+      thicknessMm: item.shelfThicknessMm,
+      material: item.shelfMaterial,
+      materialId: item.shelfMaterialId || undefined,
+      quantity: item.shelfCount,
+    });
+  }
+
+  // Shelf front strips cut from sheet (Plexi 2 mm + polycarbonate 0.5 mm pocket, or printed plexi strip)
+  if (item.shelfCount > 0 && item.shelfEdge === "plexi_polycarbonate") {
+    pieces.push({
+      name: "Shelf front plexi 2 mm",
+      widthCm: item.widthCm,
+      heightCm: 6,
+      thicknessMm: 2,
+      material: "glass",
+      materialId: "acrylic-clear-2",
+      quantity: item.shelfCount,
+    });
+    pieces.push({
+      name: "Shelf price tag pocket (polycarbonate)",
+      widthCm: item.widthCm,
+      heightCm: 5,
+      thicknessMm: 0.5,
+      material: "glass",
+      materialId: "polycarbonate-0-5",
+      quantity: item.shelfCount,
+    });
+  } else if (item.shelfCount > 0 && item.shelfEdge === "printed_plexi_strip") {
+    pieces.push({
+      name: "Shelf printed plexi strip 2 mm",
+      widthCm: item.widthCm,
+      heightCm: 5.5,
+      thicknessMm: 2,
+      material: "glass",
+      materialId: "acrylic-clear-2",
+      quantity: item.shelfCount,
+    });
+  }
+
+  // Header panel / Lightbox face
+  if (item.headerKind === "flat_board") {
+    pieces.push({
+      name: "Header panel",
+      widthCm: item.widthCm,
+      heightCm: item.headerHeightCm,
+      thicknessMm: t,
+      material: bodyMat,
+      materialId: bodyMatId,
+      quantity: 1,
+    });
+  } else if (item.headerKind === "lightbox") {
+    pieces.push({
+      name: "Header lightbox box",
+      widthCm: item.widthCm,
+      heightCm: item.headerHeightCm,
+      thicknessMm: t,
+      material: bodyMat,
+      materialId: bodyMatId,
+      quantity: 1,
+    });
+    pieces.push({
+      name: "Lightbox milky plexi face (4 mm)",
+      widthCm: item.widthCm,
+      heightCm: item.headerHeightCm,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-opal-4",
+      quantity: 1,
+    });
+  }
+
+  // 3D Letters / 2D Embossed sheets
+  if (item.lettersKind === "flat_cut") {
+    pieces.push({
+      name: "3D flat-cut letters sheet",
+      widthCm: item.lettersWidthCm,
+      heightCm: item.lettersHeightCm,
+      thicknessMm: thicknessFromMaterialId(item.lettersMaterialId, 4),
+      material: materialKindFromId(item.lettersMaterialId),
+      materialId: item.lettersMaterialId || undefined,
+      quantity: 1,
+    });
+  } else if (item.lettersKind === "embossed_2d") {
+    pieces.push({
+      name: "2D embossed backing (MDF 10 mm)",
+      widthCm: item.lettersWidthCm,
+      heightCm: item.lettersHeightCm,
+      thicknessMm: 10,
+      material: "paint",
+      quantity: 1,
+    });
+    pieces.push({
+      name: "2D embossed face sheet",
+      widthCm: item.lettersWidthCm,
+      heightCm: item.lettersHeightCm,
+      thicknessMm: thicknessFromMaterialId(item.lettersMaterialId, 8),
+      material: materialKindFromId(item.lettersMaterialId),
+      materialId: item.lettersMaterialId || undefined,
+      quantity: 1,
+    });
+  }
+
+  // Plexi display cover box (glorifier)
+  if (item.plexiTopBox) {
+    const coverH = 35;
+    pieces.push({
+      name: "Plexi cover front & back",
+      widthCm: item.widthCm,
+      heightCm: coverH,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-clear-4",
+      quantity: 2,
+    });
+    pieces.push({
+      name: "Plexi cover sides",
+      widthCm: item.depthCm,
+      heightCm: coverH,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-clear-4",
+      quantity: 2,
+    });
+    pieces.push({
+      name: "Plexi cover top",
+      widthCm: item.widthCm,
+      heightCm: item.depthCm,
+      thicknessMm: 4,
+      material: "glass",
+      materialId: "acrylic-clear-4",
+      quantity: 1,
+    });
+  }
+
+  // Raised floor platform (deck + perimeter fascia + internal joists)
+  if (item.floorEnabled && item.floorKind === "raised_platform") {
+    pieces.push({
+      name: "Raised floor decking (17 mm)",
+      widthCm: item.widthCm,
+      heightCm: item.depthCm,
+      thicknessMm: 17,
+      material: "mdf",
+      quantity: 1,
+    });
+    pieces.push({
+      name: "Floor elevation front & back fascia",
+      widthCm: item.widthCm,
+      heightCm: item.floorElevationCm,
+      thicknessMm: 17,
+      material: "paint",
+      quantity: 2,
+    });
+    pieces.push({
+      name: "Floor elevation side fascia",
+      widthCm: item.depthCm,
+      heightCm: item.floorElevationCm,
+      thicknessMm: 17,
+      material: "paint",
+      quantity: 2,
+    });
+    const ribCount = Math.max(2, Math.floor(item.widthCm / 40));
+    pieces.push({
+      name: "Floor support ribs",
+      widthCm: item.depthCm,
+      heightCm: Math.max(5, round2(item.floorElevationCm - 1.7)),
+      thicknessMm: 17,
+      material: "mdf",
+      quantity: ribCount,
+    });
+  }
+
+  // User's extra custom flat pieces
+  for (const custom of item.customPieces) {
+    pieces.push({
+      name: custom.name,
+      widthCm: custom.widthCm,
+      heightCm: custom.heightCm,
+      thicknessMm: custom.thicknessMm,
+      material: custom.material,
+      materialId: custom.materialId || undefined,
+      quantity: custom.quantity,
+      custom: true,
+    });
+  }
+
+  return pieces;
+}
+
+function thicknessFromMaterialId(id: string, fallback: number): number {
+  const match = id.match(/-(\d+(?:-\d+)?)(?:-|$)/);
+  if (!match) return fallback;
+  const parsed = Number(match[1].replace("-", "."));
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 50 ? parsed : fallback;
+}
+
+function materialKindFromId(id: string): PartMaterial {
+  if (id.startsWith("mdf-")) return "paint";
+  if (id.startsWith("melamine-")) return "laminate";
+  if (id.startsWith("plywood-")) return "wood";
+  return "glass";
+}
+
+/** Auto-calculated printed area in m² for ONE unit of an item (from checked faces + custom extra m²). */
+export function printAreaM2ForItem(item: ManualItemConfig): number {
+  if (!item.printEnabled && item.headerKind !== "lightbox") return 0;
+  let area = 0;
+  const w = item.widthCm / 100;
+  const d = item.depthCm / 100;
+  const h = item.heightCm / 100;
+  const headerH = item.headerHeightCm / 100;
+  const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm / 100;
+
+  if (item.printEnabled) {
+    if (item.printFaces.header) area += w * (item.headerKind !== "none" ? headerH : 0.3);
+    if (item.printFaces.sides) area += 2 * d * h;
+    if (item.printFaces.back) area += w * h;
+    if (item.printFaces.front) {
+      area += item.preset === "counter" ? w * Math.max(0.3, h - plinthH) : w * Math.max(0.25, plinthH + 0.3);
+    }
+    if (item.printFaces.shelves && item.shelfCount > 0) {
+      area += item.shelfCount * w * 0.06;
+    }
+    area += item.printExtraM2;
+  } else if (item.headerKind === "lightbox") {
+    area += w * headerH;
+  }
+
+  return round2(Math.max(0, area));
+}
+
+/** Auto-calculated LED strip meters for ONE unit of an item. */
+export function ledMetersForItem(item: ManualItemConfig): number {
+  let meters = 0;
+  const w = item.widthCm / 100;
+  const d = item.depthCm / 100;
+  if (item.ledUnderShelves && item.shelfCount > 0) meters += item.shelfCount * w;
+  if (item.ledHeader || item.headerKind === "lightbox") meters += w * 2;
+  if (item.lettersKind !== "none" && item.lettersLit) meters += (item.lettersWidthCm / 100) * 1.5;
+  if (item.ledFloorIndirect && item.floorEnabled) meters += 2 * (w + d);
+  meters += item.ledExtraMeters;
+  return round2(Math.max(0, meters));
+}
+
+/** Smart workshop labor hours suggested from boards, paint, CNC/laser features, and print area. */
+export function suggestLaborHours(
+  config: ManualQuoteConfig,
+  totalBoardCount: number,
+  hasPaintedBoards: boolean,
+  totalPrintM2: number,
+): SuggestedLabor {
+  const totalUnits = config.items.reduce((sum, item) => sum + item.quantity, 0);
+  const hasBuiltBody = config.items.some((item) => item.includeBody || item.customPieces.length > 0 || item.floorEnabled);
+  const hasShaped = config.items.some((item) => item.shapedSides);
+  const hasMdfLetters = config.items.some(
+    (item) => (item.lettersKind === "flat_cut" || item.lettersKind === "embossed_2d") && (item.lettersKind === "embossed_2d" || item.lettersMaterialId.startsWith("mdf-")),
+  );
+  const hasAcrylicOrPvcLaser = config.items.some(
+    (item) =>
+      item.shelfEdge === "plexi_polycarbonate" ||
+      item.shelfEdge === "printed_plexi_strip" ||
+      item.plexiTopBox ||
+      item.headerKind === "lightbox" ||
+      (item.lettersKind !== "none" && !item.lettersMaterialId.startsWith("mdf-")),
+  );
+
+  // Carpentry / fabrication scales with boards + unit assembly
+  const workshopHours = hasBuiltBody
+    ? Math.max(2, roundHalf(totalBoardCount * 1.25 + totalUnits * 1.5))
+    : totalUnits > 0 && config.items.some((item) => item.preset === "dressing" || item.preset === "signage")
+      ? Math.max(1, roundHalf(totalUnits * 1))
+      : 0;
+
+  // Spray painting hours when painted MDF is present
+  const paintHours = hasPaintedBoards ? Math.max(1.5, roundHalf(totalBoardCount * 1.0)) : 0;
+
+  // CNC routing hours for shaped sides, MDF letters, or multi-board builds
+  let cncHours = 0;
+  if (hasShaped) cncHours += Math.max(1, roundHalf(totalUnits * 0.75));
+  if (hasMdfLetters) cncHours += Math.max(0.5, roundHalf(totalUnits * 0.5));
+  if (cncHours === 0 && totalBoardCount >= 4) cncHours = roundHalf(totalBoardCount * 0.25);
+
+  // Laser hours for plexi/acrylic/polycarbonate cuts & letters
+  const laserHours = hasAcrylicOrPvcLaser ? Math.max(0.5, roundHalf(totalUnits * 0.5)) : 0;
+
+  // Artwork preparation when printing or 3D signage is enabled
+  const hasLetters = config.items.some((item) => item.lettersKind !== "none");
+  const artworkHours = totalPrintM2 > 0 || hasLetters ? Math.max(0.5, roundHalf(0.5 + totalPrintM2 * 0.1)) : 0;
+
+  return { workshopHours, paintHours, cncHours, laserHours, artworkHours };
+}
+
+type BookLookup = {
+  item: (id: string) => { name: string; group: QuoteGroup; unit: string; priceCents: number } | undefined;
+  catalog: (sku: string) => { name: string; group: QuoteGroup; unit: string; priceCents: number } | undefined;
+};
+
+function makeLookup(book: PriceBook): BookLookup {
+  const itemsById = new Map(book.items.map((entry) => [entry.id, entry]));
+  const catalogList = applyPriceBook(seedCatalog(), book);
+  const catalogBySku = new Map(catalogList.map((entry) => [entry.sku, entry]));
+  return {
+    item: (id) => itemsById.get(id),
+    catalog: (sku) => {
+      const found = catalogBySku.get(sku);
+      if (!found) return undefined;
+      return { name: found.name, group: found.category as QuoteGroup, unit: found.unit, priceCents: found.unitCostCents };
+    },
+  };
+}
+
+function driverIdForWatts(watts: number): { id: string; count: number } {
+  if (watts <= 60) return { id: "led-driver-60", count: 1 };
+  if (watts <= 100) return { id: "led-driver-100", count: 1 };
+  if (watts <= 150) return { id: "led-driver-150", count: 1 };
+  if (watts <= 200) return { id: "led-driver-200", count: 1 };
+  if (watts <= 300) return { id: "led-driver-300", count: 1 };
+  return { id: "led-driver-400", count: Math.max(1, Math.ceil(watts / 400)) };
+}
+
+function printLabel(type: ManualItemConfig["printType"]): string {
+  switch (type) {
+    case "vinyl_laminated":
+      return "Branding vinyl high-resolution";
+    case "vinyl_only":
+      return "Branding vinyl / sticker print";
+    case "direct_plexi":
+      return "Direct UV print on plexi";
+    case "direct_pvc":
+      return "Direct UV print on PVC / foam";
+    case "backlit":
+      return "Backlit visual high-resolution";
+  }
+}
+
+/**
+ * Compile the clickable ManualQuoteConfig into a real DesignDocument + Costing using the shop's
+ * live PriceBook and exact board-nesting engine (`priceBoardPieces`).
+ * Preserves any user-added custom CostPanel lines and any edited Quotation row titles/sell prices.
+ */
+export function compileManualQuote(
+  config: ManualQuoteConfig,
+  book: PriceBook,
+  currentDocument: DesignDocument,
+  currentCosting: Costing,
+): ManualCompileResult {
+  const lookup = makeLookup(book);
+  const multiItem = config.items.length > 1;
+  const warnings: string[] = [];
+
+  // Build item titles map (each item gets a stable group id when multi-item, or single title)
+  const itemIds = new Map<string, string>();
+  const groups: Record<string, string> = {};
+  config.items.forEach((item, index) => {
+    const title = item.quantity > 1 ? `${item.name} (×${item.quantity})` : item.name;
+    const id = multiItem
+      ? resolveItemId({ ...currentDocument, groups }, itemKeySlug(item, index))
+      : resolveItemId({ ...currentDocument, groups }, item.name);
+    itemIds.set(item.id, id);
+    groups[id] = title.slice(0, 80);
+  });
+
+  // 1. Collect all flat board pieces across all items (multiplied by item.quantity)
+  const allBoardPieces: BoardPieceInput[] = [];
+  for (const item of config.items) {
+    const groupTitle = groups[itemIds.get(item.id)!];
+    const generated = generatedPiecesForItem(item);
+    for (const piece of generated) {
+      allBoardPieces.push({
+        name: piece.name,
+        width: cmToMm(piece.widthCm),
+        height: cmToMm(piece.heightCm),
+        thickness: piece.thicknessMm,
+        material: piece.material,
+        ...(piece.materialId ? { materialId: piece.materialId } : {}),
+        quantity: piece.quantity * item.quantity,
+        ...(multiItem ? { item: groupTitle } : {}),
+      });
+    }
+  }
+
+  // Run ProInk's exact board-nesting & finishing engine (boards + edge banding + primer + PU paint)
+  const docWithGroups: DesignDocument = {
+    ...currentDocument,
+    groups,
+  };
+  const pricedBoards =
+    allBoardPieces.length > 0
+      ? priceBoardPieces(docWithGroups, allBoardPieces, book)
+      : {
+          document: docWithGroups,
+          groupsChanged: false,
+          extras: [],
+          boards: [],
+          other: [],
+          totalCents: 0,
+          unpriced: [],
+          sparse: [],
+        };
+
+  // Remap group ids returned by priceBoardPieces onto our itemIds map so extras match item sections
+  const itemIdByTitle = new Map<string, string>();
+  for (const [id, title] of Object.entries(pricedBoards.document.groups ?? {})) {
+    itemIdByTitle.set(title, id);
+  }
+  const resolvedItemIdFor = (item: ManualItemConfig): string | undefined => {
+    if (!multiItem) return undefined;
+    const title = groups[itemIds.get(item.id)!];
+    return itemIdByTitle.get(title) ?? itemIds.get(item.id);
+  };
+
+  // 2. Build deterministic manual extras (`mp-...`)
+  const manualExtras: ExtraLine[] = [];
+  let seq = 0;
+  const pushFromBook = (
+    slug: string,
+    itemId: string,
+    quantity: number,
+    options?: { description?: string; item?: string; reason?: string },
+  ) => {
+    if (quantity <= 0) return;
+    const found = lookup.item(itemId);
+    if (!found) return;
+    seq += 1;
+    manualExtras.push({
+      id: `mp-${slug}-${seq}`,
+      description: (options?.description ?? found.name).slice(0, 160),
+      group: found.group,
+      quantity: round2(quantity),
+      unit: found.unit.slice(0, 20),
+      unitCents: found.priceCents,
+      source: "data",
+      ref: `item:${itemId}`,
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.item ? { item: options.item } : {}),
+    });
+  };
+
+  const pushFromCatalog = (
+    slug: string,
+    sku: string,
+    quantity: number,
+    options?: { description?: string; item?: string; reason?: string },
+  ) => {
+    if (quantity <= 0) return;
+    const found = lookup.catalog(sku);
+    if (!found) return;
+    seq += 1;
+    manualExtras.push({
+      id: `mp-${slug}-${seq}`,
+      description: (options?.description ?? found.name).slice(0, 160),
+      group: found.group,
+      quantity: round2(quantity),
+      unit: found.unit.slice(0, 20),
+      unitCents: found.priceCents,
+      source: "data",
+      ref: `catalog:${sku}`,
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.item ? { item: options.item } : {}),
+    });
+  };
+
+  const pushEstimate = (
+    slug: string,
+    description: string,
+    group: QuoteGroup,
+    quantity: number,
+    unit: string,
+    unitCents: number,
+    options?: { item?: string; reason?: string },
+  ) => {
+    if (quantity <= 0) return;
+    seq += 1;
+    manualExtras.push({
+      id: `mp-${slug}-${seq}`,
+      description: description.slice(0, 160),
+      group,
+      quantity: round2(quantity),
+      unit: unit.slice(0, 20),
+      unitCents,
+      source: "new",
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.item ? { item: options.item } : {}),
+    });
+  };
+
+  let totalPrintM2 = 0;
+  let totalLedMeters = 0;
+
+  for (const item of config.items) {
+    const qty = item.quantity;
+    const targetItem = resolvedItemIdFor(item);
+    const wM = item.widthCm / 100;
+    const dM = item.depthCm / 100;
+    const hM = item.heightCm / 100;
+
+    // Venue / structural sanity warnings
+    if (item.heightCm > 400 && item.steelFrameKg === 0) {
+      warnings.push(`${item.name} is over 400 cm high — consider adding a steel support frame.`);
+    }
+    if (item.includeBody && item.heightCm >= 160 && item.depthCm < 30) {
+      warnings.push(`${item.name} is tall (${item.heightCm} cm) and shallow (${item.depthCm} cm) — verify floor stability or add weight/bracing.`);
+    }
+
+    // Perforated metal back (powder-coated)
+    if (item.includeBody && item.backKind === "metal_perforated") {
+      const backM2 = round2(wM * hM * qty);
+      pushEstimate(
+        "metal-back",
+        "Perforated metal back panel, powder-coated",
+        "structure",
+        backM2,
+        "m2",
+        4500,
+        { item: targetItem, reason: "Powder-coated perforated back sheet for hooks" },
+      );
+    }
+
+    // Levelling feet + plinth clips, or caster wheels
+    if (item.plinthKind === "feet") {
+      const feetPerUnit = 4 + Math.max(0, Math.floor(wM - 1)) * 2;
+      const clipsPerUnit = Math.max(2, Math.ceil(wM) * 2);
+      pushFromBook("feet", "hw-feet", feetPerUnit * qty, { item: targetItem });
+      pushFromBook("plinth-clips", "hw-plinth-clips", clipsPerUnit * qty, { item: targetItem });
+    } else if (item.plinthKind === "wheels") {
+      pushEstimate("wheels", "Heavy-duty caster wheels (lockable)", "hardware", 4 * qty, "each", 800, {
+        item: targetItem,
+        reason: "4 wheels per mobile unit",
+      });
+    }
+
+    // Shelf edges (non-board ones + double-sided tape for printed plexi strip)
+    if (item.shelfCount > 0) {
+      const shelfRunMeters = item.shelfCount * wM * qty;
+      if (item.shelfEdge === "data_strip") {
+        pushFromBook("data-strip", "hw-data-strip", Math.ceil(shelfRunMeters / 1.3), { item: targetItem });
+      } else if (item.shelfEdge === "alu_price_rail") {
+        pushFromBook("alu-rail", "hw-alu-price-rail", Math.ceil(shelfRunMeters), { item: targetItem });
+      } else if (item.shelfEdge === "printed_plexi_strip") {
+        pushFromBook("strip-tape", "tape-double-clear-12", Math.max(1, Math.ceil(shelfRunMeters / 30)), {
+          item: targetItem,
+          reason: "Double-sided tape for shelf front plexi strips",
+        });
+      }
+    }
+
+    // Hooks & POS accessories
+    if (item.hookCount > 0) {
+      pushFromBook("hooks", item.hookItemId, item.hookCount * qty, { item: targetItem });
+    }
+    if (item.shelfTalkerCount > 0) {
+      pushFromBook("talkers", "pos-shelf-talker", item.shelfTalkerCount * qty, { item: targetItem });
+    }
+    if (item.wobblerCount > 0) {
+      pushFromBook("wobblers", "pos-wobbler", item.wobblerCount * qty, { item: targetItem });
+    }
+
+    // Doors & drawers hardware
+    if (item.doorCount > 0) {
+      pushFromBook("hinges", "hinge-dtc-soft-close", item.doorCount * 2 * qty, { item: targetItem });
+      const latchId =
+        item.doorLatch === "lock"
+          ? "hw-lock"
+          : item.doorLatch === "push_italian"
+            ? "push-latch-italian"
+            : "push-latch-chinese";
+      pushFromBook("door-latch", latchId, item.doorCount * qty, { item: targetItem });
+    }
+    if (item.drawerCount > 0) {
+      pushFromBook("slides", item.drawerSlideItemId, item.drawerCount * 2 * qty, { item: targetItem });
+      if (item.drawerLocks) {
+        pushFromBook("drawer-lock", "drawer-lock", item.drawerCount * qty, { item: targetItem });
+      }
+    }
+
+    // Header lightbox frame & LEDs
+    if (item.headerKind === "lightbox") {
+      const boxM2 = Math.max(0.25, round2(wM * (item.headerHeightCm / 100) * qty));
+      pushFromBook("lightbox", "ltg-lightbox", boxM2, {
+        item: targetItem,
+        description: `Header lightbox frame & LEDs (${item.widthCm} × ${item.headerHeightCm} cm)`,
+      });
+    }
+
+    // 3D letters: built-up fabrication & standoffs
+    if (item.lettersKind === "built_up") {
+      const perLetterCents = item.lettersLit ? 4000 : 2500;
+      pushEstimate(
+        "built-up-letters",
+        item.lettersLit ? "Built-up 3D lit letters (acrylic/metal returns)" : "Built-up 3D hollow letters",
+        "graphics",
+        item.lettersCount * qty,
+        "each",
+        perLetterCents,
+        { item: targetItem, reason: "Fabricated hollow 3D letters" },
+      );
+    }
+    if (item.lettersKind !== "none" && item.lettersStandoffs) {
+      pushFromBook("standoffs", "hw-standoffs", item.lettersCount * 2 * qty, { item: targetItem });
+    }
+
+    // Acrylic glue when plexi top box is enabled
+    if (item.plexiTopBox) {
+      pushFromBook("acrylic-glue", "glue-acrylic", Math.max(1, Math.ceil(qty / 4)), { item: targetItem });
+    }
+
+    // Printing & lamination
+    const itemPrintM2 = round2(printAreaM2ForItem(item) * qty);
+    totalPrintM2 = round2(totalPrintM2 + itemPrintM2);
+    if (itemPrintM2 > 0) {
+      const media = item.printEnabled ? item.printType : "backlit";
+      pushFromBook("print", "gfx-print", itemPrintM2, {
+        item: targetItem,
+        description: printLabel(media),
+      });
+      if (media === "vinyl_laminated") {
+        pushFromBook("lamination", "gfx-lamination", itemPrintM2, { item: targetItem });
+      }
+    }
+
+    // Lighting & auto-matched electrical accessories
+    const itemLedM = round2(ledMetersForItem(item) * qty);
+    totalLedMeters = round2(totalLedMeters + itemLedM);
+    if (itemLedM > 0) {
+      if (itemLedM > 15 && lookup.item("led-strip-5mm-10m")) {
+        pushFromBook("led-strip", "led-strip-5mm-10m", Math.ceil(itemLedM / 10), {
+          item: targetItem,
+          reason: `${itemLedM} m of LED strip`,
+        });
+      } else {
+        pushFromBook("led-strip", "led-strip-8mm-5m", Math.ceil(itemLedM / 5), {
+          item: targetItem,
+          reason: `${itemLedM} m of LED strip`,
+        });
+      }
+
+      if (item.ledProfileKind !== "none") {
+        const profileId =
+          item.ledProfileKind === "recessed"
+            ? "led-profile-recessed"
+            : item.ledProfileKind === "alu_12x7"
+              ? "led-profile-12x7-1m"
+              : "led-profile-surface";
+        pushFromBook("led-profile", profileId, Math.ceil(itemLedM), { item: targetItem });
+      }
+    }
+
+    const itemNeonM = round2(item.neonMeters * qty);
+    if (itemNeonM > 0) {
+      pushFromBook("neon", "led-neon-8mm", Math.ceil(itemNeonM), { item: targetItem });
+    }
+
+    if (item.spotlightCount > 0) {
+      pushFromCatalog("spots", "LGT-SPOT", item.spotlightCount * qty, { item: targetItem });
+    }
+    if (item.t5TubeCount > 0) {
+      pushFromBook("t5", "tube-t5-90", item.t5TubeCount * qty, { item: targetItem });
+    }
+
+    // Auto-sized LED power supply + cable whenever LEDs or neon are used
+    const totalWatts = (itemLedM * 12 + itemNeonM * 10) * 1.25;
+    if (totalWatts > 0) {
+      const driver = driverIdForWatts(totalWatts);
+      pushFromBook("led-driver", driver.id, driver.count, {
+        item: targetItem,
+        reason: `Sized for ~${Math.round(totalWatts)} W of LED lighting`,
+      });
+      pushFromBook("led-wire", "cable-bell-2x0-5", Math.max(1, Math.ceil((itemLedM + itemNeonM) / 50)), {
+        item: targetItem,
+      });
+    }
+
+    if (item.includeDimmer && (itemLedM > 0 || itemNeonM > 0)) {
+      pushFromBook("dimmer", "dimmer-12v", qty, { item: targetItem });
+    }
+    if (item.powerStripCount > 0) {
+      pushFromBook("socket", "el-socket", item.powerStripCount * qty, { item: targetItem });
+    }
+    if (item.includeBreaker) {
+      pushFromBook("breaker", "el-breaker", qty, { item: targetItem });
+    }
+
+    // TV / Screen (auto-includes mount, HDMI, media player)
+    if (item.tvCount > 0) {
+      const screens = item.tvCount * qty;
+      pushFromBook("tv", "av-tv", screens, { item: targetItem });
+      pushFromBook("tv-mount", "av-tv-mount", screens, { item: targetItem });
+      pushFromBook("tv-hdmi", "av-hdmi", screens, { item: targetItem });
+      pushFromBook("tv-player", "av-player", screens, { item: targetItem });
+    }
+
+    // Carpet flooring (raised platform decking is cut as boards above)
+    if (item.floorEnabled && item.floorKind === "carpet") {
+      const floorM2 = round2(wM * dM * qty);
+      pushFromCatalog("carpet", "FLR-CARPET", floorM2, { item: targetItem });
+    }
+
+    // Counter footrail (tube + brackets + end fittings)
+    if (item.footrailMeters > 0) {
+      const railM = round2(item.footrailMeters * qty);
+      const bracketsPerUnit = Math.max(2, Math.ceil(item.footrailMeters / 1.2) + 1);
+      pushFromBook("footrail-tube", "hw-foot-rail-tube", railM, { item: targetItem });
+      pushFromBook("footrail-brackets", "hw-foot-rail-bracket", bracketsPerUnit * qty, { item: targetItem });
+      pushFromBook("footrail-fittings", "hw-foot-rail-fitting", 2 * qty, { item: targetItem });
+    }
+
+    // Steel / metal support frame
+    if (item.steelFrameKg > 0) {
+      pushFromBook("steel", "fab-steel", round2(item.steelFrameKg * qty), { item: targetItem });
+    }
+  }
+
+  // 3. Hardware & consumables pack (job-wide shared)
+  const totalBoardCount = pricedBoards.boards.reduce((sum, board) => sum + board.boards, 0);
+  const hasPaintedBoards = allBoardPieces.some((piece) => piece.material === "paint");
+
+  if (config.hardwarePack !== "none") {
+    const mult = config.hardwarePack === "light" ? 1 : config.hardwarePack === "standard" ? 2 : 4;
+    pushFromBook("pack-screws", "screw-black-30", Math.max(1, Math.ceil(mult * 0.5)));
+    if (config.hardwarePack !== "light") {
+      pushFromBook("pack-screws-50", "screw-black-50", Math.max(1, Math.ceil(mult * 0.5)));
+      pushFromBook("pack-brackets", "bracket-metal-30", mult * 10);
+      pushFromBook("pack-glue", "glue-facol-yellow-4", Math.max(1, Math.ceil(mult * 0.5)));
+      pushFromBook("pack-silicone", "silicone-clear-neutral", mult);
+    }
+    if (hasPaintedBoards) {
+      pushFromBook("pack-sandpaper", "sandpaper-150", Math.max(1, Math.ceil(mult * 0.5)));
+      pushFromBook("pack-masking", "tape-masking-50", mult);
+    }
+  }
+
+  // 4. Workshop labor (auto-suggested or user-specified hours)
+  const suggestedLabor = suggestLaborHours(config, totalBoardCount, hasPaintedBoards, totalPrintM2);
+  const labor = config.laborAuto
+    ? suggestedLabor
+    : {
+        workshopHours: config.workshopHours,
+        paintHours: config.paintHours,
+        cncHours: config.cncHours,
+        laserHours: config.laserHours,
+        artworkHours: config.artworkHours,
+      };
+
+  if (labor.workshopHours > 0) pushFromBook("lab-workshop", "lab-workshop", labor.workshopHours);
+  if (labor.paintHours > 0) pushFromBook("lab-paint", "lab-paint", labor.paintHours);
+  if (labor.cncHours > 0) pushFromBook("lab-cnc", "lab-cnc", labor.cncHours, { description: "CNC router cutting" });
+  if (labor.laserHours > 0) pushFromBook("lab-laser", "lab-cnc", labor.laserHours, { description: "Laser cutting" });
+  if (labor.artworkHours > 0) pushFromBook("lab-artwork", "lab-artwork", labor.artworkHours);
+
+  // 5. Wrapping, site visit, delivery & installation (job-wide row on Quotation)
+  if (config.wrappingRolls > 0) pushFromBook("stretch-film", "stretch-film", config.wrappingRolls);
+  if (config.bubbleWrapRolls > 0) pushFromBook("bubble-wrap", "bubble-wrap", config.bubbleWrapRolls);
+  if (config.packagingSets > 0) pushFromBook("packaging", "log-packaging", config.packagingSets);
+  if (config.siteVisitCount > 0) {
+    pushEstimate("site-visit", "Site visit & taking sizes", "logistics", config.siteVisitCount, "visit", 5000, {
+      reason: "On-site measurement before production",
+    });
+  }
+  if (config.transportTrips > 0) pushFromBook("transport", "log-transport", config.transportTrips);
+  if (config.installHours > 0) pushFromBook("install", "lab-install", config.installHours);
+  if (config.dismantleHours > 0) pushFromBook("dismantle", "lab-dismantle", config.dismantleHours);
+  if (config.electricianHours > 0) pushFromBook("electrician", "lab-electrician", config.electricianHours);
+
+  // Merge cleanly: replace `cut-*` boards and `mp-*` manual lines while preserving any custom `+ Item` lines!
+  let nextCosting = replaceCutExtras(currentCosting, pricedBoards.extras);
+  nextCosting = replaceManualExtras(nextCosting, manualExtras);
+  nextCosting = {
+    ...nextCosting,
+    manual: config,
+  };
+
+  return {
+    document: pricedBoards.document,
+    costing: nextCosting,
+    boards: pricedBoards.boards,
+    sparse: (pricedBoards.sparse ?? []).map((row) => ({
+      board: row.board,
+      usedPercent: row.usedPercent,
+      pieces: row.pieces,
+    })),
+    unpriced: pricedBoards.unpriced,
+    warnings,
+    suggestedLabor,
+    totalPrintM2,
+    totalLedMeters,
+    totalBoardCount,
+  };
+}
