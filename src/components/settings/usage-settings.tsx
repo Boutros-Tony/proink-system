@@ -21,6 +21,7 @@ const RANGES: { id: UsageRange; label: string; heading: string }[] = [
 ];
 
 const AI_STUDIO_BILLING_URL = "https://aistudio.google.com/billing";
+const OPENAI_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview";
 
 function plural(count: number, one: string, many = `${one}s`) {
   return `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
@@ -92,15 +93,15 @@ export function UsageSettings({
           <h2 className="text-2xl font-semibold tracking-tight">Usage</h2>
           <p className="mt-1.5 max-w-xl text-sm leading-6 text-muted">
             {summary?.personalOnly
-              ? "Your estimated Google Gemini spend tracked automatically on the server across your chats, simulations, 3D assembly, and tools."
-              : "Estimated Google Gemini spend tracked automatically on the server across every chat, simulation, 3D assembly, check, and background helper."}
+              ? "Your estimated AI spend tracked automatically on the server across your chats, simulations, 3D assembly, and tools."
+              : "Estimated AI spend tracked automatically on the server across every chat, simulation, 3D assembly, check, and background helper."}
           </p>
         </header>
       ) : null}
 
-      {/* Top controls: Google Gemini status + range selector + billing link */}
+      {/* Top controls: provider status + range selector + billing links */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium ${
               summary?.googleReady
@@ -116,15 +117,41 @@ export function UsageSettings({
               }`}
               aria-hidden="true"
             />
-            {summary ? (summary.googleReady ? "Google Gemini connected" : "Gemini API key missing") : "Google Gemini"}
+            {summary ? (summary.googleReady ? "Google Gemini" : "Gemini key missing") : "Google Gemini"}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium ${
+              summary?.openaiReady
+                ? "border-success/25 bg-success-soft text-success"
+                : summary
+                  ? "border-danger/25 bg-danger-soft text-danger"
+                  : "border-line bg-panel text-muted"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                summary?.openaiReady ? "bg-success" : summary ? "bg-danger" : "bg-subtle"
+              }`}
+              aria-hidden="true"
+            />
+            {summary ? (summary.openaiReady ? "OpenAI" : "OpenAI key missing") : "OpenAI"}
           </span>
           <a
             href={AI_STUDIO_BILLING_URL}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-raised hover:text-ink"
+            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-raised hover:text-ink"
           >
-            AI Studio billing
+            AI Studio
+            <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
+          </a>
+          <a
+            href={OPENAI_BILLING_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11.5px] font-medium text-muted transition-colors hover:bg-raised hover:text-ink"
+          >
+            OpenAI
             <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
           </a>
         </div>
@@ -165,7 +192,7 @@ export function UsageSettings({
       {loading && !summary ? (
         <div className="flex items-center justify-center gap-2.5 py-20 text-xs text-muted" aria-busy="true">
           <BrandMark size={16} spinning />
-          <span>Loading Google Gemini spend…</span>
+          <span>Loading AI spend…</span>
         </div>
       ) : error && !summary ? (
         <p className="mt-6 rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-xs text-danger">{error}</p>
@@ -214,7 +241,7 @@ export function UsageSettings({
 
           {headline.rangeCalls === 0 ? (
             <div className="rounded-2xl border border-line bg-panel px-5 py-10 text-center">
-              <p className="text-sm font-medium text-ink">No Google Gemini spend in this timeframe</p>
+              <p className="text-sm font-medium text-ink">No AI spend in this timeframe</p>
               <p className="mt-1 text-xs text-muted">Try switching to 30d or All time, or start a conversation.</p>
             </div>
           ) : (
@@ -251,11 +278,11 @@ export function UsageSettings({
                 </ul>
               </section>
 
-              {/* Breakdown by Gemini Model */}
+              {/* Breakdown by Model */}
               <section className="flex flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-soft">
                 <div className="border-b border-line px-4 py-3">
-                  <h3 className="text-[13px] font-semibold text-ink">By Gemini model</h3>
-                  <p className="mt-0.5 text-[11px] text-muted">Cached input reads are discounted at 10% of input rate</p>
+                  <h3 className="text-[13px] font-semibold text-ink">By model</h3>
+                  <p className="mt-0.5 text-[11px] text-muted">Cached input reads are billed at each provider&apos;s discounted cache rate</p>
                 </div>
                 <ul className="flex-1 divide-y divide-line">
                   {summary.byModel.map((row) => {
@@ -280,8 +307,8 @@ export function UsageSettings({
                   })}
                 </ul>
                 <div className="border-t border-line bg-raised/40 px-4 py-2.5 text-[11px] leading-4 text-muted">
-                  <span className="font-medium text-ink">Active stack:</span>{" "}
-                  Chat {modelDisplayName(summary.activeModels.studio)} · Simulation {modelDisplayName(summary.activeModels.image)} · Helpers{" "}
+                  <span className="font-medium text-ink">Default stack:</span>{" "}
+                  Chat {modelDisplayName(summary.activeModels.studio)} / GPT-6.3 Astra · Simulation {modelDisplayName(summary.activeModels.image)} · Helpers{" "}
                   {modelDisplayName(summary.activeModels.helper)} · Titles {modelDisplayName(summary.activeModels.title)}
                 </div>
               </section>

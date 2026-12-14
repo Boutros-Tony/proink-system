@@ -32,7 +32,15 @@ import { CUT_LIST_TOOLS, quotePrompt, type QuoteSource } from "@/lib/ai/quote-pr
 import { effortForSkill, isSkillId, type SkillId } from "@/lib/ai/skills";
 import { routeSkill } from "@/lib/ai/route-skill";
 import { pastQuotesAvailable, searchPastJobs } from "@/lib/archive/past-quotes";
-import { DEFAULT_IMAGE_MODEL, DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
+import {
+  DEFAULT_STUDIO_MODEL,
+  DEFAULT_STUDIO_PROVIDER,
+  EFFORTS,
+  findImageModel,
+  providerById,
+  supportsEffort,
+  type ProviderId,
+} from "@/lib/ai/models";
 import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { seedCatalog } from "@/lib/systems/catalog";
 import { addExtras, applyCostEdits, applyCosting, dropCutExtras, extraKey, isCutExtraKey, readCosting, replaceCutExtras, type CostEdit, type ExtraLine } from "@/lib/systems/costing";
@@ -556,10 +564,15 @@ export async function POST(request: Request) {
   if (skill !== requestedSkill) {
     console.info(`[route-skill] ${requestedSkill} -> ${skill}`);
   }
-  const providerId = DEFAULT_STUDIO_PROVIDER;
-  const modelId = DEFAULT_STUDIO_MODEL;
-  const imageModelId = DEFAULT_IMAGE_MODEL;
-  const effort = effortForSkill(skill);
+  const requestedProvider = providerById(body.provider ?? "");
+  const providerId: ProviderId = requestedProvider?.id ?? DEFAULT_STUDIO_PROVIDER;
+  const modelId =
+    typeof body.model === "string" && body.model.trim()
+      ? body.model.trim()
+      : requestedProvider?.defaultModel ?? DEFAULT_STUDIO_MODEL;
+  const imageModelId = findImageModel(typeof body.imageModel === "string" ? body.imageModel : "").model;
+  const effort = EFFORTS.find((item) => item === body.effort) ?? effortForSkill(skill);
+  const omitTemperature = providerId === "openai" && supportsEffort(providerId, modelId);
   const resolved = resolveLanguageModel(providerId, modelId, effort);
   if ("error" in resolved) {
     return Response.json({ error: resolved.error }, { status: 503 });
@@ -1402,7 +1415,7 @@ export async function POST(request: Request) {
                             toModelOutput: ({ output }) => ({ type: "text", value: briefAssembly(output) }),
                           }),
                         },
-                        temperature: 0,
+                        ...(omitTemperature ? {} : { temperature: 0 }),
                         maxRetries: 0,
                         stopWhen: stepCountIs(1),
                         abortSignal: signal,
@@ -1456,6 +1469,7 @@ export async function POST(request: Request) {
             projectId: activeProjectId,
             feature: "assemble",
             skill,
+            provider: providerId,
             model: workerModelId,
             usage: workerUsage,
           });
@@ -1535,7 +1549,7 @@ export async function POST(request: Request) {
                     },
                   }
                 : {}),
-              temperature: 0,
+              ...(omitTemperature ? {} : { temperature: 0 }),
               stopWhen: [
                 stepCountIs(plan.batched ? Math.min(24, Math.max(6, plan.totalBatches + 4)) : 4),
                 ({ steps }) => {
@@ -1568,6 +1582,7 @@ export async function POST(request: Request) {
             projectId: activeProjectId,
             feature: "assemble",
             skill,
+            provider: providerId,
             model: modelId,
             usage: sub.usage,
           });
@@ -1806,6 +1821,7 @@ export async function POST(request: Request) {
                 projectId: activeProjectId,
                 feature: "inspect",
                 skill,
+                provider: providerId,
                 model: modelId,
                 usage: outcome.usage,
               });
@@ -1821,6 +1837,7 @@ export async function POST(request: Request) {
             projectId: activeProjectId,
             feature: "inspect",
             skill,
+            provider: providerId,
             model: modelId,
             usage: outcome.usage,
           });
@@ -2037,6 +2054,7 @@ export async function POST(request: Request) {
       projectId: activeProjectId,
       feature: "chat",
       skill,
+      provider: providerId,
       model: modelId,
       usage: effective,
     });
@@ -2061,7 +2079,7 @@ export async function POST(request: Request) {
     system: `${baseSystem}${priceRestrictionNote}`,
     ...(initialAssemble?.providerOptions ? { providerOptions: initialAssemble.providerOptions } : providerOptions()),
     messages: modelMessages,
-    temperature: imageMode ? undefined : 0,
+    temperature: imageMode || omitTemperature ? undefined : 0,
     ...(assembleBatched
       ? {
           prepareStep: () => currentAssembleStep(),

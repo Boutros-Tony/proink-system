@@ -1,6 +1,13 @@
 import { generateText } from "ai";
 import { COST_REVIEW_PROMPT, dataRefs, equipmentSuggestions, readReview, reviewBrief } from "@/lib/ai/cost-review";
-import { DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
+import {
+  DEFAULT_STUDIO_MODEL,
+  DEFAULT_STUDIO_PROVIDER,
+  EFFORTS,
+  providerById,
+  supportsEffort,
+  type ProviderId,
+} from "@/lib/ai/models";
 import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { spendFor } from "@/lib/ai/spend";
 import { readDesignBody } from "@/lib/files/read-design";
@@ -20,6 +27,9 @@ export async function POST(request: Request) {
     document?: unknown;
     priceBook?: unknown;
     costing?: unknown;
+    provider?: string;
+    model?: string;
+    effort?: string;
     chatId?: string;
     projectId?: string;
   } | null;
@@ -32,9 +42,14 @@ export async function POST(request: Request) {
   const empty = design.document.parts.length === 0 && design.document.walls.every((wall) => wall.bays.length === 0);
   if (empty) return Response.json({ error: "Draw something first. There is nothing to cost yet." }, { status: 400 });
 
-  const providerId = DEFAULT_STUDIO_PROVIDER;
-  const modelId = DEFAULT_STUDIO_MODEL;
-  const resolved = resolveLanguageModel(providerId, modelId, "low");
+  const requestedProvider = providerById(body.provider ?? "");
+  const providerId: ProviderId = requestedProvider?.id ?? DEFAULT_STUDIO_PROVIDER;
+  const modelId =
+    typeof body.model === "string" && body.model.trim()
+      ? body.model.trim()
+      : requestedProvider?.defaultModel ?? DEFAULT_STUDIO_MODEL;
+  const effort = EFFORTS.find((item) => item === body.effort) ?? "low";
+  const resolved = resolveLanguageModel(providerId, modelId, effort);
   if ("error" in resolved) return Response.json({ error: resolved.error }, { status: 503 });
 
   const book = await loadShopPriceBook(gate);
@@ -49,7 +64,7 @@ export async function POST(request: Request) {
     const result = await generateText({
       model: resolved.model,
       ...("providerOptions" in resolved ? { providerOptions: resolved.providerOptions } : {}),
-      temperature: 0,
+      ...(providerId === "openai" && supportsEffort(providerId, modelId) ? {} : { temperature: 0 }),
       system: COST_REVIEW_PROMPT,
       prompt: reviewBrief({ document: design.document, production, costed, refs, preset }),
     });
@@ -60,6 +75,7 @@ export async function POST(request: Request) {
       chatId: body.chatId,
       projectId: body.projectId,
       feature: "cost_review",
+      provider: providerId,
       model: modelId,
       usage: result.usage,
     });

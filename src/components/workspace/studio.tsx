@@ -57,7 +57,6 @@ import {
   ChatConversation,
   ChatList,
   ChatProvider,
-  DRAFT_CHAT_ID,
   readSimulation,
   useChatStudio,
   type ChatComposerHandle,
@@ -66,7 +65,6 @@ import {
 import { ClientPicker, type ChatClient } from "@/components/workspace/client-picker";
 import { CuttingPreview } from "@/components/workspace/cutting-preview";
 import { EditPanel } from "@/components/workspace/edit-panel";
-import { ManualPricingPanel } from "@/components/workspace/manual-pricing/manual-pricing-panel";
 import { ProfileMenu } from "@/components/workspace/profile-menu";
 import { PreviewRoleBanner } from "@/components/workspace/preview-role-banner";
 import { EditorToolbar } from "@/components/workspace/editor-toolbar";
@@ -111,7 +109,7 @@ import { issueQuote } from "@/lib/studio/quotes";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
 import { getServerSimulation, getSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { seedCatalog } from "@/lib/systems/catalog";
-import { applyCosting, type Costing } from "@/lib/systems/costing";
+import { applyCosting } from "@/lib/systems/costing";
 import type { PriceBook } from "@/lib/systems/materials";
 import { compileDesign, type CompiledModel } from "@/lib/systems/modular/compile";
 import {
@@ -375,7 +373,6 @@ function Workspace({
   const [resizingRail, setResizingRail] = useState(false);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab | null>(null);
-  const [inputMode, setInputMode] = useState<"chat" | "manual">("chat");
   const [railPinned, setRailPinned] = useState(false);
   const [updatedTabs, setUpdatedTabs] = useState<ReadonlySet<WorkspaceTab>>(() => new Set());
   const [filesOpen, setFilesOpen] = useState(false);
@@ -583,20 +580,10 @@ function Workspace({
       const hydratedAsync = prevSignals.workLoading || !prevSignals.prodReady || currentSignals.workLoading || !currentSignals.prodReady;
       if (threadSwitched) {
         // Switching jobs or loading fresh keeps Chat centered and calm; the workspace rail shows all outputs ready to open.
-        const materializedFromDraft = prevSignals.threadId === DRAFT_CHAT_ID && currentSignals.threadId !== DRAFT_CHAT_ID;
         setUpdatedTabs(new Set());
         setFileError(null);
-        if (materializedFromDraft && inputMode === "manual") {
-          setActiveTab(landingTab ?? "price");
-        } else {
-          const isSavedManualJob = !currentSignals.workLoading && Boolean(costing.manual) && currentSignals.messageCount === 0;
-          setInputMode(isSavedManualJob ? "manual" : "chat");
-          setActiveTab(landingTab ?? (isSavedManualJob ? "price" : null));
-        }
+        setActiveTab(landingTab ?? null);
         if (landingTab) setLandingTab(null);
-      } else if (prevSignals.workLoading && !currentSignals.workLoading && Boolean(costing.manual) && currentSignals.messageCount === 0) {
-        setInputMode("manual");
-        if (activeTab === null) setActiveTab("price");
       } else if (generating && !prevSignals.generating) {
         setActiveTab("simulation");
         setUpdatedTabs((current) => {
@@ -681,36 +668,12 @@ function Workspace({
       },
       newChat: () => {
         setActiveTab(null);
-        setInputMode("chat");
         setRailPinned(false);
         setUpdatedTabs(new Set());
         setFileError(null);
       },
     };
   });
-
-  function switchInputMode(next: "chat" | "manual") {
-    setInputMode(next);
-    if (next === "manual" && activeTab === null && (Boolean(costing.manual) || isPriced)) {
-      selectTab("price");
-    }
-  }
-
-  function startNewManualQuote() {
-    chat.newChat();
-    setInputMode("manual");
-  }
-
-  function commitManualPricing(nextDocument: DesignDocument, nextCosting: Costing) {
-    commit(nextDocument);
-    setCosting(nextCosting);
-  }
-
-  function handleStartManualPricing(title: string) {
-    setLandingTab("price");
-    selectTab("price");
-    if (!getActiveProjectId()) void chat.ensureJob({ title, skill: "pricing" });
-  }
 
   function openQuote() {
     selectTab("quote");
@@ -1032,7 +995,7 @@ function Workspace({
             aria-label="Studio navigation"
             className={sidebarOpen ? "mt-1 space-y-0.5" : "flex flex-col items-center gap-1"}
           >
-            <SideItem icon={Calculator} label="Manual price" open={sidebarOpen} onClick={startNewManualQuote} />
+            <SideItem icon={Calculator} label="Manual quotes" open={sidebarOpen} href="/manual-quotes" />
             <SideItem icon={Search} label="Search" open={sidebarOpen} onClick={() => setSearchOpen(true)} />
             <SideItem icon={BookOpen} label={canReadPrices ? "Price book" : "Materials"} open={sidebarOpen} onClick={() => setActiveModal("materials")} />
             <SideItem icon={Users} label="Clients" open={sidebarOpen} onClick={() => setActiveModal("clients")} />
@@ -1089,39 +1052,7 @@ function Workspace({
         {/* Single minimal borderless top bar */}
         <header className="flex h-11 shrink-0 items-center justify-between gap-2 bg-bg px-3.5">
           <div className="flex min-w-0 items-center gap-2">
-            <div
-              role="group"
-              aria-label="Pricing mode"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-line bg-panel p-0.5 shadow-soft"
-            >
-              <button
-                type="button"
-                aria-pressed={inputMode === "chat"}
-                onClick={() => switchInputMode("chat")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                  inputMode === "chat"
-                    ? "bg-accent-soft text-accent"
-                    : "text-muted hover:bg-raised hover:text-ink"
-                }`}
-              >
-                <MessageSquare size={12.5} strokeWidth={2} aria-hidden="true" />
-                Chat
-              </button>
-              <button
-                type="button"
-                aria-pressed={inputMode === "manual"}
-                onClick={() => switchInputMode("manual")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                  inputMode === "manual"
-                    ? "bg-accent-soft text-accent"
-                    : "text-muted hover:bg-raised hover:text-ink"
-                }`}
-              >
-                <Calculator size={12.5} strokeWidth={2} aria-hidden="true" />
-                Manual
-              </button>
-            </div>
-            {activeTab !== null || inputMode === "manual" ? <ClientPicker value={client} onChange={setClient} /> : null}
+            {activeTab !== null ? <ClientPicker value={client} onChange={setClient} /> : null}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -1171,24 +1102,12 @@ function Workspace({
         {/* Body: Always-visible Left Chat (full-width when alone, left resizable split pane when a screen is open) + Right Workspace Menu Rail */}
         <div className="flex min-h-0 flex-1">
           <div ref={splitBoxRef} className="flex min-h-0 min-w-0 flex-1">
-            {/* Left / Full Chat (or Manual Pricing) pane — Chat stays mounted so scroll, draft, and greeting never reset */}
+            {/* Left / Full Chat pane — stays mounted so scroll, draft, and greeting never reset */}
             <div
               style={activeTab !== null ? { width: `min(${chatWidth}px, calc(100% - 340px))` } : undefined}
               className={activeTab !== null ? "flex min-h-0 shrink-0 flex-col border-r border-line bg-bg" : "flex min-h-0 min-w-0 flex-1 flex-col bg-bg"}
             >
-              <div className={inputMode === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-                <ChatConversation userName={userName} greetingSeed={greetingSeed} composerRef={composerRef} docked={activeTab !== null} />
-              </div>
-              {inputMode === "manual" ? (
-                <ManualPricingPanel
-                  document={document}
-                  costing={costing}
-                  priceBook={priceBook}
-                  onCommit={commitManualPricing}
-                  onStartPricing={handleStartManualPricing}
-                  onOpenQuote={openQuote}
-                />
-              ) : null}
+              <ChatConversation userName={userName} greetingSeed={greetingSeed} composerRef={composerRef} docked={activeTab !== null} />
             </div>
 
             {activeTab !== null ? (

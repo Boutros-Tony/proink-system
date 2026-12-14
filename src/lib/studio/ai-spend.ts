@@ -1,6 +1,6 @@
 /**
  * Client-side usage types, fetchers, and lightweight refresh notifications.
- * Source of truth lives on the server in public.studio_ai_runs (Google Gemini only).
+ * Source of truth lives on the server in public.studio_ai_runs.
  */
 
 export type UsageRange = "today" | "7d" | "30d" | "month" | "all";
@@ -49,6 +49,7 @@ export type UsageSummary = {
   range: UsageRange;
   personalOnly?: boolean;
   googleReady: boolean;
+  openaiReady?: boolean;
   activeModels: {
     studio: string;
     image: string;

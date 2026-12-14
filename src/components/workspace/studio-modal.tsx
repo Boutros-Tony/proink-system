@@ -74,7 +74,7 @@ const MODAL_CONFIG: Record<StudioModalId, ModalConfig> = {
   },
   usage: {
     title: "Usage",
-    subtitle: "Google Gemini spend across chats, simulations, and tools",
+    subtitle: "AI spend across chats, simulations, and tools",
     Icon: Gauge,
     widthClass: "max-w-[820px]",
   },
@@ -146,7 +146,7 @@ export function StudioModal({
     modal === "materials" && !canReadPrices
       ? { ...baseConfig, title: "Materials & rules", subtitle: "Boards, items, stand system, and finishing rules (prices hidden)" }
       : modal === "usage" && !canReadPrices
-        ? { ...baseConfig, subtitle: "Your Google Gemini spend across chats, simulations, and tools" }
+        ? { ...baseConfig, subtitle: "Your AI spend across chats, simulations, and tools" }
         : baseConfig;
   const Icon = config.Icon;
 

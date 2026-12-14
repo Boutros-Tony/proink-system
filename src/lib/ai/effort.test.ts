@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { supportsEffort } from "./models";
+import { modelDisplayName, supportsEffort } from "./models";
 import { resolveLanguageModel } from "./resolve-model";
 
 describe("supportsEffort", () => {
@@ -23,8 +23,10 @@ describe("supportsEffort", () => {
     expect(supportsEffort("openai", "o4-mini")).toBe(true);
     expect(supportsEffort("openai", "gpt-5")).toBe(true);
     expect(supportsEffort("openai", "gpt-5.4")).toBe(true);
+    expect(supportsEffort("openai", "gpt-6.3-astra")).toBe(true);
     expect(supportsEffort("openai", "gpt-4o")).toBe(false);
     expect(supportsEffort("openai", "gpt-4.1")).toBe(false);
+    expect(modelDisplayName("gpt-6.3-astra")).toBe("GPT-6.3 Astra");
 
     expect(supportsEffort("openai", "claude-opus-5-5")).toBe(false);
     expect(supportsEffort("google", "gpt-5")).toBe(false);
@@ -58,6 +60,7 @@ describe("resolveLanguageModel effort", () => {
 
   it("sets OpenAI reasoningEffort and defaults a missing or invalid effort to medium", () => {
     expect(resolveLanguageModel("openai", "gpt-5", "low")).toEqual(expect.objectContaining({ providerOptions: { openai: { reasoningEffort: "low" } } }));
+    expect(resolveLanguageModel("openai", "gpt-6.3-astra", "high")).toEqual(expect.objectContaining({ providerOptions: { openai: { reasoningEffort: "high" } } }));
     expect(resolveLanguageModel("openai", "o3")).toEqual(expect.objectContaining({ providerOptions: { openai: { reasoningEffort: "medium" } } }));
     expect(resolveLanguageModel("openai", "o4-mini", "max" as never)).toEqual(expect.objectContaining({ providerOptions: { openai: { reasoningEffort: "medium" } } }));
   });

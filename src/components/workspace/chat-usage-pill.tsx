@@ -14,7 +14,7 @@ function plural(count: number, one: string, many = `${one}s`) {
 }
 
 /**
- * Minimal composer pill showing this conversation's Google Gemini spend,
+ * Minimal composer pill showing this conversation's AI spend,
  * with a clean upward breakdown dropdown on click.
  */
 export function ChatUsagePill({ chatId, busy = false }: { chatId: string; busy?: boolean }) {
@@ -103,7 +103,7 @@ export function ChatUsagePill({ chatId, busy = false }: { chatId: string; busy?:
         type="button"
         aria-expanded={open}
         aria-haspopup="dialog"
-        title="Google Gemini spend for this conversation"
+        title="AI spend for this conversation"
         onClick={() => {
           if (open) {
             setOpenChatId(null);

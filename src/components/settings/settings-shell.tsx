@@ -24,7 +24,7 @@ type Section = {
 const SECTIONS: Section[] = [
   { href: "/settings/account", label: "Account", detail: "Name, email, and password", Icon: UserRound },
   { href: "/settings/team", label: "Team & access", detail: "Members and price permissions", Icon: ShieldCheck, requiresAdmin: true },
-  { href: "/settings/usage", label: "Usage", detail: "Google Gemini spend", Icon: Gauge },
+  { href: "/settings/usage", label: "Usage", detail: "AI spend across models", Icon: Gauge },
   { href: "/settings/materials", label: "Price book", detail: "Boards, items, and rules", Icon: Boxes },
   { href: "/settings/clients", label: "Clients", detail: "Who you build stands for", Icon: Users },
   { href: "/settings/lessons", label: "Agent memory", detail: "Lessons learned from old chats", Icon: BookOpen },
@@ -114,7 +114,7 @@ export function SettingsShell({ children, access }: { children: ReactNode; acces
               const displayLabel = href === "/settings/materials" && !access.canReadPrices ? "Materials & rules" : label;
               const displayDetail =
                 href === "/settings/usage" && !access.canReadPrices
-                  ? "Your Google Gemini spend"
+                  ? "Your AI spend"
                   : href === "/settings/materials" && !access.canReadPrices
                     ? "Boards, items, and finishing rules"
                     : detail;

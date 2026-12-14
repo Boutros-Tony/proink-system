@@ -116,16 +116,24 @@ export type ChecklistStepId = ItemChecklistStepId | "delivery_labor";
 
 export const ALL_CHECKLIST_STEPS: ChecklistStepId[] = [...ITEM_CHECKLIST_STEPS, "delivery_labor"];
 
+/**
+ * Visible wizard steps for a given stand item.
+ * Automatically skips "hooks" unless the back panel is perforated metal.
+ */
+export function activeWizardStepsForItem(item: ManualItemConfig): ChecklistStepId[] {
+  return ALL_CHECKLIST_STEPS.filter((step) => step !== "hooks" || item.backKind === "metal_perforated");
+}
+
 export const CHECKLIST_STEP_LABEL: Record<ChecklistStepId, string> = {
-  basics: "Stand Size",
+  basics: "Size & Material",
   sides: "Sides",
   back: "Back Panel",
   header: "Header",
   shelves: "Shelves",
   hooks: "Hooks",
-  base_storage: "Base, Footrail & Storage",
+  base_storage: "Base & Storage",
   lighting_extras: "Lighting & Extras",
-  delivery_labor: "Labor & Delivery",
+  delivery_labor: "Delivery & Labor",
 };
 
 export const manualCustomPieceSchema = z.object({
@@ -148,6 +156,33 @@ export const printFacesSchema = z.object({
   shelves: z.boolean().default(false),
 });
 export type PrintFaces = z.infer<typeof printFacesSchema>;
+
+/** Per-side independent configuration (for customizing Left Side & Right Side separately). */
+export const manualSideConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  material: partMaterialSchema.optional(),
+  materialId: z.string().max(80).optional(),
+  thicknessMm: z.number().min(0.5).max(100).optional(),
+  depthCm: z.number().min(0.1).max(10000).optional(),
+  heightCm: z.number().min(0.1).max(10000).optional(),
+  dieCut: z.enum(DIE_CUT_KINDS).default("none"),
+  plexi: z.boolean().default(false),
+  plexiMaterialId: z.string().max(80).default("acrylic-clear-2"),
+  lighting: z.boolean().default(false),
+  branding: z.enum(SURFACE_BRANDING_KINDS).default("none"),
+  lettersKind: z.enum(LETTERS_KINDS).default("flat_cut"),
+  lettersMaterialId: z.string().max(80).default("acrylic-opal-4"),
+  lettersWidthCm: z.number().min(5).max(1000).default(40),
+  lettersHeightCm: z.number().min(5).max(300).default(20),
+  lettersCount: z.number().int().min(1).max(100).default(6),
+  lettersLit: z.boolean().default(false),
+  lettersStandoffs: z.boolean().default(false),
+});
+export type ManualSideConfig = z.infer<typeof manualSideConfigSchema>;
+
+export function createDefaultSideConfig(overrides?: Partial<ManualSideConfig>): ManualSideConfig {
+  return manualSideConfigSchema.parse(overrides ?? {});
+}
 
 export const manualItemConfigSchema = z.object({
   id: z.string().min(1).max(60),
@@ -185,6 +220,10 @@ export const manualItemConfigSchema = z.object({
   sideLettersCount: z.number().int().min(1).max(100).default(6),
   sideLettersLit: z.boolean().default(false),
   sideLettersStandoffs: z.boolean().default(false),
+  /** When true, Left Side and Right Side are configured independently via leftSide / rightSide. */
+  sidesSplit: z.boolean().default(false),
+  leftSide: manualSideConfigSchema.optional(),
+  rightSide: manualSideConfigSchema.optional(),
 
   includeTop: z.boolean().default(true),
   includeBase: z.boolean().default(true),

@@ -18,8 +18,16 @@ import {
   resolveDefaultBoardId,
   thicknessesForMaterial,
 } from "./materials-helper";
-import { createManualItem, createManualQuote } from "./presets";
-import { checklistProgress, deriveHeaderStyle, ITEM_CHECKLIST_STEPS, readManualConfig, resolveHookItemId } from "./schema";
+import { createBlankManualQuote, createManualItem, createManualQuote } from "./presets";
+import {
+  activeWizardStepsForItem,
+  checklistProgress,
+  createDefaultSideConfig,
+  deriveHeaderStyle,
+  ITEM_CHECKLIST_STEPS,
+  readManualConfig,
+  resolveHookItemId,
+} from "./schema";
 
 describe("manual stand pricer compiler", () => {
   const book = defaultPriceBook();
@@ -386,5 +394,89 @@ describe("manual stand pricer compiler", () => {
     expect(specs.some((s) => s.includes("Plywood (9 mm)"))).toBe(true);
     // Detached footrail includes floor stanchion posts & extra floor flanges
     expect(result.costing.extras.some((l) => l.description.includes("floor stanchion"))).toBe(true);
+  });
+
+  it("hides Hooks step from active wizard steps unless back panel is perforated metal", () => {
+    const mdfStand = createManualItem("display_stand");
+    expect(activeWizardStepsForItem(mdfStand)).not.toContain("hooks");
+    expect(activeWizardStepsForItem(mdfStand)).toHaveLength(8);
+
+    const hookStand = createManualItem("hook_stand");
+    expect(activeWizardStepsForItem(hookStand)).toContain("hooks");
+    expect(activeWizardStepsForItem(hookStand)).toHaveLength(9);
+  });
+
+  it("starts createBlankManualQuote with zero pre-selected boards, print, or extras", () => {
+    const blank = createBlankManualQuote("display_stand");
+    const item = blank.items[0];
+    expect(item.sideCount).toBe(0);
+    expect(item.shelfCount).toBe(0);
+    expect(item.backKind).toBe("none");
+    expect(item.headerKind).toBe("none");
+    expect(item.plinthKind).toBe("none");
+    expect(item.printEnabled).toBe(false);
+    expect(item.answeredSteps).toHaveLength(0);
+
+    const compiled = compileManualQuote(blank, book, createEmptyDesign(), emptyCosting());
+    expect(compiled.totalBoardCount).toBe(0);
+    expect(compiled.totalPrintM2).toBe(0);
+    expect(compiled.totalLedMeters).toBe(0);
+  });
+
+  it("compiles independently customized Left Side and Right Side panels accurately", () => {
+    const config = createBlankManualQuote("display_stand");
+    config.items[0] = {
+      ...config.items[0],
+      widthCm: 100,
+      depthCm: 50,
+      heightCm: 200,
+      includeBody: true,
+      bodyMaterial: "paint",
+      bodyThicknessMm: 17,
+      sidesSplit: true,
+      sideCount: 2,
+      leftSide: createDefaultSideConfig({
+        enabled: true,
+        dieCut: "cnc",
+        branding: "print",
+        plexi: true,
+        lighting: true,
+        depthCm: 45,
+        heightCm: 180,
+      }),
+      rightSide: createDefaultSideConfig({
+        enabled: true,
+        material: "laminate",
+        thicknessMm: 18,
+        dieCut: "none",
+        branding: "letters_3d",
+        lettersKind: "flat_cut",
+        lettersCount: 5,
+        lettersStandoffs: true,
+        plexi: false,
+        lighting: false,
+      }),
+    };
+
+    const pieces = generatedPiecesForItem(config.items[0]);
+    const leftPiece = pieces.find((p) => p.name === "Left side");
+    const rightPiece = pieces.find((p) => p.name === "Right side");
+    expect(leftPiece).toMatchObject({ widthCm: 45, heightCm: 180, material: "paint", thicknessMm: 17, quantity: 1 });
+    expect(rightPiece).toMatchObject({ widthCm: 50, heightCm: 200, material: "laminate", thicknessMm: 18, quantity: 1 });
+    expect(pieces.some((p) => p.name === "Left side plexi panel")).toBe(true);
+    expect(pieces.some((p) => p.name === "Right side plexi panel")).toBe(false);
+    expect(pieces.some((p) => p.name === "Right side 3D flat-cut letters sheet")).toBe(true);
+
+    // Print area comes only from Left side (0.45 * 1.80 = 0.81 m²)
+    expect(printAreaM2ForItem(config.items[0])).toBeCloseTo(0.81, 2);
+    // LED comes only from Left side lighting (1.80 * 2 = 3.6 m)
+    expect(ledMetersForItem(config.items[0])).toBeCloseTo(3.6, 2);
+
+    const compiled = compileManualQuote(config, book, createEmptyDesign(), emptyCosting());
+    expect(compiled.costing.extras.some((l) => l.description.includes("right side 3D letters") && l.quantity === 10)).toBe(true);
+
+    const specs = buildManualItemSpecs(config.items[0], book);
+    expect(specs.some((s) => s.startsWith("Left side:") && s.includes("CNC die-cut") && s.includes("LED lighting"))).toBe(true);
+    expect(specs.some((s) => s.startsWith("Right side:") && s.includes("3D letters") && s.includes("Melamine"))).toBe(true);
   });
 });

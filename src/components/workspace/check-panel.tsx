@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import { BrandMark } from "@/components/workspace/brand";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { getActiveChatId, getActiveProjectId } from "@/lib/studio/cloud";
+import { getModelEffort, getStudioSettings } from "@/lib/studio/local-booth";
 import { acceptFinding, reviewState } from "@/lib/systems/modular/review";
 import { productionReviewSchema, type DesignDocument } from "@/lib/systems/modular/schema";
 import type { ValidationIssue } from "@/lib/systems/types";
@@ -133,11 +134,15 @@ export function CheckPanel({
     try {
       const chatId = getActiveChatId();
       const projectId = getActiveProjectId();
+      const settings = getStudioSettings();
       const response = await fetch("/api/inspect", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           document,
+          provider: settings.provider,
+          model: settings.model,
+          effort: getModelEffort(settings.provider, settings.model),
           brief,
           sourceKind,
           chatId,

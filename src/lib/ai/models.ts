@@ -2,7 +2,7 @@ export const PROVIDERS = [
   {
     id: "openai",
     label: "OpenAI",
-    defaultModel: "gpt-4o",
+    defaultModel: "gpt-6.3-astra",
     env: "OPENAI_API_KEY",
   },
   {
@@ -89,8 +89,16 @@ export const MODEL_CATALOG: ModelOption[] = [
     model: "claude-opus-5-5",
   },
   {
+    id: "openai:gpt-6.3-astra",
+    label: "GPT-6.3 Astra",
+    provider: "openai",
+    providerLabel: "OpenAI",
+    tier: "premium",
+    model: "gpt-6.3-astra",
+  },
+  {
     id: "openai:gpt-4.1",
-    label: "OpenAI Astra (GPT-4.1)",
+    label: "GPT-4.1",
     provider: "openai",
     providerLabel: "OpenAI",
     tier: "premium",
@@ -147,7 +155,13 @@ export const IMAGE_MODEL_CATALOG: ModelOption[] = [
   },
 ];
 
-/** Fixed Studio Google Gemini models across chat, simulation, helper tasks, and titles. */
+/** Curated chat models shown in the Studio model picker, in display order. */
+export const STUDIO_CHAT_MODEL_IDS = [
+  "google:gemini-4-neon",
+  "openai:gpt-6.3-astra",
+] as const;
+
+/** Default Studio models across chat, simulation, helper tasks, and titles. */
 export const DEFAULT_STUDIO_PROVIDER: ProviderId = "google";
 export const DEFAULT_STUDIO_MODEL = "gemini-4-neon";
 export const DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1";
@@ -166,12 +180,16 @@ const MODEL_LABELS: Record<string, string> = {
   "gemini-2.5-pro": "Gemini 2.5 Pro",
   "gemini-nano-banana-2.1": "Nano Banana 2.1",
   "gemini-3-pro-image": "Nano Banana Pro",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
+  "gpt-4.1": "GPT-4.1",
+  "gpt-4.1-mini": "GPT-4.1 Mini",
+  "gpt-4o": "GPT-4o",
 };
 
-/** Friendly display label for a Gemini model ID. */
+/** Friendly display label for a Studio model ID. */
 export function modelDisplayName(modelId: string): string {
   const key = modelId.trim().toLowerCase();
-  if (!key) return "Google Gemini";
+  if (!key) return "Studio AI";
   if (key in MODEL_LABELS) return MODEL_LABELS[key];
   const fromCatalog =
     MODEL_CATALOG.find((item) => item.model.toLowerCase() === key) ??
@@ -196,7 +214,7 @@ export type Effort = "low" | "medium" | "high";
 
 /** Claude models that always think. They default to high effort, which costs minutes and dollars per step. */
 const THINKING_CLAUDE = /^claude-(fable|opus-5|sonnet-5)/;
-const OPENAI_REASONING = /^(?:o1|o3|o4|gpt-5)(?:[.-]|$)/;
+const OPENAI_REASONING = /^(?:o1|o3|o4|gpt-[5-9])(?:[.-]|$)/;
 const GEMINI_25 = /^gemini-2\.5(?:[.-]|$)/;
 const GEMINI_MAJOR = /^gemini-(\d+)(?:[.-]|$)/;
 

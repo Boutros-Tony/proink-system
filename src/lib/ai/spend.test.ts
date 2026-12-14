@@ -28,6 +28,17 @@ describe("millsForUsage", () => {
     expect(mills).toBe(Math.round(0.84 * MILLS_PER_DOLLAR));
   });
 
+  it("prices OpenAI GPT-6.3 Astra accurately including cached input reads", () => {
+    expect(millsForUsage("openai", "gpt-6.3-astra", { inputTokens: 1_000_000, outputTokens: 1_000_000 })).toBe(48 * MILLS_PER_DOLLAR);
+    // 1M total input where 500k are cached: 500k * $8 + 500k * $0.40 = $4.00 + $0.20 = $4.20
+    const cachedMills = millsForUsage("openai", "gpt-6.3-astra", {
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      inputTokenDetails: { noCacheTokens: 500_000, cacheReadTokens: 500_000 },
+    });
+    expect(cachedMills).toBe(Math.round(4.2 * MILLS_PER_DOLLAR));
+  });
+
   it("never drops a tiny non-zero call down to zero mills", () => {
     expect(millsForUsage("google", "gemini-3.5-flash-lite", { inputTokens: 20, outputTokens: 5 })).toBe(1);
   });

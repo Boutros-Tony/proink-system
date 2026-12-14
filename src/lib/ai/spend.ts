@@ -76,6 +76,8 @@ type Rate = { prefix: string; input: number; cachedInput?: number; output: numbe
  */
 const RATES: Record<ProviderId, Rate[]> = {
   openai: [
+    { prefix: "gpt-6.3-astra", input: 8, cachedInput: 0.4, output: 40 },
+    { prefix: "gpt-6-astra", input: 8, cachedInput: 0.4, output: 40 },
     { prefix: "gpt-4o-mini", input: 0.15, cachedInput: 0.075, output: 0.6 },
     { prefix: "gpt-4.1-nano", input: 0.1, cachedInput: 0.025, output: 0.4 },
     { prefix: "gpt-4.1-mini", input: 0.4, cachedInput: 0.1, output: 1.6 },

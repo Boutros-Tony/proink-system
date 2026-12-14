@@ -65,9 +65,17 @@ export async function setQuoteStatus(id: string, status: string) {
 }
 
 /** Number the quotation, keep a copy on the job, and download the PDF. */
-export async function issueQuote(input: { document: DesignDocument; costing: Costing; marginPercent: number; jobTitle: string; clientName: string; sourceKind: string }) {
-  const projectId = getActiveProjectId();
-  if (!projectId) throw new Error("Open a saved job before downloading the quotation.");
+export async function issueQuote(input: {
+  projectId?: string;
+  document: DesignDocument;
+  costing: Costing;
+  marginPercent: number;
+  jobTitle: string;
+  clientName: string;
+  sourceKind: string;
+}) {
+  const projectId = input.projectId ?? getActiveProjectId();
+  if (!projectId) throw new Error("Save the quote before downloading the quotation.");
   const response = await fetch("/api/quotes", {
     method: "POST",
     headers: { "content-type": "application/json" },

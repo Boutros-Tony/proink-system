@@ -2,7 +2,6 @@ import {
   DEFAULT_HELPER_MODEL,
   DEFAULT_IMAGE_MODEL,
   DEFAULT_STUDIO_MODEL,
-  DEFAULT_STUDIO_PROVIDER,
   DEFAULT_TITLE_MODEL,
   modelDisplayName,
 } from "@/lib/ai/models";
@@ -164,7 +163,6 @@ export async function GET(request: Request) {
       .from("studio_ai_runs")
       .select("chat_id, project_id, user_id, mode, feature, model, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, images, cost_mills, created_at")
       .eq("chat_id", chatIdParam)
-      .eq("provider", DEFAULT_STUDIO_PROVIDER)
       .eq("counted", true);
     if (personalOnly) query = query.eq("user_id", gate.userId);
     const { data, error } = await query
@@ -183,7 +181,7 @@ export async function GET(request: Request) {
     return Response.json(payload);
   }
 
-  // Overall Google Gemini spend dashboard for the Usage screen.
+  // Overall AI spend dashboard for the Usage screen.
   const range = parseRange(url.searchParams.get("range"));
   const rawTz = Number(url.searchParams.get("tz"));
   const tzOffsetMinutes = Number.isFinite(rawTz) && Math.abs(rawTz) <= 840 ? rawTz : 0;
@@ -191,7 +189,6 @@ export async function GET(request: Request) {
   let runsQuery = gate.supabase
     .from("studio_ai_runs")
     .select("chat_id, project_id, user_id, mode, feature, model, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, images, cost_mills, created_at")
-    .eq("provider", DEFAULT_STUDIO_PROVIDER)
     .eq("counted", true);
   if (personalOnly) runsQuery = runsQuery.eq("user_id", gate.userId);
   const { data, error } = await runsQuery
@@ -328,6 +325,7 @@ export async function GET(request: Request) {
     range,
     personalOnly,
     googleReady: Boolean(process.env.GOOGLE_GENERATIVE_AI_API_KEY),
+    openaiReady: Boolean(process.env.OPENAI_API_KEY),
     activeModels: {
       studio: DEFAULT_STUDIO_MODEL,
       image: DEFAULT_IMAGE_MODEL,

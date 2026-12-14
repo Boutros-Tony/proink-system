@@ -1,5 +1,11 @@
 import { inspectStand } from "@/lib/ai/inspect";
-import { DEFAULT_STUDIO_MODEL, DEFAULT_STUDIO_PROVIDER } from "@/lib/ai/models";
+import {
+  DEFAULT_STUDIO_MODEL,
+  DEFAULT_STUDIO_PROVIDER,
+  EFFORTS,
+  providerById,
+  type ProviderId,
+} from "@/lib/ai/models";
 import { resolveLanguageModel } from "@/lib/ai/resolve-model";
 import { effortForSkill } from "@/lib/ai/skills";
 import { spendFor } from "@/lib/ai/spend";
@@ -15,6 +21,9 @@ export const maxDuration = 120;
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as {
     document?: unknown;
+    provider?: string;
+    model?: string;
+    effort?: string;
     brief?: string;
     sourceKind?: string;
     chatId?: string;
@@ -28,9 +37,13 @@ export async function POST(request: Request) {
   if ("error" in design) return Response.json({ error: design.error }, { status: design.status });
   if (design.document.parts.length === 0) return Response.json({ error: "There are no pieces to check yet." }, { status: 400 });
 
-  const providerId = DEFAULT_STUDIO_PROVIDER;
-  const modelId = DEFAULT_STUDIO_MODEL;
-  const effort = effortForSkill("check");
+  const requestedProvider = providerById(body.provider ?? "");
+  const providerId: ProviderId = requestedProvider?.id ?? DEFAULT_STUDIO_PROVIDER;
+  const modelId =
+    typeof body.model === "string" && body.model.trim()
+      ? body.model.trim()
+      : requestedProvider?.defaultModel ?? DEFAULT_STUDIO_MODEL;
+  const effort = EFFORTS.find((item) => item === body.effort) ?? effortForSkill("check");
   const resolved = resolveLanguageModel(providerId, modelId, effort);
   if ("error" in resolved) return Response.json({ error: resolved.error }, { status: 503 });
 
@@ -53,6 +66,7 @@ export async function POST(request: Request) {
           projectId: body.projectId,
           feature: "inspect",
           skill: "check",
+          provider: providerId,
           model: modelId,
           usage: outcome.usage,
         });
@@ -68,6 +82,7 @@ export async function POST(request: Request) {
       projectId: body.projectId,
       feature: "inspect",
       skill: "check",
+      provider: providerId,
       model: modelId,
       usage: outcome.usage,
     });

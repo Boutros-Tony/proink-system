@@ -160,7 +160,7 @@ export async function inspectStand(input: {
     const result = await generateText({
       model: input.model,
       system: INSPECT_PROMPT,
-      temperature: 0,
+      ...(input.providerOptions?.openai ? {} : { temperature: 0 }),
       messages: [{ role: "user", content }],
       abortSignal: input.abortSignal,
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),

@@ -1,9 +1,11 @@
 import type { UIMessage } from "ai";
+import { readManualConfig, type ManualQuoteConfig } from "@/lib/manual-pricing/schema";
 import { createClient } from "@/lib/supabase/client";
-import { designKey, readCosting, type Costing } from "@/lib/systems/costing";
+import { applyCosting, designKey, readCosting, type Costing } from "@/lib/systems/costing";
 import { readPriceBook, type PriceBook, type PriceItem } from "@/lib/systems/materials";
 import { createEmptyDesign } from "@/lib/systems/modular/patch";
 import { openDesignDocument, type DesignDocument } from "@/lib/systems/modular/schema";
+import { quoteTotals, sellCents, withMargin } from "@/lib/systems/sections";
 import { installAssets, localAssets, onAssetSaved, type StudioAsset } from "./assets";
 import { isPriceHidden } from "./access";
 import { clampClientMargin, getClients, replaceClients, subscribeClients, type Client } from "./clients";
@@ -380,6 +382,164 @@ export async function loadStudio(): Promise<SavedJob[]> {
     supabase,
     (data ?? []).flatMap((row) => readJob(row as unknown as ChatRow)),
   );
+}
+
+export type SavedManualStand = {
+  projectId: string;
+  title: string;
+  clientId: string | null;
+  clientName: string;
+  marginPercent: number;
+  updatedAt: string;
+  manual: ManualQuoteConfig;
+  /** Sell total in cents (null when prices are hidden by access permissions). */
+  totalCents: number | null;
+};
+
+export type LoadedManualQuote = {
+  projectId: string;
+  title: string;
+  clientId: string | null;
+  clientName: string;
+  marginPercent: number;
+  updatedAt: string;
+  document: DesignDocument;
+  costing: Costing;
+};
+
+type ManualProjectRow = {
+  id: string;
+  title: string | null;
+  client_id: string | null;
+  client_name: string | null;
+  updated_at: string | null;
+  margin_percent: number | null;
+  costing: unknown;
+};
+
+/** Load all saved Manual Quotes directly from studio_projects (independent of studio_chats). */
+export async function loadManualStands(): Promise<SavedManualStand[]> {
+  const supabase = client();
+  const hidePrices = isPriceHidden();
+  const { data, error } = await supabase
+    .from("studio_projects")
+    .select("id, title, client_id, client_name, updated_at, margin_percent, costing")
+    .not("costing->manual", "is", null)
+    .order("updated_at", { ascending: false })
+    .limit(200);
+
+  if (error || !Array.isArray(data)) return [];
+
+  const results: SavedManualStand[] = [];
+  for (const raw of data as unknown as ManualProjectRow[]) {
+    const costing = readCosting(raw.costing);
+    const manual = readManualConfig(costing.manual);
+    if (!manual) continue;
+    const primaryName = manual.items[0]?.name?.trim() || "Custom Stand";
+    const storedTitle = raw.title?.trim() || "";
+    const resolvedTitle =
+      storedTitle && storedTitle.toLowerCase() !== "custom stand" && storedTitle.toLowerCase() !== "new chat"
+        ? storedTitle
+        : primaryName;
+    const marginPercent = hidePrices ? 20 : clampClientMargin(raw.margin_percent);
+
+    let totalCents: number | null = null;
+    if (!hidePrices) {
+      const costed = applyCosting([], costing);
+      if (costing.sections.length > 0) {
+        totalCents = quoteTotals(withMargin(costing.sections, costed.lines, marginPercent), 0).sellCents;
+      } else {
+        totalCents = sellCents(costed.subtotalCents, marginPercent);
+      }
+    }
+
+    results.push({
+      projectId: raw.id,
+      title: resolvedTitle,
+      clientId: raw.client_id ?? null,
+      clientName: raw.client_name?.trim() || "",
+      marginPercent,
+      updatedAt: raw.updated_at || "",
+      manual,
+      totalCents,
+    });
+  }
+  return results;
+}
+
+/** Load a single standalone Manual Quote from studio_projects without touching Studio chat/dashboard state. */
+export async function loadManualQuoteProject(projectId: string): Promise<LoadedManualQuote | null> {
+  const supabase = client();
+  const hidePrices = isPriceHidden();
+  const { data, error } = await supabase
+    .from("studio_projects")
+    .select("id, title, client_id, client_name, margin_percent, updated_at, document, costing")
+    .eq("id", projectId)
+    .maybeSingle();
+  if (error || !data) return null;
+  const opened = openDesignDocument(data.document);
+  const rawDoc = opened.status === "ready" ? opened.document : createEmptyDesign();
+  const rawCosting = readCosting(data.costing);
+  return {
+    projectId: data.id as string,
+    title: typeof data.title === "string" ? data.title : "",
+    clientId: (data.client_id as string | null) ?? null,
+    clientName: typeof data.client_name === "string" ? data.client_name : "",
+    marginPercent: hidePrices ? 20 : clampClientMargin(data.margin_percent),
+    updatedAt: typeof data.updated_at === "string" ? data.updated_at : "",
+    document: hidePrices ? stripDocumentPrices(rawDoc) : rawDoc,
+    costing: hidePrices ? stripCostingPrices(rawCosting) : rawCosting,
+  };
+}
+
+/** Save a standalone Manual Quote directly to studio_projects (never creates a studio_chats row). */
+export async function saveManualQuoteProject(input: {
+  projectId: string | null;
+  title: string;
+  client: { id: string | null; name: string };
+  marginPercent: number;
+  document: DesignDocument;
+  costing: Costing;
+}): Promise<{ projectId: string; updatedAt: string }> {
+  const supabase = client();
+  const hidePrices = isPriceHidden();
+  const cleanTitle = input.title.trim() || "Custom Stand";
+  const payload: Record<string, unknown> = {
+    title: cleanTitle,
+    client_id: uuidOrNull(input.client.id),
+    client_name: input.client.name,
+    source_kind: "description",
+    document: input.document,
+    costing: input.costing,
+    updated_at: new Date().toISOString(),
+  };
+  if (!hidePrices) {
+    payload.margin_percent = input.marginPercent;
+  }
+
+  if (input.projectId) {
+    const { data, error } = await supabase
+      .from("studio_projects")
+      .update(payload)
+      .eq("id", input.projectId)
+      .select("id, updated_at")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "The quote could not be saved.");
+    return { projectId: data.id as string, updatedAt: (data.updated_at as string) || new Date().toISOString() };
+  }
+
+  const { data, error } = await supabase
+    .from("studio_projects")
+    .insert({ ...payload, margin_percent: hidePrices ? 20 : input.marginPercent })
+    .select("id, updated_at")
+    .single();
+  if (error || !data) throw new Error(error?.message ?? "The quote could not be created.");
+  return { projectId: data.id as string, updatedAt: (data.updated_at as string) || new Date().toISOString() };
+}
+
+/** Delete a standalone Manual Quote and its stored files without touching Studio chat state. */
+export async function deleteManualQuoteProject(projectId: string): Promise<void> {
+  await deleteJob(projectId);
 }
 
 export async function createJob(input: {

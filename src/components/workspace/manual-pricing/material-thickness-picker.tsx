@@ -1,9 +1,10 @@
 "use client";
 
-import { Check, ChevronDown } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Check, ChevronDown, RotateCcw } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
 import { CustomSelect, type SelectOption } from "@/components/workspace/manual-pricing/custom-select";
 import {
+  defaultThicknessForMaterial,
   partMaterialForBoard,
   resolveDefaultBoardId,
   thicknessesForMaterial,
@@ -13,13 +14,13 @@ import { useCanReadPrices } from "@/lib/studio/use-access";
 import type { PriceBook } from "@/lib/systems/materials";
 import type { PartMaterial } from "@/lib/systems/modular/schema";
 
-const MAIN_MATERIALS: { id: PartMaterial; label: string; hint: string }[] = [
-  { id: "paint", label: "Painted MDF", hint: "Primer + PU paint" },
-  { id: "mdf", label: "Raw MDF", hint: "Unpainted" },
-  { id: "laminate", label: "Melamine", hint: "Lamica" },
-  { id: "metal", label: "Metal", hint: "Powder-coated steel" },
-  { id: "glass", label: "Acrylic / Plexi", hint: "Clear / opal" },
-  { id: "wood", label: "Plywood", hint: "Structural wood" },
+const MAIN_MATERIALS: { id: PartMaterial; label: string; hint: string; swatch: string }[] = [
+  { id: "paint", label: "Painted MDF", hint: "Primer + PU", swatch: "bg-[#f3f4f6] border-[#d1d5db]" },
+  { id: "mdf", label: "Raw MDF", hint: "Unpainted", swatch: "bg-[#c8a27a] border-[#a8825a]" },
+  { id: "laminate", label: "Melamine", hint: "Lamica", swatch: "bg-[#e5dfd5] border-[#c4bba8]" },
+  { id: "metal", label: "Metal", hint: "Powder steel", swatch: "bg-[#4b5563] border-[#374151]" },
+  { id: "glass", label: "Acrylic / Plexi", hint: "Clear / opal", swatch: "bg-sky-200/75 border-sky-400/70" },
+  { id: "wood", label: "Plywood", hint: "Structural", swatch: "bg-[#d6b286] border-[#b48f60]" },
 ];
 
 export function formatMaterialLabel(
@@ -54,7 +55,7 @@ export function MaterialThicknessPicker({
   thicknessMm: number;
   active?: boolean;
   onSelect: (next: { material: PartMaterial; materialId?: string; thicknessMm: number }) => void;
-  extraActions?: React.ReactNode;
+  extraActions?: ReactNode;
 }) {
   const canReadPrices = useCanReadPrices();
   const [otherOpen, setOtherOpen] = useState(false);
@@ -79,74 +80,95 @@ export function MaterialThicknessPicker({
     }));
   }, [priceBook.materials, canReadPrices]);
 
-  const rows = useMemo(
-    () =>
-      MAIN_MATERIALS.map((entry) => ({
-        ...entry,
-        thicknesses: thicknessesForMaterial(entry.id, priceBook),
-      })),
-    [priceBook],
+  const activeThicknesses = useMemo(
+    () => thicknessesForMaterial(material, priceBook),
+    [material, priceBook],
   );
 
+  function pickMaterialFamily(nextMaterial: PartMaterial) {
+    setOtherOpen(false);
+    const available = thicknessesForMaterial(nextMaterial, priceBook);
+    const nextThickness = available.includes(thicknessMm)
+      ? thicknessMm
+      : defaultThicknessForMaterial(nextMaterial, priceBook);
+    const resolvedId = resolveDefaultBoardId(nextMaterial, nextThickness, priceBook);
+    onSelect({
+      material: nextMaterial,
+      materialId: resolvedId,
+      thicknessMm: nextThickness,
+    });
+  }
+
   return (
-    <div className="space-y-2">
-      <div className="divide-y divide-line/80 overflow-hidden rounded-xl border border-line bg-bg">
-        {rows.map((row) => {
-          const isRowActive = active && !customSheet && material === row.id;
+    <div className="space-y-3">
+      {/* Row 1: Tactile 3×2 grid of main shop materials */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {MAIN_MATERIALS.map((entry) => {
+          const isSelected = active && !customSheet && material === entry.id;
           return (
-            <div
-              key={row.id}
-              className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 transition-colors ${
-                isRowActive ? "bg-accent-soft/45" : "hover:bg-raised/45"
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => pickMaterialFamily(entry.id)}
+              className={`group flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
+                isSelected
+                  ? "border-accent bg-accent-soft text-accent shadow-soft ring-1 ring-accent/25"
+                  : "border-line bg-panel text-ink shadow-soft hover:-translate-y-px hover:border-accent-line hover:bg-accent-soft/20"
               }`}
             >
-              <div className="min-w-[112px]">
-                <div className="flex items-center gap-1.5">
-                  <span className={`text-xs font-semibold ${isRowActive ? "text-accent" : "text-ink"}`}>
-                    {row.label}
-                  </span>
-                  {isRowActive ? (
-                    <Check size={12} strokeWidth={2.7} className="text-accent" aria-hidden="true" />
-                  ) : null}
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className={`h-5 w-5 shrink-0 rounded-full border shadow-inner ${entry.swatch}`}
+                />
+                <div className="min-w-0">
+                  <span className="block truncate text-xs font-semibold leading-4">{entry.label}</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-muted">{entry.hint}</span>
                 </div>
-                <span className="block text-[10px] text-muted">{row.hint}</span>
               </div>
-
-              <div className="flex flex-wrap items-center justify-end gap-1">
-                {row.thicknesses.map((mm) => {
-                  const isPillActive = isRowActive && thicknessMm === mm;
-                  return (
-                    <button
-                      key={mm}
-                      type="button"
-                      onClick={() => {
-                        setOtherOpen(false);
-                        const resolvedId = resolveDefaultBoardId(row.id, mm, priceBook);
-                        onSelect({
-                          material: row.id,
-                          materialId: resolvedId,
-                          thicknessMm: mm,
-                        });
-                      }}
-                      className={`rounded-lg border px-2 py-1 font-mono text-[11px] font-semibold transition-all ${
-                        isPillActive
-                          ? "border-accent bg-accent text-on-accent shadow-soft"
-                          : isRowActive
-                            ? "border-accent-line/60 bg-panel text-ink hover:border-accent hover:text-accent"
-                            : "border-line bg-panel text-muted hover:border-line-strong hover:text-ink"
-                      }`}
-                    >
-                      {mm} mm
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+              {isSelected ? (
+                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                  <Check size={10} strokeWidth={3} aria-hidden="true" />
+                </span>
+              ) : null}
+            </button>
           );
         })}
       </div>
 
-      {/* Secondary row: Other material from Price Book dropdown + optional extra actions */}
+      {/* Row 2: Thickness pills ONLY for the chosen material */}
+      {active && !customSheet ? (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-line/80 bg-raised/35 px-3 py-2">
+          <span className="mr-1 text-[11px] font-semibold text-muted">Thickness</span>
+          {activeThicknesses.map((mm) => {
+            const isPillActive = thicknessMm === mm;
+            return (
+              <button
+                key={mm}
+                type="button"
+                onClick={() => {
+                  setOtherOpen(false);
+                  const resolvedId = resolveDefaultBoardId(material, mm, priceBook);
+                  onSelect({
+                    material,
+                    materialId: resolvedId,
+                    thicknessMm: mm,
+                  });
+                }}
+                className={`rounded-lg border px-2.5 py-1 font-mono text-[11.5px] font-semibold transition-all ${
+                  isPillActive
+                    ? "border-accent bg-accent text-on-accent shadow-soft"
+                    : "border-line bg-panel text-muted hover:border-line-strong hover:text-ink"
+                }`}
+              >
+                {mm} mm
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* Row 3: Optional "Other sheet from Price Book" + extra action */}
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -158,7 +180,7 @@ export function MaterialThicknessPicker({
           }`}
         >
           <span>
-            {customSheet ? `Price Book: ${customSheet.name}` : "Other material from Price Book"}
+            {customSheet ? `Price Book: ${customSheet.name}` : "Other sheet from Price Book"}
           </span>
           <ChevronDown
             size={12.5}
@@ -192,6 +214,111 @@ export function MaterialThicknessPicker({
               });
               setOtherOpen(false);
             }}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Compact 1-line material bar for individual stand parts (Sides, Back, Header, Shelves, Base).
+ * Defaults to "Same as stand" so designers don't re-pick material on every step unless it differs.
+ */
+export function PartMaterialBar({
+  label,
+  priceBook,
+  material,
+  materialId,
+  thicknessMm,
+  isCustomOverride,
+  standMaterialLabel,
+  onSelect,
+  onResetToStand,
+  active = true,
+  extraActions,
+}: {
+  label: string;
+  priceBook: PriceBook;
+  material: PartMaterial;
+  materialId?: string;
+  thicknessMm: number;
+  isCustomOverride: boolean;
+  standMaterialLabel?: string;
+  onSelect: (next: { material: PartMaterial; materialId?: string; thicknessMm: number }) => void;
+  onResetToStand?: () => void;
+  active?: boolean;
+  extraActions?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const currentLabel = active
+    ? formatMaterialLabel(material, thicknessMm, materialId, priceBook)
+    : "No main carcass";
+
+  return (
+    <div className="rounded-xl border border-line bg-raised/35 transition-colors">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <div className="min-w-0">
+          <span className="block text-[10.5px] font-medium text-muted">{label}</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-xs font-semibold text-ink">{currentLabel}</span>
+            {!isCustomOverride && standMaterialLabel ? (
+              <span className="rounded-full bg-accent-soft px-1.5 py-px text-[10px] font-medium text-accent">
+                Same as stand
+              </span>
+            ) : isCustomOverride ? (
+              <span className="rounded-full bg-warn-soft px-1.5 py-px text-[10px] font-medium text-warn">
+                Custom
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isCustomOverride && onResetToStand ? (
+            <button
+              type="button"
+              onClick={() => {
+                onResetToStand();
+                setOpen(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-line bg-panel px-2 py-1 text-[11px] font-medium text-muted transition-colors hover:border-line-strong hover:text-ink"
+              title="Match stand main material"
+            >
+              <RotateCcw size={11} strokeWidth={2.2} aria-hidden="true" />
+              Match stand
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors ${
+              open
+                ? "border-accent bg-accent text-on-accent"
+                : "border-line bg-panel text-ink hover:border-accent-line hover:text-accent"
+            }`}
+          >
+            <span>{open ? "Done" : "Change"}</span>
+            <ChevronDown
+              size={12}
+              strokeWidth={2.3}
+              aria-hidden="true"
+              className={`transition-transform duration-150 ${open ? "rotate-180" : ""}`}
+            />
+          </button>
+        </div>
+      </div>
+
+      {open ? (
+        <div className="animate-pop border-t border-line/80 bg-panel/70 p-3">
+          <MaterialThicknessPicker
+            priceBook={priceBook}
+            material={material}
+            materialId={materialId}
+            thicknessMm={thicknessMm}
+            active={active}
+            onSelect={onSelect}
+            extraActions={extraActions}
           />
         </div>
       ) : null}

@@ -334,3 +334,65 @@ export function createManualQuote(preset: StandPresetId): ManualQuoteConfig {
     electricianHours: isBooth ? 4 : 0,
   });
 }
+
+/**
+ * Zero-default item factory for the interactive Decision Deck UI.
+ * Nothing optional (sides, back, header, shelves, plinth, print, lighting, extras)
+ * is pre-selected so the designer must consciously decide every spec.
+ */
+export function createBlankManualItem(preset: StandPresetId, customName?: string): ManualItemConfig {
+  const id = newManualId("item");
+  const meta = presetMeta(preset);
+  return manualItemConfigSchema.parse({
+    id,
+    name: customName ?? meta.shortLabel,
+    preset,
+    quantity: 1,
+    widthCm: 100,
+    depthCm: 50,
+    heightCm: 200,
+    includeBody: false,
+    bodyMaterial: "paint",
+    bodyThicknessMm: 17,
+    sideCount: 0,
+    sideBranding: "none",
+    includeTop: false,
+    includeBase: false,
+    backKind: "none",
+    backBranding: "none",
+    plinthKind: "none",
+    plinthHeightCm: 0,
+    frontBranding: "none",
+    shelfCount: 0,
+    shelfDepthCm: 45,
+    shelfEdge: "none",
+    hookCount: 0,
+    headerKind: "none",
+    headerDepthCm: 15,
+    headerHeightCm: 30,
+    headerBranding: "none",
+    lettersKind: "none",
+    printEnabled: false,
+    printFaces: { header: false, sides: false, back: false, front: false, shelves: false },
+    answeredSteps: [],
+  });
+}
+
+export function createBlankManualQuote(preset: StandPresetId): ManualQuoteConfig {
+  return manualQuoteConfigSchema.parse({
+    version: 1,
+    items: [createBlankManualItem(preset)],
+    hardwarePack: "none",
+    laborAuto: true,
+    wrappingRolls: 0,
+    bubbleWrapRolls: 0,
+    packagingSets: 0,
+    siteVisitCount: 0,
+    transportTrips: 1,
+    productionDays: 15,
+    installHours: 0,
+    dismantleHours: 0,
+    electricianHours: 0,
+    deliveryConfirmed: false,
+  });
+}

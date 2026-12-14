@@ -14,7 +14,7 @@ import type { DesignDocument, PartMaterial } from "@/lib/systems/modular/schema"
 import { clientSections } from "@/lib/systems/sections";
 import type { QuoteGroup } from "@/lib/systems/types";
 import { boardsForMainMaterial, resolveDefaultBoardId } from "./materials-helper";
-import { deriveHeaderStyle, type ManualItemConfig, type ManualQuoteConfig } from "./schema";
+import { deriveHeaderStyle, type ManualItemConfig, type ManualQuoteConfig, type ManualSideConfig } from "./schema";
 
 export type GeneratedPiecePreview = {
   name: string;
@@ -75,7 +75,7 @@ export function effectiveHeaderLettersKind(item: ManualItemConfig): ManualItemCo
   return "none";
 }
 
-/** Resolve effective 3D letters kind for the side panels. */
+/** Resolve effective 3D letters kind for the side panels (legacy shared sides). */
 export function effectiveSideLettersKind(item: ManualItemConfig): ManualItemConfig["lettersKind"] {
   if (item.sideCount <= 0) return "none";
   if (item.sideBranding === "letters_3d" || item.sideBranding === "both") {
@@ -84,9 +84,72 @@ export function effectiveSideLettersKind(item: ManualItemConfig): ManualItemConf
   return "none";
 }
 
+export function effectiveLettersKindForSide(side: ManualSideConfig): ManualItemConfig["lettersKind"] {
+  if (!side.enabled) return "none";
+  if (side.branding === "letters_3d" || side.branding === "both") {
+    return side.lettersKind === "none" ? "flat_cut" : side.lettersKind;
+  }
+  return "none";
+}
+
+export type ResolvedSideEntry = {
+  key: "left" | "right" | "shared";
+  label: string;
+  quantity: number;
+  spec: ManualSideConfig;
+};
+
+/**
+ * Returns the active side panel configurations for an item.
+ * When `item.sidesSplit` is true, returns separate Left / Right entries;
+ * otherwise returns a single shared entry matching legacy behavior bit-for-bit.
+ */
+export function resolvedActiveSides(item: ManualItemConfig): ResolvedSideEntry[] {
+  if (item.sidesSplit && (item.leftSide || item.rightSide)) {
+    const entries: ResolvedSideEntry[] = [];
+    if (item.leftSide?.enabled) {
+      entries.push({ key: "left", label: "Left side", quantity: 1, spec: item.leftSide });
+    }
+    if (item.rightSide?.enabled) {
+      entries.push({ key: "right", label: "Right side", quantity: 1, spec: item.rightSide });
+    }
+    return entries;
+  }
+  if (item.sideCount <= 0) return [];
+  return [
+    {
+      key: "shared",
+      label: item.sideCount === 2 ? "Left & right sides" : "Side panel",
+      quantity: item.sideCount,
+      spec: {
+        enabled: true,
+        material: item.sideMaterial,
+        materialId: item.sideMaterialId,
+        thicknessMm: item.sideThicknessMm,
+        depthCm: item.sideDepthCm,
+        heightCm: item.sideHeightCm,
+        dieCut: item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none",
+        plexi: item.sidePlexi,
+        plexiMaterialId: item.sidePlexiMaterialId,
+        lighting: item.sideLighting,
+        branding: item.sideBranding,
+        lettersKind: item.sideLettersKind,
+        lettersMaterialId: item.sideLettersMaterialId,
+        lettersWidthCm: item.sideLettersWidthCm,
+        lettersHeightCm: item.sideLettersHeightCm,
+        lettersCount: item.sideLettersCount,
+        lettersLit: item.sideLettersLit,
+        lettersStandoffs: item.sideLettersStandoffs,
+      },
+    },
+  ];
+}
+
 export function hasAnyPrintOnItem(item: ManualItemConfig): boolean {
   const headerPrint = item.headerKind !== "none" && (item.headerBranding === "print" || item.headerBranding === "both");
-  const sidePrint = item.sideCount > 0 && (item.sideBranding === "print" || item.sideBranding === "both");
+  const sidePrint = resolvedActiveSides(item).some(
+    ({ spec }) => spec.branding === "print" || spec.branding === "both",
+  );
   const backPrint = item.backKind !== "none" && (item.backBranding === "print" || item.backBranding === "both");
   const frontPrint = item.frontBranding === "print" || item.frontBranding === "both";
   const shelfPrint = item.shelfCount > 0 && item.printEnabled && item.printFaces.shelves;
@@ -96,23 +159,19 @@ export function hasAnyPrintOnItem(item: ManualItemConfig): boolean {
 /** Flat board pieces generated for ONE unit of an item (shown in cm in the UI). */
 export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePreview[] {
   const pieces: GeneratedPiecePreview[] = [];
+  const activeSides = resolvedActiveSides(item);
+  const effectiveSideCount = activeSides.reduce((sum, entry) => sum + entry.quantity, 0);
   const t = item.bodyThicknessMm;
   const tCm = t / 10;
-  const innerW = Math.max(1, round2(item.widthCm - (item.sideCount >= 2 ? 2 * tCm : item.sideCount === 1 ? tCm : 0)));
+  const innerW = Math.max(1, round2(item.widthCm - (effectiveSideCount >= 2 ? 2 * tCm : effectiveSideCount === 1 ? tCm : 0)));
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm;
   const bodyH = Math.max(1, round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)));
-  // Side depth & height can never exceed the overall stand depth / height
-  const sideD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm);
-  const sideH = Math.min(item.heightCm, item.sideHeightCm ?? bodyH);
   const headerW = item.headerWidthCm ?? item.widthCm;
   const headerD = item.headerDepthCm;
   const headerH = item.headerHeightCm;
 
   const bodyMat = item.bodyMaterial;
   const bodyMatId = item.bodyMaterialId || undefined;
-  const sideMat = item.sideMaterial ?? bodyMat;
-  const sideMatId = item.sideMaterial ? item.sideMaterialId || undefined : item.sideMaterialId || bodyMatId;
-  const sideT = item.sideThicknessMm ?? t;
   const backMat = item.backMaterial ?? bodyMat;
   const backMatId = item.backMaterial ? item.backMaterialId || undefined : item.backMaterialId || bodyMatId;
   const backT = item.backThicknessMm ?? t;
@@ -121,16 +180,21 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
   const headerT = item.headerThicknessMm ?? t;
 
   if (item.includeBody) {
-    // Sides
-    if (item.sideCount > 0) {
+    // Sides (shared or independently customized Left & Right)
+    for (const side of activeSides) {
+      const sD = Math.min(item.depthCm, side.spec.depthCm ?? item.depthCm);
+      const sH = Math.min(item.heightCm, side.spec.heightCm ?? bodyH);
+      const sMat = side.spec.material ?? bodyMat;
+      const sMatId = side.spec.material ? side.spec.materialId || undefined : side.spec.materialId || bodyMatId;
+      const sT = side.spec.thicknessMm ?? t;
       pieces.push({
-        name: item.sideCount === 2 ? "Left & right sides" : "Side panel",
-        widthCm: sideD,
-        heightCm: sideH,
-        thicknessMm: sideT,
-        material: sideMat,
-        materialId: sideMatId,
-        quantity: item.sideCount,
+        name: side.label,
+        widthCm: sD,
+        heightCm: sH,
+        thicknessMm: sT,
+        material: sMat,
+        materialId: sMatId,
+        quantity: side.quantity,
       });
     }
 
@@ -272,15 +336,20 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     }
   } else {
     // Cladding / standalone panels even when full carcass isn't built (e.g. stand dressing)
-    if (item.sideCount > 0) {
+    for (const side of activeSides) {
+      const sD = Math.min(item.depthCm, side.spec.depthCm ?? item.depthCm);
+      const sH = Math.min(item.heightCm, side.spec.heightCm ?? item.heightCm);
+      const sMat = side.spec.material ?? bodyMat;
+      const sMatId = side.spec.material ? side.spec.materialId || undefined : side.spec.materialId || bodyMatId;
+      const sT = side.spec.thicknessMm ?? t;
       pieces.push({
-        name: "Side cladding panels",
-        widthCm: sideD,
-        heightCm: item.sideHeightCm ?? item.heightCm,
-        thicknessMm: sideT,
-        material: sideMat,
-        materialId: sideMatId,
-        quantity: item.sideCount,
+        name: side.key === "shared" ? "Side cladding panels" : `${side.label} cladding`,
+        widthCm: sD,
+        heightCm: sH,
+        thicknessMm: sT,
+        material: sMat,
+        materialId: sMatId,
+        quantity: side.quantity,
       });
     }
     if (item.backKind === "mdf_6") {
@@ -351,15 +420,18 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
   }
 
   // Side plexi panels (optional acrylic layer on sides)
-  if (item.sideCount > 0 && item.sidePlexi) {
+  for (const side of activeSides) {
+    if (!side.spec.plexi) continue;
+    const sD = Math.min(item.depthCm, side.spec.depthCm ?? item.depthCm);
+    const sH = Math.min(item.heightCm, side.spec.heightCm ?? (item.includeBody ? bodyH : item.heightCm));
     pieces.push({
-      name: "Side plexi panels",
-      widthCm: sideD,
-      heightCm: item.sideHeightCm ?? (item.includeBody ? bodyH : item.heightCm),
-      thicknessMm: thicknessFromMaterialId(item.sidePlexiMaterialId, 2),
+      name: side.key === "shared" ? "Side plexi panels" : `${side.label} plexi panel`,
+      widthCm: sD,
+      heightCm: sH,
+      thicknessMm: thicknessFromMaterialId(side.spec.plexiMaterialId, 2),
       material: "glass",
-      materialId: item.sidePlexiMaterialId || "acrylic-clear-2",
-      quantity: item.sideCount,
+      materialId: side.spec.plexiMaterialId || "acrylic-clear-2",
+      quantity: side.quantity,
     });
   }
 
@@ -466,36 +538,39 @@ export function generatedPiecesForItem(item: ManualItemConfig): GeneratedPiecePr
     });
   }
 
-  // 3D Letters / 2D Embossed sheets — Sides
-  const sideLetters = effectiveSideLettersKind(item);
-  if (sideLetters === "flat_cut") {
-    pieces.push({
-      name: "Side 3D flat-cut letters sheet",
-      widthCm: item.sideLettersWidthCm,
-      heightCm: item.sideLettersHeightCm,
-      thicknessMm: thicknessFromMaterialId(item.sideLettersMaterialId, 4),
-      material: materialKindFromId(item.sideLettersMaterialId),
-      materialId: item.sideLettersMaterialId || undefined,
-      quantity: item.sideCount,
-    });
-  } else if (sideLetters === "embossed_2d") {
-    pieces.push({
-      name: "Side 2D embossed backing (MDF 10 mm)",
-      widthCm: item.sideLettersWidthCm,
-      heightCm: item.sideLettersHeightCm,
-      thicknessMm: 10,
-      material: "paint",
-      quantity: item.sideCount,
-    });
-    pieces.push({
-      name: "Side 2D embossed face sheet",
-      widthCm: item.sideLettersWidthCm,
-      heightCm: item.sideLettersHeightCm,
-      thicknessMm: thicknessFromMaterialId(item.sideLettersMaterialId, 8),
-      material: materialKindFromId(item.sideLettersMaterialId),
-      materialId: item.sideLettersMaterialId || undefined,
-      quantity: item.sideCount,
-    });
+  // 3D Letters / 2D Embossed sheets — Sides (shared or independent Left / Right)
+  for (const side of activeSides) {
+    const sideLetters = effectiveLettersKindForSide(side.spec);
+    const prefix = side.key === "shared" ? "Side" : side.label;
+    if (sideLetters === "flat_cut") {
+      pieces.push({
+        name: `${prefix} 3D flat-cut letters sheet`,
+        widthCm: side.spec.lettersWidthCm,
+        heightCm: side.spec.lettersHeightCm,
+        thicknessMm: thicknessFromMaterialId(side.spec.lettersMaterialId, 4),
+        material: materialKindFromId(side.spec.lettersMaterialId),
+        materialId: side.spec.lettersMaterialId || undefined,
+        quantity: side.quantity,
+      });
+    } else if (sideLetters === "embossed_2d") {
+      pieces.push({
+        name: `${prefix} 2D embossed backing (MDF 10 mm)`,
+        widthCm: side.spec.lettersWidthCm,
+        heightCm: side.spec.lettersHeightCm,
+        thicknessMm: 10,
+        material: "paint",
+        quantity: side.quantity,
+      });
+      pieces.push({
+        name: `${prefix} 2D embossed face sheet`,
+        widthCm: side.spec.lettersWidthCm,
+        heightCm: side.spec.lettersHeightCm,
+        thicknessMm: thicknessFromMaterialId(side.spec.lettersMaterialId, 8),
+        material: materialKindFromId(side.spec.lettersMaterialId),
+        materialId: side.spec.lettersMaterialId || undefined,
+        quantity: side.quantity,
+      });
+    }
   }
 
   // 3D Letters / Logo sheet — Back panel
@@ -631,15 +706,17 @@ export function printAreaM2ForItem(item: ManualItemConfig): number {
   const h = item.heightCm / 100;
   const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
   const headerH = item.headerHeightCm / 100;
-  const sideD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm) / 100;
-  const sideH = Math.min(item.heightCm, item.sideHeightCm ?? item.heightCm) / 100;
   const plinthH = item.plinthKind === "none" ? 0 : item.plinthHeightCm / 100;
 
   if (item.headerKind !== "none" && (item.headerBranding === "print" || item.headerBranding === "both")) {
     area += headerW * headerH;
   }
-  if (item.sideCount > 0 && (item.sideBranding === "print" || item.sideBranding === "both")) {
-    area += item.sideCount * sideD * sideH;
+  for (const side of resolvedActiveSides(item)) {
+    if (side.spec.branding === "print" || side.spec.branding === "both") {
+      const sD = Math.min(item.depthCm, side.spec.depthCm ?? item.depthCm) / 100;
+      const sH = Math.min(item.heightCm, side.spec.heightCm ?? item.heightCm) / 100;
+      area += side.quantity * sD * sH;
+    }
   }
   if (item.backKind !== "none" && (item.backBranding === "print" || item.backBranding === "both")) {
     area += w * h;
@@ -660,16 +737,20 @@ export function ledMetersForItem(item: ManualItemConfig): number {
   let meters = 0;
   const w = item.widthCm / 100;
   const d = item.depthCm / 100;
-  const sideH = (item.sideHeightCm ?? item.heightCm) / 100;
   const headerW = (item.headerWidthCm ?? item.widthCm) / 100;
   const headerLetters = effectiveHeaderLettersKind(item);
-  const sideLetters = effectiveSideLettersKind(item);
 
   if (item.ledUnderShelves && item.shelfCount > 0) meters += item.shelfCount * w;
   if (item.ledHeader || item.headerKind === "lightbox") meters += headerW * 2;
-  if (item.sideLighting && item.sideCount > 0) meters += item.sideCount * sideH * 2;
+  for (const side of resolvedActiveSides(item)) {
+    const sH = (side.spec.heightCm ?? item.heightCm) / 100;
+    if (side.spec.lighting) meters += side.quantity * sH * 2;
+    const sLetters = effectiveLettersKindForSide(side.spec);
+    if (sLetters !== "none" && side.spec.lettersLit) {
+      meters += side.quantity * (side.spec.lettersWidthCm / 100) * 1.5;
+    }
+  }
   if (headerLetters !== "none" && item.lettersLit) meters += (item.lettersWidthCm / 100) * 1.5;
-  if (sideLetters !== "none" && item.sideLettersLit) meters += item.sideCount * (item.sideLettersWidthCm / 100) * 1.5;
   if (item.ledFloorIndirect && item.floorEnabled) meters += 2 * (w + d);
   meters += item.ledExtraMeters;
   return round2(Math.max(0, meters));
@@ -684,17 +765,25 @@ export function suggestLaborHours(
 ): SuggestedLabor {
   const totalUnits = config.items.reduce((sum, item) => sum + item.quantity, 0);
   const hasBuiltBody = config.items.some((item) => item.includeBody || item.customPieces.length > 0 || item.floorEnabled);
-  const hasCncDieCut = config.items.some((item) => item.shapedSides || item.sideDieCut === "cnc");
+  const hasCncDieCut = config.items.some(
+    (item) => item.shapedSides || resolvedActiveSides(item).some((s) => s.spec.dieCut === "cnc"),
+  );
   const hasMdfLetters = config.items.some((item) => {
     const hKind = effectiveHeaderLettersKind(item);
-    const sKind = effectiveSideLettersKind(item);
     const hMdf = (hKind === "flat_cut" || hKind === "embossed_2d") && (hKind === "embossed_2d" || item.lettersMaterialId.startsWith("mdf-"));
-    const sMdf = (sKind === "flat_cut" || sKind === "embossed_2d") && (sKind === "embossed_2d" || item.sideLettersMaterialId.startsWith("mdf-"));
+    const sMdf = resolvedActiveSides(item).some(({ spec }) => {
+      const sKind = effectiveLettersKindForSide(spec);
+      return (sKind === "flat_cut" || sKind === "embossed_2d") && (sKind === "embossed_2d" || spec.lettersMaterialId.startsWith("mdf-"));
+    });
     return hMdf || sMdf;
   });
   const hasAcrylicOrPvcLaser = config.items.some((item) => {
     const hKind = effectiveHeaderLettersKind(item);
-    const sKind = effectiveSideLettersKind(item);
+    const sides = resolvedActiveSides(item);
+    const hasSideLaser = sides.some(({ spec }) => {
+      const sKind = effectiveLettersKindForSide(spec);
+      return spec.plexi || spec.dieCut === "laser" || (sKind !== "none" && !spec.lettersMaterialId.startsWith("mdf-"));
+    });
     const hasBackOrFront3D =
       (item.backKind !== "none" && (item.backBranding === "letters_3d" || item.backBranding === "both")) ||
       item.frontBranding === "letters_3d" ||
@@ -703,10 +792,9 @@ export function suggestLaborHours(
       item.shelfEdge === "plexi_polycarbonate" ||
       item.shelfEdge === "printed_plexi_strip" ||
       item.plexiTopBox ||
-      (item.sideCount > 0 && (item.sidePlexi || item.sideDieCut === "laser")) ||
+      hasSideLaser ||
       item.headerKind === "lightbox" ||
       (hKind !== "none" && !item.lettersMaterialId.startsWith("mdf-")) ||
-      (sKind !== "none" && !item.sideLettersMaterialId.startsWith("mdf-")) ||
       hasBackOrFront3D
     );
   });
@@ -852,29 +940,36 @@ export function buildManualItemSpecs(item: ManualItemConfig, book: PriceBook): s
     push("Header", hParts.join(" · "));
   }
 
-  // 4. Sides
-  if (item.sideCount > 0) {
-    const sT = item.sideThicknessMm ?? item.bodyThicknessMm;
-    const sMat = `${materialDisplayName(item.sideMaterial ?? item.bodyMaterial, item.sideMaterialId, book)} ${sT} mm`;
-    const sD = Math.min(item.depthCm, item.sideDepthCm ?? item.depthCm);
+  // 4. Sides (shared or independent Left & Right)
+  const activeSides = resolvedActiveSides(item);
+  if (activeSides.length > 0) {
     const defaultBodyH = Math.max(
       1,
       round2(item.heightCm - (item.headerKind !== "none" && item.preset !== "booth" && item.preset !== "signage" ? item.headerHeightCm : 0)),
     );
-    const sH = Math.min(item.heightCm, item.sideHeightCm ?? defaultBodyH);
-    const details: string[] = [`${item.sideCount} ${item.sideCount === 1 ? "side" : "sides"} (${sD} × ${sH} cm)`, sMat];
-    const dieCut = item.sideDieCut !== "none" ? item.sideDieCut : item.shapedSides ? "cnc" : "none";
-    if (dieCut === "cnc") details.push("CNC die-cut");
-    if (dieCut === "laser") details.push("Laser die-cut");
-    if (item.sideBranding === "print") details.push("vinyl print");
-    if (item.sideBranding === "letters_3d") details.push("3D letters");
-    if (item.sideBranding === "both") details.push("vinyl print + 3D letters");
-    if (item.sidePlexi) {
-      const plexiName = book.materials.find((m) => m.id === item.sidePlexiMaterialId)?.name;
-      details.push(plexiName ? `plexi panel (${plexiName})` : "plexi panel");
+    for (const side of activeSides) {
+      const sT = side.spec.thicknessMm ?? item.bodyThicknessMm;
+      const sMat = `${materialDisplayName(side.spec.material ?? item.bodyMaterial, side.spec.materialId, book)} ${sT} mm`;
+      const sD = Math.min(item.depthCm, side.spec.depthCm ?? item.depthCm);
+      const sH = Math.min(item.heightCm, side.spec.heightCm ?? defaultBodyH);
+      const heading = side.key === "shared" ? "Sides" : side.label;
+      const sizeText =
+        side.key === "shared"
+          ? `${side.quantity} ${side.quantity === 1 ? "side" : "sides"} (${sD} × ${sH} cm)`
+          : `${sD} × ${sH} cm`;
+      const details: string[] = [sizeText, sMat];
+      if (side.spec.dieCut === "cnc") details.push("CNC die-cut");
+      if (side.spec.dieCut === "laser") details.push("Laser die-cut");
+      if (side.spec.branding === "print") details.push("vinyl print");
+      if (side.spec.branding === "letters_3d") details.push("3D letters");
+      if (side.spec.branding === "both") details.push("vinyl print + 3D letters");
+      if (side.spec.plexi) {
+        const plexiName = book.materials.find((m) => m.id === side.spec.plexiMaterialId)?.name;
+        details.push(plexiName ? `plexi panel (${plexiName})` : "plexi panel");
+      }
+      if (side.spec.lighting) details.push("LED lighting");
+      push(heading, details.join(" · "));
     }
-    if (item.sideLighting) details.push("LED lighting");
-    push("Sides", details.join(" · "));
   }
 
   // 5. Back panel
@@ -1301,25 +1396,32 @@ export function compileManualQuote(
       pushFromBook("standoffs", "hw-standoffs", item.lettersCount * 2 * qty, { item: targetItem });
     }
 
-    // 3D letters on sides: built-up fabrication & standoffs
-    const sideLettersKind = effectiveSideLettersKind(item);
-    if (sideLettersKind === "built_up") {
-      const perLetterCents = item.sideLettersLit ? 4000 : 2500;
-      pushEstimate(
-        "side-built-up-letters",
-        item.sideLettersLit ? "Side built-up 3D lit letters (acrylic/metal returns)" : "Side built-up 3D hollow letters",
-        "graphics",
-        item.sideLettersCount * item.sideCount * qty,
-        "each",
-        perLetterCents,
-        { item: targetItem, reason: `Fabricated hollow 3D letters on ${item.sideCount} side(s)` },
-      );
-    }
-    if (sideLettersKind !== "none" && item.sideLettersStandoffs) {
-      pushFromBook("side-standoffs", "hw-standoffs", item.sideLettersCount * 2 * item.sideCount * qty, {
-        item: targetItem,
-        description: "Chrome standoffs for side 3D letters",
-      });
+    // 3D letters on sides: built-up fabrication & standoffs (shared or independent Left / Right)
+    const activeSidesForLetters = resolvedActiveSides(item);
+    for (const side of activeSidesForLetters) {
+      const sideLettersKind = effectiveLettersKindForSide(side.spec);
+      const idPrefix = side.key === "shared" ? "side" : `${side.key}-side`;
+      const descPrefix = side.key === "shared" ? "Side" : side.label;
+      if (sideLettersKind === "built_up") {
+        const perLetterCents = side.spec.lettersLit ? 4000 : 2500;
+        pushEstimate(
+          `${idPrefix}-built-up-letters`,
+          side.spec.lettersLit
+            ? `${descPrefix} built-up 3D lit letters (acrylic/metal returns)`
+            : `${descPrefix} built-up 3D hollow letters`,
+          "graphics",
+          side.spec.lettersCount * side.quantity * qty,
+          "each",
+          perLetterCents,
+          { item: targetItem, reason: `Fabricated hollow 3D letters on ${descPrefix.toLowerCase()}` },
+        );
+      }
+      if (sideLettersKind !== "none" && side.spec.lettersStandoffs) {
+        pushFromBook(`${idPrefix}-standoffs`, "hw-standoffs", side.spec.lettersCount * 2 * side.quantity * qty, {
+          item: targetItem,
+          description: `Chrome standoffs for ${descPrefix.toLowerCase()} 3D letters`,
+        });
+      }
     }
 
     // Acrylic glue when plexi top box is enabled
@@ -1331,9 +1433,13 @@ export function compileManualQuote(
     const itemPrintM2 = round2(printAreaM2ForItem(item) * qty);
     totalPrintM2 = round2(totalPrintM2 + itemPrintM2);
     if (itemPrintM2 > 0) {
-      const media = item.headerKind === "lightbox" && item.printType === "vinyl_laminated" && item.sideBranding !== "print" && item.sideBranding !== "both"
-        ? "backlit"
-        : item.printType;
+      const anySideHasPrint = activeSidesForLetters.some(
+        ({ spec }) => spec.branding === "print" || spec.branding === "both",
+      );
+      const media =
+        item.headerKind === "lightbox" && item.printType === "vinyl_laminated" && !anySideHasPrint
+          ? "backlit"
+          : item.printType;
       pushFromBook("print", "gfx-print", itemPrintM2, {
         item: targetItem,
         description: printLabel(media),

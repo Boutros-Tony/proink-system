@@ -39,7 +39,7 @@ import {
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { providerById, type ProviderId } from "@/lib/ai/models";
-import { SKILLS, defaultSkillForJob, effortForSkill, isSkillId, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
+import { SKILLS, defaultSkillForJob, isSkillId, nextSkillAction, skillById, storedModeForSkill, type SkillId } from "@/lib/ai/skills";
 import { BrandMark } from "@/components/workspace/brand";
 import { ASK_USER_CHAT_NOTE, QuestionCard, openAskUserCallIds, type AskUserOutput } from "@/components/workspace/question-card";
 import { ReplyText } from "@/components/workspace/reply-content";
@@ -82,6 +82,7 @@ import { addClient, clientMarginFor, getClients, getServerClients, subscribeClie
 import { getJob, getServerJob, setJob, subscribeJob } from "@/lib/studio/job";
 import { ClientPicker, NO_CLIENT, type ChatClient } from "@/components/workspace/client-picker";
 import { ChatUsagePill } from "@/components/workspace/chat-usage-pill";
+import { ModelPicker } from "@/components/workspace/model-picker";
 import { getServerSimulation, getSimulation, setSimulation, subscribeSimulation } from "@/lib/studio/simulation";
 import { regionLine, type ImageRegion } from "@/lib/ai/image-edit";
 import { extractTitleSignals } from "@/lib/ai/chat-title-context";
@@ -90,7 +91,7 @@ import { findingIdsToAccept } from "@/lib/ai/kept-findings";
 import { canContinueTurn, clearContinuationFlag } from "@/lib/ai/turn-continuation";
 import { recordSpend } from "@/lib/studio/ai-spend";
 import { blenderLinked, markPulled, pullDesign } from "@/lib/blender/client";
-import { getBooth, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
+import { getBooth, getModelEffort, getServerBooth, getServerSettings, getStudioSettings, subscribeBooth, subscribeSettings } from "@/lib/studio/local-booth";
 import { slimOutboundMessages } from "@/lib/studio/transcript";
 import { describeSelection, mentionOptions, readMentions, type Mention, type MentionOption } from "@/lib/studio/mentions";
 import { getSelection, getServerSelection, setSelection, subscribeSelection } from "@/lib/studio/selection";
@@ -433,7 +434,7 @@ export function ChatProvider({
             sourceKind: getJob().sourceKind,
             provider: current.provider,
             model: current.model,
-            effort: effortForSkill(requestSkill),
+            effort: getModelEffort(current.provider, current.model),
             imageModel: current.imageModel,
             skill: requestSkill,
             explicitSkill: true,
@@ -935,8 +936,9 @@ export function ChatProvider({
 
   /** Ensure the active chat exists in Supabase. Materializes a local draft New Chat on first submit/file/edit. */
   async function ensureJob(options?: { title?: string; skill?: SkillId }) {
-    if (activeId !== DRAFT_CHAT_ID) {
-      const thread = threads.find((item) => item.id === activeId);
+    const currentId = getActiveChatId() ?? (loadedFor.current === DRAFT_CHAT_ID ? DRAFT_CHAT_ID : activeId);
+    if (currentId !== DRAFT_CHAT_ID) {
+      const thread = threads.find((item) => item.id === currentId);
       if (thread?.projectId) {
         if (getActiveProjectId() !== thread.projectId) setActiveJob({ projectId: thread.projectId, chatId: thread.id });
         return;
@@ -2985,6 +2987,7 @@ export function ChatConversation({
               side="top"
               variant="composer"
             />
+            <ModelPicker side="top" align="left" variant="ghost" imageFocus={chat.skill === "simulation"} />
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {chat.submitting ? (
@@ -3032,7 +3035,8 @@ export function ChatConversation({
       ) : null}
       {!chat.providerReady ? (
         <p className="mt-2 px-1 text-xs text-muted">
-          Add <span className="font-mono">{providerById("google")?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"}</span> to .env.local and restart to use ProInk Studio AI.
+          The selected model has no key yet. Pick another model, or add{" "}
+          <span className="font-mono">{providerById(chat.provider)?.env ?? "GOOGLE_GENERATIVE_AI_API_KEY"}</span> to .env.local and restart.
         </p>
       ) : null}
       {chat.imageKeyMissing && chat.skill === "simulation" ? (
